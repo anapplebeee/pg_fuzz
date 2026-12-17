@@ -79,9 +79,7 @@ column_reference::column_reference(prod *p, sqltype *type_constraint) : value_ex
   if (type_constraint) {
     auto pairs = scope->refs_of_type(type_constraint);
     auto picked = random_pick(pairs);
-    reference += picked.first->ident()
-      + "." + picked.second.name;
-    type = picked.second.type;
+    assign_reference(*picked.first, picked.second);
     assert(type_constraint->consistent(type));
   } else {
     named_relation *r = random_pick(scope->refs);

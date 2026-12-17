@@ -63,6 +63,16 @@ struct column_reference: value_expr {
   virtual void out(std::ostream &out) { out << reference; }
   std::string reference;
   virtual ~column_reference() { }
+
+protected:
+  // A closed production may already have selected a visible, typed pair.
+  // Share the spelling and type assignment with the random constructor.
+  column_reference(prod *p, const std::pair<named_relation *, column> &picked)
+    : value_expr(p) { assign_reference(*picked.first, picked.second); }
+  void assign_reference(named_relation &r, const column &c) {
+    reference = r.ident() + "." + c.name;
+    type = c.type;
+  }
 };
 
 struct coalesce : value_expr {
@@ -167,6 +177,10 @@ struct comparison_op : bool_binop {
   virtual void out(std::ostream &o) {
     o << *lhs << " " << oper->name << " " << *rhs;
   }
+
+protected:
+  // A fixed production resolves the signature before building its operands.
+  comparison_op(prod *p, op &selected) : bool_binop(p), oper(&selected) {}
 };
 
 struct window_function : value_expr {

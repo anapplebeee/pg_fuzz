@@ -4,7 +4,13 @@
 
 用同一组小规模、可复现的 SQL 用例验证 **PostgreSQL** 和 **IvorySQL**，逐项看清预期值、实测值和差异。固定回归套件独立于原有 [SQLsmith](https://github.com/anse1/sqlsmith) C++ 代码，不需要编译或调用 SQLsmith。
 
-## 快速开始
+## 原生 SQLsmith：离线 SELECT
+
+[编译 SQLsmith](README.org) 后，在构建目录执行 `./sqlsmith --offline-select --all` 或 `./sqlsmith --offline-select --seed=0`。该入口使用原生目录、作用域与类型化表达式，绑定两张合成表上的 8 种 SELECT 结构、18 个变体。它不连接数据库、不进入原版随机语句调度。加 `--profile=postgres` 或 `--profile=ivory-oracle` 可启用新增树：每方言新增 9 类 SELECT、37 个变体；指定 `--kind=procedure` 则输出 6 类过程体、24 个变体，只生成不安装。匹配数只代表内存核验，既不是语法覆盖率，也不计入下方的真库矩阵。详见[绑定原理与验证口径](OFFLINE-SELECT.zh-CN.md)。
+
+显式指定方言并加 `--pipeline`，同一进程依次做 `pre_test → doing_test → post_test`：准备合成目录和数据，复用原生成树，分别计生成变体和实际试验。SELECT 全量是 37 个变体 × 4 组夹具，不是 148 种语法；过程体各 24 次。外部解析和数据库均不运行。加 `--breadth` 可把 FULL OUTER JOIN、各集合运算及其 ALL、窗口和有界过程循环纳入；每方言 49 个 SELECT 变体（196 次夹具试验），过程体 40 次。
+
+## 固定回归套件快速开始
 
 在仓库根目录使用 Python 3.10+，只依赖标准库。下面两条命令**不需要数据库**：
 

@@ -4,7 +4,13 @@
 
 Run the same small, deterministic SQL examples against **PostgreSQL** and **IvorySQL** and see exactly where their results differ from the expected values. The fixed regression suite is separate from the original [SQLsmith](https://github.com/anse1/sqlsmith) C++ sources. It does not build or invoke SQLsmith.
 
-## Quick start
+## Native SQLsmith: offline SELECT
+
+After [building SQLsmith](README.org), run `./sqlsmith --offline-select --all` or `./sqlsmith --offline-select --seed=0` from the build directory. This entry point uses SQLsmith's own catalog, scopes and typed expressions against two synthetic tables. It binds 18 variants across 8 SELECT shapes, without connecting to a database or entering the original statement generator. The baseline JSON is unchanged. Add `--profile=postgres` or `--profile=ivory-oracle` to select the expanded generator, with `--kind=select` (default) or `--kind=procedure`. Each profile emits 37 bounded SELECT variants across 9 families and 24 procedure-body fragments across 6 families. Counts describe in-memory checks, not engine parser acceptance, grammar coverage or the database matrix below. [Implementation notes (Chinese)](OFFLINE-SELECT.zh-CN.md).
+
+Add `--pipeline` (with an explicit dialect) to run native `pre_test → doing_test → post_test`: prepare a validated in-memory fixture, reuse the existing typed ASTs, and report deduplicated generated variants separately from fixture-level trials. SELECT `--all` reports 37 variants × 4 fixtures, not 148 syntax variants. Procedure mode reports 24 local-body trials. No external parser or database validation is performed. Add `--breadth` in the pipeline to include FULL OUTER JOIN, UNION/INTERSECT/EXCEPT with and without ALL, windows, and bounded procedure loop fragments. Per profile this is 49 SELECT variants (196 fixture trials) and 40 procedure-body trials.
+
+## Fixed regression suite: quick start
 
 From the repository root, use Python 3.10+ (standard library only). These commands do **not** need a database:
 

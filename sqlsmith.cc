@@ -35,6 +35,7 @@ using boost::regex_match;
 #endif
 
 #include "postgres.hh"
+#include "offline_select.hh"
 
 using namespace std;
 
@@ -59,6 +60,10 @@ extern "C" void cerr_log_handler(int)
 
 int main(int argc, char *argv[])
 {
+  // Parse the closed, offline-only mode before the legacy catalog/client path.
+  if (offline_select::requested(argc, argv))
+    return offline_select::run(argc, argv, cout, cerr);
+
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
@@ -89,6 +94,8 @@ int main(int argc, char *argv[])
       "    --dump-all-queries   print queries as they are generated" << endl <<
       "    --dump-all-graphs    dump generated ASTs" << endl <<
       "    --dry-run            print queries instead of executing them" << endl <<
+      "    --offline-select (--all | --seed=uint32)  fixed offline ASTs; no target" << endl <<
+      "       [--profile=postgres|ivory-oracle] [--kind=select|procedure] [--pipeline [--breadth]]" << endl <<
       "    --exclude-catalog    don't generate queries using catalog relations" << endl <<
       "    --max-queries=long   terminate after generating this many queries" << endl <<
       "    --rng-state=string    deserialize dumped rng state" << endl <<

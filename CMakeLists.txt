@@ -13,7 +13,8 @@ Option(USE_UPSTREAM_LIBPQXX "Fetch and use libpqxx from Github.")
 # define our executable early, so we can set the properties, based on our dependencies
 add_executable(sqlsmith)
 target_sources(sqlsmith PRIVATE
-        relmodel.cc schema.cc random.cc prod.cc expr.cc grammar.cc log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc)
+        relmodel.cc schema.cc random.cc prod.cc expr.cc grammar.cc log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc
+        offline_select.cc offline_select.hh offline_select_model.cc offline_select_model.hh offline_body.cc offline_body.hh offline_pipeline.cc offline_pipeline.hh)
 
 target_link_libraries(sqlsmith PostgreSQL::PostgreSQL)
 
@@ -100,3 +101,33 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gitrev.h "#define GITREV \"${GIT_TAG}\"")
 
 # make sure our target finds gitrev.h and config.h
 target_include_directories(sqlsmith PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+include(CTest)
+if (BUILD_TESTING)
+    # Tests compile the same binding code but do not link the query factory,
+    # client adapters, or the SQLsmith main loop.
+    add_executable(test_offline_select_model test_offline_select_model.cc
+        offline_select_model.cc relmodel.cc random.cc prod.cc impedance.cc)
+    get_target_property(SQLSMITH_STD sqlsmith CXX_STANDARD)
+    set_target_properties(test_offline_select_model PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+    target_link_libraries(test_offline_select_model PRIVATE PostgreSQL::PostgreSQL)
+    if (USE_UPSTREAM_LIBPQXX)
+        target_link_libraries(test_offline_select_model PRIVATE pqxx)
+    else ()
+        target_link_libraries(test_offline_select_model PRIVATE PQXX::PQXX)
+    endif ()
+    add_test(NAME offline_select_model COMMAND test_offline_select_model)
+    add_executable(test_offline_pipeline test_offline_pipeline.cc offline_pipeline.cc)
+    add_test(NAME offline_pipeline COMMAND test_offline_pipeline)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME offline_select_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_select.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME offline_dialects_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_dialects.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME offline_pipeline_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_pipeline.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME offline_breadth_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_breadth.py" "$<TARGET_FILE:sqlsmith>")
+    endif ()
+endif ()

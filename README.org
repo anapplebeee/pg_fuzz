@@ -50,6 +50,27 @@ In order to build on Mac OSX, assuming you use Homebrew, run the following
 : ./configure
 : make
 
+** Bounded offline SELECT verification
+
+: sqlsmith --offline-select --all
+: sqlsmith --offline-select --seed=0
+
+This native mode binds a finite set of in-memory fixtures using SQLsmith's
+schema, scope, column_reference and comparison_op. It never connects to
+a database. It does not share statement_factory or its execution loop.
+Only the declared read-only structures are counted, not grammar rules.
+
+: sqlsmith --offline-select --profile=postgres --kind=select --all
+: sqlsmith --offline-select --profile=ivory-oracle --kind=procedure --seed=17
+
+With an explicit profile, this adds 9 SELECT families (37 variants) and
+6 procedure-body families (24 variants) per profile. Procedure bodies
+are fragments only; nothing is installed or executed. Add --pipeline with an explicit profile to run native pre_test, doing_test
+and post_test. The report counts the same generated ASTs once even when a
+query is checked on multiple in-memory fixtures. Add --breadth to include
+bounded FULL OUTER JOIN, set operators, window frames and procedure loops. See
+[[file:OFFLINE-SELECT.zh-CN.md][offline mode documentation (Chinese)]].
+
 ** Usage
 
 SQLsmith connects to the target database to retrieve the schema for

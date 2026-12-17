@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed, synthetic PostgreSQL-compatibility regressions; not a fuzz runner."""
+"""Plan, emit or check fixed compatibility examples. This command never opens a DB."""
 from __future__ import annotations
 
 import argparse
@@ -11,203 +11,173 @@ import re
 import sys
 from typing import Any
 
-MARKER = "pgcr-v1"
+if __package__:
+    from . import corpus
+else:
+    import corpus
+
+MARKER = "pgcr-v2"
 MAX_RECEIPT_BYTES = 1 << 20
 OFFSETS = (0, 10, 100)
+PROFILES = ("postgres", "ivory-pg", "ivory-oracle")
 CLEANUP = (
-    "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace = pg_catalog.pg_my_temp_schema() "
-    "AND relname IN ('cr_outer','cr_inner','cr_part','cr_part_low','cr_part_high','cr_part_else','cr_event','cr_audit','cr_update')) "
-    "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace = pg_catalog.pg_my_temp_schema() "
-    "AND proname IN ('cr_add_two','cr_log')))"
+    "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace=pg_catalog.pg_my_temp_schema() "
+    "AND left(relname::text,3)='cr_') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc "
+    "WHERE pronamespace=pg_catalog.pg_my_temp_schema() AND left(proname::text,3)='cr_'))"
 )
-SCOPE_GAPS = {
-    "grammar_production_trace": "not instrumented; no .y coverage claim",
-    "random_ddl_dml_dcl_plsql": "not implemented",
-    "ivorysql_oracle_mode": "no Oracle-mode profile or Oracle reference expectations",
-    "plsql_and_anonymous_blocks": "not covered; fixed PL/pgSQL only",
+METADATA = (
+    "jsonb_build_object('engine',version(),"
+    "'database_mode',current_setting('ivorysql.database_mode',true),"
+    "'ivorysql_compatible_mode',current_setting('ivorysql.compatible_mode',true),"
+    "'empty_strings',current_setting('ivorysql.enable_emptystring_to_null',true),"
+    "'search_path',current_setting('search_path'),"
+    "'encoding',current_setting('server_encoding'),'tz',current_setting('TimeZone'))"
+)
+GAPS = {
+    "grammar_production_trace": "not instrumented; case counts are not .y coverage",
+    "oracle_database": "no Oracle Database execution or differential comparison",
+    "oracle_inline_trigger": "not included; the trigger uses EXECUTE FUNCTION",
     "external_tables_and_foreign_servers": "excluded; no external resources",
-    "inheritance": "not included in this fixed suite",
-    "concurrency_and_faults": "not covered by this single-session suite",
+    "concurrency": "single session only",
+    "random_sql": "no random SQL, privileges or unreviewed statements",
 }
-
-
-@dataclass(frozen=True)
-class Case:
-    case_id: str
-    feature: str
-    query: str
-    expected: list[Any]
 
 
 @dataclass(frozen=True)
 class Plan:
     seed: int
+    profile: str
     fixtures: tuple[str, ...]
-    cases: tuple[Case, ...]
+    invariant: list[int]
+    cases: tuple[corpus.Case, ...]
     fingerprint: str
 
 
 def key(seed: int, label: str) -> bytes:
-    return hashlib.sha256(f"{MARKER}|{seed}|{label}".encode("ascii")).digest()
+    # Preserve the v1 fixture pairs and relative order of unchanged cases.
+    return hashlib.sha256(f"pgcr-v1|{seed}|{label}".encode("ascii")).digest()
 
 
-def make_plan(seed: int) -> Plan:
+def search_path(profile: str) -> str:
+    # Putting pg_catalog first in Oracle mode changes overload resolution.
+    return "sys, pg_catalog, pg_temp" if profile == "ivory-oracle" else "pg_catalog, pg_temp"
+
+
+def make_plan(seed: int, profile: str = "postgres") -> Plan:
     if type(seed) is not int or not 0 <= seed <= 2**32 - 1:
         raise ValueError("seed must be an unsigned 32-bit integer")
+    if profile not in PROFILES:
+        raise ValueError("unknown compatibility profile")
     offset = OFFSETS[key(seed, "finite_data_values")[0] % len(OFFSETS)]
     a, b = offset + 1, offset + 2
-    fixtures = (
-        "CREATE TEMP TABLE cr_outer (seq integer PRIMARY KEY, k integer) ON COMMIT DROP;",
-        "CREATE TEMP TABLE cr_inner (seq integer PRIMARY KEY, k integer) ON COMMIT DROP;",
-        f"INSERT INTO pg_temp.cr_outer VALUES (1, {a}), (2, {b}), (3, NULL);",
-        f"INSERT INTO pg_temp.cr_inner VALUES (1, {a}), (2, {a}), (3, NULL);",
-        "CREATE TEMP TABLE cr_part (k integer, label text) PARTITION BY RANGE (k);",
-        "CREATE TEMP TABLE cr_part_low PARTITION OF pg_temp.cr_part FOR VALUES FROM (0) TO (10);",
-        "CREATE TEMP TABLE cr_part_high PARTITION OF pg_temp.cr_part FOR VALUES FROM (10) TO (20);",
-        "CREATE TEMP TABLE cr_part_else PARTITION OF pg_temp.cr_part DEFAULT;",
-        "INSERT INTO pg_temp.cr_part VALUES (-1, 'below'), (0, 'lower'), (9, 'before_mid'), (10, 'at_mid'), (19, 'before_upper'), (20, 'upper');",
-        "CREATE TEMP TABLE cr_event (id integer PRIMARY KEY, v integer) ON COMMIT DROP;",
-        "CREATE TEMP TABLE cr_audit (id integer, v integer) ON COMMIT DROP;",
-        "CREATE FUNCTION pg_temp.cr_add_two(n integer) RETURNS integer LANGUAGE plpgsql IMMUTABLE STRICT AS $cr$ BEGIN RETURN n + 2; END; $cr$;",
-        "CREATE FUNCTION pg_temp.cr_log() RETURNS trigger LANGUAGE plpgsql AS $cr$ BEGIN INSERT INTO pg_temp.cr_audit VALUES (NEW.id, NEW.v); RETURN NEW; END; $cr$;",
-        "CREATE TRIGGER cr_log_trigger AFTER INSERT ON pg_temp.cr_event FOR EACH ROW EXECUTE FUNCTION pg_temp.cr_log();",
-        f"INSERT INTO pg_temp.cr_event VALUES (1, {a}), (2, {b});",
-        "CREATE TEMP TABLE cr_update (id integer PRIMARY KEY, v integer) ON COMMIT DROP;",
-        f"INSERT INTO pg_temp.cr_update VALUES (1, {a}), (2, {b});",
+    oracle = profile == "ivory-oracle"
+    fixtures = corpus.setup(a, b, oracle)
+    invariant = corpus.fixture_expected(a, b)
+    cases = corpus.relational(a, b) + corpus.storage(a, b) + (
+        corpus.oracle_cases(a, b) if oracle else corpus.postgres_cases(a, b)
     )
-    cases = (
-        Case(
-            "correlated_exists", "correlated_subquery",
-            "SELECT COALESCE(jsonb_agg(jsonb_build_array(o.seq, o.k) ORDER BY o.seq), '[]'::jsonb) AS observed FROM pg_temp.cr_outer o WHERE EXISTS (SELECT 1 FROM pg_temp.cr_inner i WHERE i.k = o.k)",
-            [[1, a]],
-        ),
-        Case(
-            "correlated_not_exists", "correlated_subquery",
-            "SELECT COALESCE(jsonb_agg(jsonb_build_array(o.seq, o.k) ORDER BY o.seq), '[]'::jsonb) AS observed FROM pg_temp.cr_outer o WHERE NOT EXISTS (SELECT 1 FROM pg_temp.cr_inner i WHERE i.k = o.k)",
-            [[2, b], [3, None]],
-        ),
-        Case(
-            "empty_inner_exists", "correlated_subquery",
-            "SELECT COALESCE(jsonb_agg(o.seq ORDER BY o.seq), '[]'::jsonb) AS observed FROM pg_temp.cr_outer o WHERE EXISTS (SELECT 1 FROM pg_temp.cr_inner i WHERE i.k = o.k AND i.seq < 0)",
-            [],
-        ),
-        Case(
-            "not_in_null", "null_predicates",
-            "SELECT COALESCE(jsonb_agg(o.seq ORDER BY o.seq), '[]'::jsonb) AS observed FROM pg_temp.cr_outer o WHERE o.k NOT IN (SELECT i.k FROM pg_temp.cr_inner i)",
-            [],
-        ),
-        Case(
-            "left_join_duplicate_null", "left_join",
-            "SELECT jsonb_agg(jsonb_build_array(o.seq, i.seq) ORDER BY o.seq, i.seq NULLS LAST) AS observed FROM pg_temp.cr_outer o LEFT JOIN pg_temp.cr_inner i ON i.k = o.k",
-            [[1, 1], [1, 2], [2, None], [3, None]],
-        ),
-        Case(
-            "range_partition_boundaries", "partition_routing",
-            "SELECT jsonb_agg(jsonb_build_array(k, p) ORDER BY k) AS observed FROM (SELECT k, 'lower' AS p FROM pg_temp.cr_part_low UNION ALL SELECT k, 'upper' FROM pg_temp.cr_part_high UNION ALL SELECT k, 'default' FROM pg_temp.cr_part_else) assigned",
-            [[-1, "default"], [0, "lower"], [9, "lower"], [10, "upper"], [19, "upper"], [20, "default"]],
-        ),
-        Case(
-            "strict_function", "plpgsql_function",
-            f"SELECT jsonb_build_array(pg_temp.cr_add_two(NULL), pg_temp.cr_add_two(0), pg_temp.cr_add_two({a})) AS observed",
-            [None, 2, a + 2],
-        ),
-        Case(
-            "trigger_audit", "row_trigger",
-            "SELECT jsonb_agg(jsonb_build_array(id,v) ORDER BY id) AS observed FROM pg_temp.cr_audit",
-            [[1, a], [2, b]],
-        ),
-        Case(
-            "update_returning", "fixed_dml_update",
-            "WITH changed AS (UPDATE pg_temp.cr_update SET v = v + 1 WHERE id = 1 RETURNING id,v) SELECT COALESCE(jsonb_agg(jsonb_build_array(id,v) ORDER BY id), '[]'::jsonb) AS observed FROM changed",
-            [[1, a + 1]],
-        ),
-        Case(
-            "update_no_match", "fixed_dml_update",
-            "WITH changed AS (UPDATE pg_temp.cr_update SET v = v + 1 WHERE id = 99 RETURNING id,v) SELECT COALESCE(jsonb_agg(id ORDER BY id), '[]'::jsonb) AS observed FROM changed",
-            [],
-        ),
-    )
+    if len({c.case_id for c in cases}) != len(cases) or not all(
+        re.fullmatch("[a-z][a-z_]*", c.case_id) for c in cases
+    ):
+        raise ValueError("invalid or duplicate case identifier")
     ordered = tuple(sorted(cases, key=lambda c: key(seed, c.case_id)))
-    manifest = [MARKER, seed, fixtures, CLEANUP, [(c.case_id, c.feature, c.query, c.expected) for c in ordered]]
+    # Hash the complete rendered script, with an empty fingerprint placeholder,
+    # plus the assertion contract. Changes to wrappers also invalidate receipts.
+    template = Plan(seed, profile, fixtures, invariant, ordered, "")
+    manifest = [MARKER, seed, profile, emit_sql(template), invariant,
+                [(c.case_id, c.feature, c.expected, c.reference, c.tracking_issue) for c in ordered]]
     fingerprint = hashlib.sha256(
         json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     ).hexdigest()
-    return Plan(seed, fixtures, ordered, fingerprint)
-
-
-def fixture_binding() -> str:
-    return (
-        "jsonb_build_array((SELECT count(*) FROM pg_temp.cr_outer),"
-        "(SELECT count(*) FROM pg_temp.cr_inner),"
-        "(SELECT count(*) FROM pg_temp.cr_part),"
-        "(SELECT count(*) FROM pg_temp.cr_event),"
-        "(SELECT count(*) FROM pg_temp.cr_audit),"
-        "(SELECT count(*) FROM pg_temp.cr_update))"
-    )
+    return Plan(seed, profile, fixtures, invariant, ordered, fingerprint)
 
 
 def mark(plan: Plan, tag: str) -> str:
     return f"'{MARKER}:{plan.fingerprint}:{tag}:'"
 
 
-def report_query(plan: Plan, case: Case) -> str:
-    # A data-modifying WITH clause belongs to the outermost SELECT. Avoid wrapping
-    # the fixed UPDATE queries in another subselect.
-    if case.feature == "fixed_dml_update":
-        before, separator, tail = case.query.rpartition(" SELECT ")
-        query, suffix, rest = tail.rpartition(" AS observed FROM changed")
-        if not (before and separator and query and suffix and not rest):
-            raise ValueError(f"malformed fixed data-modifying case: {case.case_id}")
-        return f"{before} SELECT {mark(plan, case.case_id)} || ({query})::text AS receipt FROM changed;"
-    return (
-        f"SELECT {mark(plan, case.case_id)} || observed::text AS receipt "
-        f"FROM ({case.query}) checked;"
-    )
+def checkpoint(plan: Plan, tag: str, expression: str) -> str:
+    return f"SELECT {mark(plan, tag)} || ({expression})::text AS receipt;"
+
+
+def report_query(plan: Plan, case: corpus.Case) -> str:
+    # Keep data-changing WITH at the top level, without parsing SQL strings.
+    prefix = f"WITH changed AS ({case.change}) " if case.change else ""
+    return (f"{prefix}SELECT {mark(plan, case.case_id)} || observed::text AS receipt "
+            f"FROM ({case.query}) checked;")
 
 
 def emit_sql(plan: Plan) -> str:
-    # One whole statement per line, also suitable for PostgreSQL single-user mode.
-    # Setup and all writes roll back; the optional receipt is evidence, not an
-    # authorization to run generated text against somebody else's database.
-    lines = [
-        "BEGIN;",
-        "SET LOCAL search_path = pg_catalog, pg_temp;",
+    lines = ["BEGIN;"]
+    if plan.profile == "ivory-oracle":
+        lines.append("SET LOCAL ivorysql.compatible_mode TO oracle;")
+    lines.extend((
+        f"SET LOCAL search_path = {search_path(plan.profile)};",
+        "SET LOCAL TIME ZONE 'UTC';",
+        checkpoint(plan, "__meta__", METADATA),
         *plan.fixtures,
-        (
-            f"SELECT {mark(plan, '__meta__')} || jsonb_build_object("
-            "'engine', version(), 'ivorysql_compatible_mode', "
-            "current_setting('ivorysql.compatible_mode', true))::text AS receipt;"
-        ),
-        f"SELECT {mark(plan, '__fixture__')} || {fixture_binding()}::text AS receipt;",
-        *(report_query(plan, c) for c in plan.cases),
+        checkpoint(plan, "__fixture__", corpus.FIXTURE_SQL),
+    ))
+    for case in plan.cases:
+        lines.extend((
+            checkpoint(plan, "__begin_" + case.case_id, "TRUE"),
+            "SAVEPOINT pgcr_case;",
+            *case.before,
+            report_query(plan, case),
+            "ROLLBACK TO SAVEPOINT pgcr_case;",
+            "RELEASE SAVEPOINT pgcr_case;",
+        ))
+    lines.extend((
+        checkpoint(plan, "__final__", corpus.FIXTURE_SQL),
         "ROLLBACK;",
-        f"SELECT {mark(plan, '__complete__')} || {CLEANUP}::text AS receipt;",
-    ]
+        checkpoint(plan, "__complete__", CLEANUP),
+    ))
+    if any("\n" in line or "\r" in line for line in lines):
+        raise ValueError("each single-user command must occupy one line")
     return "\n".join(lines) + "\n"
 
 
 SINGLE_ROW = re.compile(r'^\s*1:\s+receipt\s*=\s*"(.*)"(?:\s+\(.*\))?\s*$')
 RECORD = re.compile(rf"^{MARKER}:([a-f0-9]{{64}}):([a-z_]+):(.*)$")
-DIAGNOSTIC = re.compile(r"\b(?:ERROR|FATAL|PANIC):\s")
+DIAGNOSTIC = re.compile(r"\b(ERROR|FATAL|PANIC):\s*(.*)")
 
 
-def extract_receipts(plan: Plan, receipt_text: str) -> tuple[dict[str, Any], list[str]]:
+def reject_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def extract_receipts(plan: Plan, text: str) -> tuple[dict[str, Any], list[str], list[dict]]:
     receipts: dict[str, Any] = {}
     issues: list[str] = []
-    ordering = {tag: index for index, tag in enumerate(("__meta__", "__fixture__", *(c.case_id for c in plan.cases), "__complete__"))}
+    diagnostics: list[dict] = []
+    tags = ["__meta__", "__fixture__"]
+    for case in plan.cases:
+        tags.extend(("__begin_" + case.case_id, case.case_id))
+    tags.extend(("__final__", "__complete__"))
+    ordering = {tag: i for i, tag in enumerate(tags)}
     prior = -1
-    for line_no, raw_line in enumerate(receipt_text.splitlines(), 1):
-        if DIAGNOSTIC.search(raw_line):
-            issues.append(f"database diagnostic at line {line_no}")
+    active = None
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        diagnostic = DIAGNOSTIC.search(raw_line)
+        if diagnostic:
+            diagnostics.append({"line": line_no, "case": active,
+                                "severity": diagnostic[1], "message": diagnostic[2][:240]})
         line = raw_line.strip()
         wrapped = SINGLE_ROW.fullmatch(line)
         if wrapped:
             line = wrapped[1]
-        if not line.startswith(f"{MARKER}:"):
+        if not line.startswith("pgcr-"):
             continue
         parsed = RECORD.fullmatch(line)
         if not parsed:
-            issues.append(f"invalid receipt at line {line_no}")
+            issues.append(f"invalid or unsupported receipt at line {line_no}")
             continue
         fingerprint, tag, value = parsed.groups()
         if fingerprint != plan.fingerprint:
@@ -219,18 +189,17 @@ def extract_receipts(plan: Plan, receipt_text: str) -> tuple[dict[str, Any], lis
         if ordering[tag] <= prior:
             issues.append(f"out-of-order receipt at line {line_no}: {tag}")
         prior = ordering[tag]
+        active = tag[len("__begin_"):] if tag.startswith("__begin_") else None
         try:
-            def reject_constant(c: str) -> None:
-                raise ValueError(f"invalid JSON constant: {c}")
-            receipts[tag] = json.loads(value, parse_constant=reject_constant)
-        except ValueError:
+            receipts[tag] = json.loads(value, parse_constant=reject_constant,
+                                       object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
             issues.append(f"invalid receipt JSON at line {line_no}: {tag}")
-    return receipts, issues
+    return receipts, issues, diagnostics
 
 
 def equal_json(left: Any, right: Any) -> bool:
-    # Numeric literals are exact integers for this finite contract. JSON booleans
-    # must not pass as 0/1 via Python's bool/int equality.
+    # In these fixtures, integer 1, decimal 1.0 and boolean true are distinct.
     if type(left) is not type(right):
         return False
     if isinstance(left, list):
@@ -238,75 +207,108 @@ def equal_json(left: Any, right: Any) -> bool:
     return left == right
 
 
+def metadata_matches(profile: str, meta: Any) -> bool:
+    if not isinstance(meta, dict) or not isinstance(meta.get("engine"), str):
+        return False
+    version = meta["engine"]
+    if not re.match(r"^PostgreSQL [0-9]+[.][0-9]+(?: |$)", version):
+        return False
+    if profile == "postgres":
+        if "ivorysql" in version.lower():
+            return False
+        mode = empty = None
+    else:
+        if not re.search(r"\(IvorySQL [0-9]+[.][0-9]+[^)]*\)", version):
+            return False
+        mode, empty = ("pg", "off") if profile == "ivory-pg" else ("oracle", "on")
+    expected = {
+        "database_mode": mode, "ivorysql_compatible_mode": mode, "empty_strings": empty,
+        "search_path": search_path(profile), "encoding": "UTF8", "tz": "UTC",
+    }
+    return all(k in meta and meta[k] == value for k, value in expected.items())
+
+
 def post_test(plan: Plan, receipt_text: str | None = None) -> dict[str, Any]:
-    receipt, issues = extract_receipts(plan, receipt_text or "")
+    receipt, issues, diagnostics = extract_receipts(plan, receipt_text or "")
     meta = receipt.get("__meta__")
-    if "__meta__" in receipt and not (
-        isinstance(meta, dict) and isinstance(meta.get("engine"), str)
-        and meta["engine"] and "ivorysql_compatible_mode" in meta
-    ):
-        issues.append("invalid engine metadata")
-    fixture_seen = "__fixture__" in receipt
-    fixture_good = equal_json(receipt.get("__fixture__"), [3, 3, 6, 2, 2, 2])
-    if fixture_seen and not fixture_good:
-        issues.append("fixture invariant mismatch")
-    complete = receipt.get("__complete__") is True
-    if "__complete__" in receipt and not complete:
-        issues.append("fixture cleanup check did not pass")
-    results = [
-        {
-            "id": c.case_id,
-            "declared_feature": c.feature,
-            "expected": c.expected,
-            "observed": receipt.get(c.case_id),
-            "status": (
-                "NOT_RUN" if c.case_id not in receipt else
-                ("MATCH" if equal_json(receipt[c.case_id], c.expected) else "MISMATCH")
-            ),
-        }
-        for c in plan.cases
-    ]
-    matched = sum(x["status"] == "MATCH" for x in results)
-    observed = sum(x["status"] != "NOT_RUN" for x in results)
+    mode_good = metadata_matches(plan.profile, meta)
+    if "__meta__" in receipt and not mode_good:
+        issues.append("engine, mode or session settings do not match the requested profile")
+
+    def evidence(tag: str, expected: Any) -> str:
+        if tag not in receipt:
+            return "NOT_RUN"
+        if not equal_json(receipt[tag], expected):
+            issues.append(f"{tag} invariant mismatch")
+            return "MISMATCH"
+        return "MATCH"
+
+    fixture = evidence("__fixture__", plan.invariant)
+    final = evidence("__final__", plan.invariant)
+    cleanup = evidence("__complete__", True)
+    errors = {item["case"] for item in diagnostics}
+    results = []
+    for case in plan.cases:
+        tag = "__begin_" + case.case_id
+        started = receipt.get(tag) is True
+        if not started and (tag in receipt or case.case_id in receipt):
+            issues.append(f"missing or invalid case entry: {case.case_id}")
+        status = "NOT_RUN"
+        if case.case_id in errors:
+            status = "ERROR"
+        elif case.case_id in receipt:
+            status = "MATCH" if equal_json(receipt[case.case_id], case.expected) else "MISMATCH"
+        elif started:
+            status = "NO_RESULT"
+        results.append({
+            "id": case.case_id, "declared_feature": case.feature, "reference": case.reference,
+            "expected": case.expected, "observed": receipt.get(case.case_id), "status": status,
+            "tracking_issue": case.tracking_issue,
+        })
+    counts = {s: sum(r["status"] == s for r in results)
+              for s in ("MATCH", "MISMATCH", "ERROR", "NO_RESULT", "NOT_RUN")}
+    observed = counts["MATCH"] + counts["MISMATCH"]
     planned = len(results)
-    tested_features = sorted({x["declared_feature"] for x in results if x["status"] != "NOT_RUN"})
-    declared_features = sorted({c.feature for c in plan.cases})
-    mismatches = observed - matched
     if receipt_text is None:
         assessment = "NOT_RUN"
     elif issues:
         assessment = "RECEIPT_INVALID"
-    elif not (fixture_good and complete and meta and observed == planned):
+    elif diagnostics:
+        assessment = "EXECUTION_ERROR"
+    elif not (mode_good and fixture == final == cleanup == "MATCH" and observed == planned):
         assessment = "INCOMPLETE"
-    elif mismatches:
+    elif counts["MISMATCH"]:
         assessment = "MISMATCH"
     else:
         assessment = "PASS"
+    groups = {}
+    for record in results:
+        group = groups.setdefault(record["declared_feature"], {"planned": 0, "observed": 0, "matched": 0})
+        group["planned"] += 1
+        group["observed"] += record["status"] in ("MATCH", "MISMATCH")
+        group["matched"] += record["status"] == "MATCH"
     return {
-        "format": MARKER,
-        "seed": plan.seed,
-        "plan_sha256": plan.fingerprint,
-        "assessment": assessment,
+        "format": MARKER, "seed": plan.seed, "profile": plan.profile,
+        "plan_sha256": plan.fingerprint, "assessment": assessment,
         "pre_test": {
-            "fixture_statement_count": len(plan.fixtures),
-            "fixture_status": ("MATCH" if fixture_good else "MISMATCH") if fixture_seen else "NOT_RUN",
+            "fixture_statement_count": len(plan.fixtures), "fixture_status": fixture,
+            "expected": plan.invariant, "observed": receipt.get("__fixture__"),
         },
         "doing_test": {
-            "planned": planned, "observed": observed, "matched": matched, "mismatches": mismatches,
-            "not_run": planned - observed,
-            "cases": results,
+            "planned": planned, "observed": observed, "matched": counts["MATCH"],
+            "mismatches": counts["MISMATCH"], "errors": counts["ERROR"],
+            "no_result": counts["NO_RESULT"], "not_run": counts["NOT_RUN"], "cases": results,
         },
         "post_test": {
-            "report_basis": "none" if receipt_text is None else "provided fixed-case result receipts",
-            "engine": meta,
-            "fixture_cleanup": ("MATCH" if complete else "MISMATCH") if "__complete__" in receipt else "NOT_RUN",
+            "report_basis": "none" if receipt_text is None else "supplied fixed-case receipts",
+            "engine": meta, "profile_verified": mode_good, "oracle_database_runtime": "NOT_RUN",
+            "fixture_restored": final, "fixture_cleanup": cleanup,
             "execution_coverage": {"observed": observed, "planned": planned},
-            "success_rate": None if not observed else {"matched": matched, "observed": observed},
-            "fixed_declared_features": declared_features,
-            "fixed_features_with_observed_results": tested_features,
+            "success_rate": ({"matched": counts["MATCH"], "observed": observed}
+                             if observed and mode_good and not issues else None),
+            "feature_counts": dict(sorted(groups.items())),
             "grammar_production_coverage": {"status": "NOT_MEASURED", "numerator": None, "denominator": None},
-            "scope_gaps": dict(SCOPE_GAPS),
-            "receipt_issues": issues,
+            "scope_gaps": dict(GAPS), "receipt_issues": issues, "database_diagnostics": diagnostics,
         },
     }
 
@@ -314,24 +316,25 @@ def post_test(plan: Plan, receipt_text: str | None = None) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("plan", "sql", "post_test"))
+    parser.add_argument("--profile", choices=PROFILES, default="postgres")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--receipt", type=Path, help="read a local receipt file (post_test only)")
+    parser.add_argument("--receipt", type=Path, help="local receipt file (post_test only)")
     args = parser.parse_args(argv)
     if (args.phase == "post_test") != (args.receipt is not None):
         parser.error("--receipt is required for post_test and invalid for other phases")
     try:
-        plan = make_plan(args.seed)
+        plan = make_plan(args.seed, args.profile)
         if args.phase == "sql":
             sys.stdout.write(emit_sql(plan))
             return 0
-        receipt_text = None
+        text = None
         if args.receipt:
             with args.receipt.open("rb") as source:
                 raw = source.read(MAX_RECEIPT_BYTES + 1)
             if len(raw) > MAX_RECEIPT_BYTES:
                 raise ValueError("receipt exceeds the 1 MiB limit")
-            receipt_text = raw.decode("utf-8")
-        report = post_test(plan, receipt_text)
+            text = raw.decode("utf-8")
+        report = post_test(plan, text)
         print(json.dumps(report, ensure_ascii=True, indent=2))
         return 0 if args.phase == "plan" or report["assessment"] == "PASS" else 2
     except (OSError, ValueError) as error:

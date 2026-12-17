@@ -1,0 +1,48 @@
+# pg_fuzz
+
+[English](README.md) · [兼容性回归指南](compat_regression/README.zh-CN.md) · [SQLsmith 原始文档](README.org)
+
+用同一组小规模、可复现的 SQL 用例验证 **PostgreSQL** 和 **IvorySQL**，逐项看清预期值、实测值和差异。固定回归套件独立于原有 [SQLsmith](https://github.com/anse1/sqlsmith) C++ 代码，不需要编译或调用 SQLsmith。
+
+## 快速开始
+
+在仓库根目录使用 Python 3.10+，只依赖标准库。下面两条命令**不需要数据库**：
+
+```sh
+python3 -m unittest discover -s compat_regression -v
+python3 compat_regression/run.py plan --profile ivory-oracle --seed 17
+```
+
+列计划只会得到 `NOT_RUN`。实际执行时，在 Linux 上用普通用户运行，把 `--bindir` 替换为**可信本地安装**中同时包含 `initdb` 和 `postgres` 的目录：
+
+```sh
+python3 compat_regression/verify_local.py --profile postgres \
+  --bindir /opt/postgresql/16/bin --seed 17 --evidence pg-run-17
+```
+
+每次运行都新建临时数据库集群，以单用户模式执行，不启动监听。结束时回滚、检查清理结果并移除临时集群。入口不接受数据库地址、现有数据目录或外部 SQL。`--evidence` 把 SQL、原始输出和 JSON 报告写入**新目录**。之后可以离线复核：
+
+```sh
+python3 compat_regression/run.py post_test --profile postgres \
+  --seed 17 --receipt pg-run-17/receipt.out
+```
+
+## 实测结果
+
+下表是**固定功能用例的匹配数**，不是语法覆盖率。每个种子都完整执行对应模式下的用例。种子 `0`、`4`、`17` 分别使用三组不同的合成整数和执行顺序。
+
+| 模式 | 测试版本 | 每个种子的匹配数 | 验收退出码 |
+| --- | --- | ---: | ---: |
+| `postgres` | PostgreSQL 16.4 | 47 / 47 | 0 |
+| `ivory-pg` | IvorySQL 6.0，PG 模式 | 47 / 47 | 0 |
+| `ivory-oracle` | IvorySQL 6.0，Oracle 模式 | 60 / 61 | 2 |
+
+**为什么返回 2？** Oracle 模式下，三次 `ora_topn_rownum` 都得到 `[2, 1]`，而不是 `[3, 2]`。同一份数据用 `FETCH FIRST` 和 `ROW_NUMBER` 均得到 `[3, 2]`。这个现象与已有 [IvorySQL #3789](https://github.com/IvorySQL/IvorySQL/issues/3789) 一致。即使数据库进程正常退出，验收仍保留 [Oracle 文档规定的预期](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/ROWNUM-Pseudocolumn.html)，报告 `MISMATCH`。未运行 Oracle Database 实例。
+
+共 **69 个不同用例 ID**：39 个共用、8 个 PG 语义专用、22 个 IvorySQL Oracle 模式专用。涉及多表连接、嵌套子查询、分组、窗口、分区、继承、触发器、DML 返回值、存储过程、日期和 NULL。更换种子重复执行不会增加用例种类。详见[模式矩阵和报告说明](compat_regression/README.zh-CN.md)。
+
+## 项目结构与许可
+
+- [`compat_regression/`](compat_regression/)：固定用例、离线核验、一次性本地执行器和测试。
+- [`README.org`](README.org)：保留 SQLsmith 原始构建说明、作者和风险提示。上游 C++ 工具的用途与执行风险不同，其运行路径没有计入上面的验收结果。
+- SQLsmith 原作者为 Andreas Seltenreich。本项目保留 [GPLv3 许可证](COPYING)。

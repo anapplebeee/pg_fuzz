@@ -52,3 +52,18 @@ python3 compat_regression/run.py post_test --profile postgres \
 - [`compat_regression/`](compat_regression/)：固定用例、离线核验、一次性本地执行器和测试。
 - [`README.org`](README.org)：保留 SQLsmith 原始构建说明、作者和风险提示。上游 C++ 工具的用途与执行风险不同，其运行路径没有计入上面的验收结果。
 - SQLsmith 原作者为 Andreas Seltenreich。本项目保留 [GPLv3 许可证](COPYING)。
+
+### 原生生成 → 真库执行 → 逐行核对
+
+```sh
+./build/sqlsmith --offline-select --pipeline --null-branches --profile=postgres --seed=17
+python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
+  --profile postgres --bindir /path/to/postgresql-16/bin --evidence ./pg-nulls-report
+python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
+  --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin --evidence ./ivory-nulls-report
+```
+
+本轮覆盖 NULLIF 的投影和过滤，两种参数顺序或两种谓词结构，三个常量。默认每库执行 12 个变体 × 4 组合成夹具 = 48 次；
+加 `--seed=17` 可重放单例。核验器只接收该生成器限定的 12 个只读变体，在新建的单用户临时库执行其实际输出，
+逐行核对顺序、重复值、NULL 和空结果。预期值独立计算；错误、缺收据、结果不符均返回 1。证据目录不可覆盖。
+此数字不是全库语法覆盖率；不执行过程体，不连接任何已有数据库，也不构成与 Oracle Database 的对照。

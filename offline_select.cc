@@ -144,6 +144,7 @@ datum evaluate(const fixture &f, const expr &e, const scope_row &r, std::size_t 
   if (e.kind == opcode::coalesce_int || e.kind == opcode::nvl_int)
     return a.missing ? evaluate(f, e.args.at(1), r, batch_size) : a;
   const auto b = evaluate(f, e.args.at(1), r, batch_size);
+  if (e.kind == opcode::nullif_int) return !a.missing && !b.missing && a.n == b.n ? null_value : a;
   if (e.kind == opcode::disjunction && ((!a.missing && a.n) || (!b.missing && b.n))) return 1;
   if (e.kind == opcode::conjunction && ((!a.missing && !a.n) || (!b.missing && !b.n))) return 0;
   if (a.missing || b.missing) return null_value;
@@ -328,7 +329,7 @@ void json(std::ostream &out, const rows &result)
 
 enum class expanded_family {
   inner_join, left_join, null_default, searched_case, distinct_bucket, grouped_having, ordered_page, cte_group,
-  membership, full_join, set_combinations, row_number_window, moving_count_window
+  membership, nullif_projection, nullif_filter, full_join, set_combinations, row_number_window, moving_count_window
 };
 struct family_entry {
   expanded_family family;
@@ -348,6 +349,10 @@ const std::array<family_entry, 4> breadth_extras{{
   {expanded_family::row_number_window, "row_number_window", 2},
   {expanded_family::moving_count_window, "moving_count_window", 2}
 }};
+const std::array<family_entry, 2> null_branches{{
+  {expanded_family::nullif_projection, "nullif_projection", 6},
+  {expanded_family::nullif_filter, "nullif_filter", 6}
+}};
 const std::array<set_style, 6> sets{{
   set_style::union_distinct, set_style::union_all, set_style::intersect_distinct, set_style::intersect_all,
   set_style::except_distinct, set_style::except_all
@@ -362,6 +367,21 @@ select_ast build_expanded(dialect profile, const family_entry &entry, unsigned i
   auto id = field(slot::item_id), score = field(slot::score);
   auto by = operation(opcode::gte, {score, number(thresholds[index % 3])});
   switch (entry.family) {
+  case expanded_family::nullif_projection: {
+    const auto bound = number(thresholds[index % 3]);
+    q.project = {id, index < 3 ? operation(opcode::nullif_int, {score, bound})
+                              : operation(opcode::nullif_int, {bound, score})};
+    break;
+  }
+  case expanded_family::nullif_filter: {
+    const auto weight = field(slot::weight);
+    const auto trimmed = operation(opcode::nullif_int, {weight, number(thresholds[index % 3])});
+    q.from = source::buckets;
+    q.project = {field(slot::bucket), weight};
+    q.where = index < 3 ? operation(opcode::is_null, {trimmed}) : operation(opcode::eq, {trimmed, weight});
+    q.order = slot::bucket;
+    break;
+  }
   case expanded_family::inner_join: case expanded_family::left_join: case expanded_family::full_join: {
     const auto key = operation(opcode::eq, {field(slot::bucket), field(slot::item_bucket)});
     q.project = {id, field(slot::weight)};
@@ -471,7 +491,8 @@ rows golden_expanded(expanded_family f, unsigned n)
     if (n == 2) return {{5}};
     if (n < 5) return {{4}};
     return {{2},{3},{4}};
-    case expanded_family::full_join: case expanded_family::set_combinations:
+  case expanded_family::nullif_filter: case expanded_family::nullif_projection:
+  case expanded_family::full_join: case expanded_family::set_combinations:
     break; // Both depend on the two input tables; checked above baseline-only expectations.
   case expanded_family::row_number_window:
     return n == 0 ? rows{{1,1},{2,2},{3,3},{4,4},{5,5}} : rows{{1,1},{2,1},{3,2},{4,1},{5,1}};
@@ -489,10 +510,11 @@ struct result_case {
 
 using expanded_choice = std::pair<const family_entry *, unsigned>;
 
-std::vector<expanded_choice> choose_expanded(bool all, std::uint32_t seed, bool breadth = false)
+std::vector<expanded_choice> choose_expanded(bool all, std::uint32_t seed, bool breadth = false, bool null_suite = false)
 {
   std::vector<const family_entry *> entries;
-  for (const auto &e : expanded) entries.push_back(&e);
+  if (null_suite) for (const auto &e : null_branches) entries.push_back(&e);
+  else for (const auto &e : expanded) entries.push_back(&e);
   if (breadth) for (const auto &e : breadth_extras) entries.push_back(&e);
   std::vector<expanded_choice> result;
   if (all) {
@@ -571,6 +593,26 @@ rows evaluate_set(set_style mode, rows left, rows right)
 
 rows fixture_expected(fixture_kind f, expanded_family kind, unsigned n)
 {
+  if (kind == expanded_family::nullif_projection || kind == expanded_family::nullif_filter) {
+    const auto data = make_fixture(f);
+    const int bound = thresholds.at(n % 3);
+    rows out;
+    if (kind == expanded_family::nullif_projection) {
+      for (const auto &item : data.items) {
+        auto score = item[1];
+        out.push_back({item[0], (!score.missing && score.n == bound) ? null_value :
+                                  (n < 3 ? score : datum(bound))});
+      }
+    } else {
+      for (const auto &b : data.buckets) {
+        const auto w = b[1];
+        const bool keep = n < 3 ? (w.missing || w.n == bound) : (!w.missing && w.n != bound);
+        if (keep) out.push_back(b);
+      }
+      std::stable_sort(out.begin(), out.end(), [](const row &x, const row &y) { return nulls_last(x[0], y[0]); });
+    }
+    return out;
+  }
   if (kind == expanded_family::full_join) return grouped_full_expected(f, n);
   if (f == fixture_kind::empty_items) return {};
   if (f == fixture_kind::empty_buckets) {
@@ -759,18 +801,19 @@ std::vector<fixture_kind> choose_fixtures(bool all, std::uint32_t seed, bool cho
 }
 
 int report_pipeline(std::ostream &out, dialect d, bool body, bool all, std::uint32_t seed,
-                    bool fixture_selected, fixture_kind chosen_fixture, bool breadth)
+                    bool fixture_selected, fixture_kind chosen_fixture, bool breadth, bool null_suite)
 {
   using offline_pipeline::phase_status;
   using offline_pipeline::name;
   unsigned declared_variants = 0;
-  for (const auto &entry : expanded) declared_variants += entry.variants;
+  if (null_suite) for (const auto &entry : null_branches) declared_variants += entry.variants;
+  else for (const auto &entry : expanded) declared_variants += entry.variants;
   if (breadth) for (const auto &entry : breadth_extras) declared_variants += entry.variants;
   auto kinds = body ? std::vector<fixture_kind>{} : choose_fixtures(all, seed, fixture_selected, chosen_fixture);
   const auto planned_variants = all ? (body ? offline_body::variant_count(breadth) : declared_variants) : 1;
   const auto planned_families = all ? (body ? offline_body::family_count(breadth)
-    : expanded.size() + (breadth ? breadth_extras.size() : 0)) : 1;
-  const auto planned_shapes = all ? (body ? (breadth ? 10 : 6) : (breadth ? 22 : 11)) : 1;
+    : null_suite ? null_branches.size() : expanded.size() + (breadth ? breadth_extras.size() : 0)) : 1;
+  const auto planned_shapes = all ? (body ? (breadth ? 10 : 6) : (null_suite ? 4 : breadth ? 22 : 11)) : 1;
   offline_pipeline::planned plan{
     static_cast<unsigned>(planned_variants * (body ? 1 : kinds.size())),
     planned_variants, static_cast<unsigned>(planned_families), static_cast<unsigned>(planned_shapes)
@@ -800,7 +843,7 @@ int report_pipeline(std::ostream &out, dialect d, bool body, bool all, std::uint
         add({"local-int", x.family, x.shape, x.variant, x.model_local == x.expected_local,
              x.text, std::to_string(x.model_local), std::to_string(x.expected_local)});
     } else {
-      const auto choices = choose_expanded(all, seed, breadth);
+      const auto choices = choose_expanded(all, seed, breadth, null_suite);
       for (const auto &f : ready)
         for (auto choice : choices) {
           auto x = render_expanded(d, root, f, choice);
@@ -817,6 +860,7 @@ int report_pipeline(std::ostream &out, dialect d, bool body, bool all, std::uint
   json(text, d == dialect::postgres ? "postgres" : "ivory-oracle");
   text << ",\"kind\":";
   json(text, body ? "procedure" : "select");
+  if (null_suite) text << ",\"suite\":\"null-branches\"";
   if (breadth) text << ",\"suite\":\"breadth\"";
   text << ",\"seed\":";
   if (all) text << "null"; else text << seed;
@@ -911,7 +955,7 @@ void usage(std::ostream &out)
   out << "Usage: sqlsmith --offline-select (--seed=uint32 | --all)\n"
       << "Closed SELECT ASTs on fixed in-memory fixtures; never contacts any database.\n"
       << "  --profile=postgres|ivory-oracle [--kind=select|procedure]\n"
-      << "  --pipeline [--breadth] [--fixture=baseline|duplicate-null|empty-buckets|empty-items]\n"
+      << "  --pipeline [--breadth | --null-branches] [--fixture=baseline|duplicate-null|empty-buckets|empty-items]\n"
       << "  Without --profile, keep the original 18-variant SELECT suite.\n"
       << "  Procedure bodies are fragments, never installed or executed.\n"
       << "No other arguments may be used with this mode.\n";
@@ -932,7 +976,7 @@ bool offline_select::requested(int argc, char *argv[])
 int offline_select::run(int argc, char *argv[], std::ostream &destination, std::ostream &error)
 {
   bool mode = false, all = false, seeded = false, help = false;
-  bool profiled = false, kind_set = false, body = false, pipeline = false, fixture_selected = false, breadth = false;
+  bool profiled = false, kind_set = false, body = false, pipeline = false, fixture_selected = false, breadth = false, null_suite = false;
   fixture_kind chosen_fixture = fixture_kind::baseline;
   dialect profile = dialect::postgres;
   std::uint32_t seed = 0;
@@ -942,6 +986,7 @@ int offline_select::run(int argc, char *argv[], std::ostream &destination, std::
     else if (arg == "--all" && !all) all = true;
     else if (arg == "--help" && !help) help = true;
     else if (arg == "--pipeline" && !pipeline) pipeline = true;
+    else if (arg == "--null-branches" && !null_suite) null_suite = true;
     else if (arg == "--breadth" && !breadth) breadth = true;
     else if (arg.compare(0, 10, "--fixture=") == 0 && !fixture_selected) {
       for (auto f : fixture_kinds) {
@@ -966,8 +1011,8 @@ int offline_select::run(int argc, char *argv[], std::ostream &destination, std::
   }
   if (mode && help && argc == 3) { usage(destination); return 0; }
   if (!mode || help || all == seeded || ((kind_set || pipeline) && !profiled) ||
-      (breadth && !pipeline) || (fixture_selected && (!pipeline || body))) { usage(error); return 2; }
-  if (pipeline) return report_pipeline(destination, profile, body, all, seed, fixture_selected, chosen_fixture, breadth);
+      (breadth && !pipeline) || (null_suite && (!pipeline || body || breadth)) || (fixture_selected && (!pipeline || body))) { usage(error); return 2; }
+  if (pipeline) return report_pipeline(destination, profile, body, all, seed, fixture_selected, chosen_fixture, breadth, null_suite);
   if (profiled) {
     try { return report_expanded(destination, profile, body, all, seed); }
     catch (const binding_error &e) {

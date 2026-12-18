@@ -19,7 +19,7 @@ enum class join_style { none, inner, left, full };
 enum class set_style { union_distinct, union_all, intersect_distinct, intersect_all, except_distinct, except_all };
 enum class limit_style { none, limit_offset, offset_fetch };
 enum class opcode { none, field, number, gte, eq, conjunction, disjunction, is_null,
-                    exists, not_exists, in_query, not_in_query, count, choose_int, coalesce_int, nvl_int, row_number, moving_nonnull_count };
+                    exists, not_exists, in_query, not_in_query, count, choose_int, coalesce_int, nvl_int, nullif_int, row_number, moving_nonnull_count };
 enum class family { project, filter, null_filter, derived_count, grouped_count,
                     correlated_exists, correlated_not_exists, filtered_exists };
 const std::array<family, 8> families{{

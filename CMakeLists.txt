@@ -127,6 +127,8 @@ if (BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_dialects.py" "$<TARGET_FILE:sqlsmith>")
         add_test(NAME offline_pipeline_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_pipeline.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME generated_nulls_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/compat_regression/test_generated_nulls.py" "$<TARGET_FILE:sqlsmith>")
         add_test(NAME offline_breadth_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_breadth.py" "$<TARGET_FILE:sqlsmith>")
     endif ()

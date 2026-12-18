@@ -105,6 +105,7 @@ const char *label(opcode operation)
   case opcode::choose_int: return "CASE";
   case opcode::coalesce_int: return "COALESCE";
   case opcode::nvl_int: return "NVL";
+  case opcode::nullif_int: return "NULLIF";
   case opcode::row_number: return "ROW_NUMBER";
   case opcode::moving_nonnull_count: return "COUNT_OVER_ROWS";
   default: throw std::logic_error("expected an offline operator");
@@ -402,7 +403,7 @@ std::shared_ptr<value_expr> bound_select::bind_expr(prod *parent, const expr &e)
       throw binding_error("logical operands must be boolean");
     return pred;
   }
-  case opcode::choose_int: case opcode::coalesce_int: case opcode::nvl_int: {
+  case opcode::choose_int: case opcode::coalesce_int: case opcode::nvl_int: case opcode::nullif_int: {
     bool searched = e.kind == opcode::choose_int;
     if (e.args.size() != (searched ? 3u : 2u)) throw binding_error("invalid scalar choice arity");
     if ((e.kind == opcode::nvl_int && profile != dialect::ivory_oracle) ||

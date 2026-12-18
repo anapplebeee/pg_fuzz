@@ -52,3 +52,22 @@ There are **69 distinct case IDs**: 39 shared, 8 for PG semantics and 22 specifi
 - [`compat_regression/`](compat_regression/) contains the fixed corpus, offline checker, disposable runner and tests.
 - [`README.org`](README.org) retains the upstream SQLsmith build instructions, authors and cautions. The original C++ tool has a different scope and operational risks; none of its execution paths are part of the matrix above.
 - SQLsmith was created by Andreas Seltenreich. This repository retains the [GPLv3 license](COPYING).
+
+### Generate, execute and verify a bounded SELECT family
+
+The native SQLsmith AST can generate a NULLIF projection or filter (two argument orders /
+two predicate shapes, three constants), with stable seeds and four synthetic fixtures:
+
+```sh
+./build/sqlsmith --offline-select --pipeline --null-branches --profile=postgres --seed=17
+python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
+  --profile postgres --bindir /path/to/postgresql-16/bin --evidence ./pg-nulls-report
+python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
+  --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin --evidence ./ivory-nulls-report
+```
+
+The verifier runs the actual generated SELECTs in a disposable single-user instance, never an existing
+database. Only the twelve registered variants are accepted. By default all 12 × 4 = 48 cases run per
+engine; add `--seed=17` to replay one. It compares ordered result rows, duplicates and NULLs to an
+independently implemented evaluator; mismatch or missing evidence exits 1. Evidence directories must
+be new. These counts measure this family, not coverage of PostgreSQL or IvorySQL grammar productions.

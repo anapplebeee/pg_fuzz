@@ -10,8 +10,8 @@ import verify_generated_nulls as v
 EXE = Path(sys.argv.pop(1)).resolve()
 
 
-def generated(profile, *args):
-    return subprocess.run([EXE, "--offline-select", "--pipeline", "--null-branches", "--profile="+profile, *args],
+def generated(profile, *args, suite="null-branches"):
+    return subprocess.run([EXE, "--offline-select", "--pipeline", "--"+suite, "--profile="+profile, *args],
                           capture_output=True, timeout=10, check=False)
 
 
@@ -48,6 +48,39 @@ class Nulls(unittest.TestCase):
     def test_old_modes_are_not_repurposed(self):
         for arg in ("--breadth", "--kind=procedure", "--null-branches"):
             self.assertEqual(generated("postgres", "--all", arg).returncode, 2)
+
+    def test_boolean_branch_truth_table(self):
+        for p in ("postgres", "ivory-oracle"):
+            gen = generated(p, "--all", suite="truth-branches")
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            raw = json.loads(gen.stdout)
+            keys = v.validate_generated(raw, p, None, "truth-branches")
+            self.assertEqual((len(keys), raw["post_test"]["distinct_shapes"]), (48, 4))
+            cases = {k: c for k, c in zip(keys, raw["doing_test"]["cases"])}
+            actual = cases["baseline", "truth_projection", 1]
+            self.assertEqual(actual["expected_rows"], [[1, 1], [2, 0], [3, 0], [4, 0], [5, 1]])
+            for k, c in cases.items():
+                self.assertEqual(c["expected_rows"], v.oracle(k))
+                self.assertIn("sys.lnnvl" if p == "ivory-oracle" else " IS NOT TRUE", c["sql"])
+            report = json.loads(generated(p, "--seed=17", suite="truth-branches").stdout)
+            self.assertEqual(len(v.validate_generated(report, p, 17, "truth-branches")), 1)
+            actual["sql"] = actual["sql"].replace("FROM sample_items", "FROM pg_catalog.pg_proc")
+            with self.assertRaisesRegex(ValueError, "unrecognized SQL"):
+                v.validate_generated(raw, p, None, "truth-branches")
+
+    def test_catalog_counts_identity_not_names(self):
+        prefix = "NG:PROC\tsys\t"
+        rows = [prefix + "lnnvl\tboolean\tboolean\tf\ti\tf\tivorysql_ora\t20000\t16",
+                prefix + "abs\tnumeric\tnumeric\tf\ti\tf\tivorysql_ora\t20001\t1700",
+                prefix + "abs\tnumeric\tnumeric\tf\ti\tf\tivorysql_ora\t20002\t1701",
+                prefix + "example\tinteger\t\\N\tp\tv\tt\t-\t20003\t23"]
+        c = v.catalog(rows)
+        self.assertEqual((c["ordinary_function_names"], c["ordinary_function_signatures"]), (2, 3))
+        self.assertEqual(c["by_kind"]["p"], 1)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            v.catalog(rows[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            v.catalog(rows + [rows[1]])
 
     def test_bad_values_and_truncated_receipts(self):
         self.assertEqual(v.check(RAW, [KEY], "postgres")["assessment"], "PASS")

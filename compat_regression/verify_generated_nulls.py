@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate typed SQL with SQLsmith, run its limited NULL suite locally, and check exact rows."""
+"""Verify SQLsmith NULL/boolean suites in fresh local single-user databases; no DSN."""
 import argparse
 import hashlib
 import itertools
@@ -17,12 +17,33 @@ FIXTURES = {"baseline": (ITEMS, BUCKETS),
             "duplicate-null": (ITEMS, [(10, 3), (10, 3), (20, 7), (None, 7), (40, 0)]),
             "empty-items": ([], BUCKETS), "empty-buckets": (ITEMS, [])}
 FAMILIES = ("nullif_projection", "nullif_filter")
+TRUTH_FAMILIES = ("truth_projection", "truth_filter")
+SUITES = {"null-branches": FAMILIES, "truth-branches": TRUTH_FAMILIES}
+CATALOG_SQL = (
+    "COPY (SELECT 'NG:PROC', n.nspname, p.proname, pg_catalog.oidvectortypes(p.proargtypes), "
+    "pg_catalog.pg_get_function_result(p.oid), p.prokind, p.provolatile, p.prosecdef, "
+    "COALESCE(e.extname, '-'), p.oid, p.proargtypes::text FROM pg_catalog.pg_proc p "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+    "LEFT JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass "
+    "AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass "
+    "AND d.objid = p.oid AND d.deptype = 'e' "
+    "LEFT JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid "
+    "WHERE n.nspname = 'sys' OR e.extname = 'ivorysql_ora' "
+    "ORDER BY n.nspname, p.proname, p.proargtypes) TO STDOUT;"
+)
 
 
-def locked_sql(family, n):
+def locked_sql(family, n, profile="postgres"):
     # Closed whitelist, not an alternate generator: execute only the text returned
     # by the native binary after matching this finite reviewed SQL vocabulary.
     t = (0, 3, 7)[n % 3]
+    if family in TRUTH_FAMILIES:
+        op = ">=" if n < 3 else "="
+        predicate = f"(i.score {op} {t})"
+        neg = f"sys.lnnvl({predicate})" if profile == "ivory-oracle" else f"({predicate} IS NOT TRUE)"
+        if family == TRUTH_FAMILIES[0]:
+            return f"SELECT i.id, CASE WHEN {neg} THEN 1 ELSE 0 END FROM sample_items AS i ORDER BY i.id NULLS LAST;"
+        return f"SELECT i.id, i.score FROM sample_items AS i WHERE {neg} ORDER BY i.id NULLS LAST;"
     if family == FAMILIES[0]:
         args = f"i.score, {t}" if n < 3 else f"{t}, i.score"
         return f"SELECT i.id, NULLIF({args}) FROM sample_items AS i ORDER BY i.id NULLS LAST;"
@@ -35,25 +56,32 @@ def oracle(key):
     fixture, family, n = key
     items, buckets = FIXTURES[fixture]
     t = (0, 3, 7)[n % 3]
+    if family in TRUTH_FAMILIES:
+        # Interpret from selected IDs, not the generator's AST, SQL or expected_rows.
+        true_ids = ({i for i, x, _ in items if x is not None and x >= t} if n < 3
+                    else {i for i, x, _ in items if x == t})
+        if family == TRUTH_FAMILIES[0]:
+            return [[i, int(i not in true_ids)] for i, _, _ in items]
+        return [[i, x] for i, x, _ in items if i not in true_ids]
     if family == FAMILIES[0]:
         return [[i, None if score == t else (score if n < 3 else t)] for i, score, _ in items]
     kept = [[k, w] for k, w in buckets if ((w is None or w == t) if n < 3 else (w is not None and w != t))]
     return sorted(kept, key=lambda x: (x[0] is None, x[0]))
 
 
-def validate_generated(report, profile, seed):
+def validate_generated(report, profile, seed, suite="null-branches"):
     cases = report["doing_test"]["cases"]
     if (report.get("suite"), report.get("profile"), report.get("seed"), report["post_test"]["status"]) != (
-        "null-branches", profile, seed, "PASS"
+        suite, profile, seed, "PASS"
     ):
         raise ValueError("invalid generation receipt")
-    univ = set(itertools.product(FIXTURES, FAMILIES, range(6)))
+    univ = set(itertools.product(FIXTURES, SUITES[suite], range(6)))
     keys = []
     for c in cases:
         key = c["fixture"], c["family"], c["variant"]
         if type(key[2]) is not int or key not in univ or key in keys:
             raise ValueError("unregistered or duplicate trial")
-        if c["sql"] != locked_sql(*key[1:]):
+        if c["sql"] != locked_sql(*key[1:], profile):
             raise ValueError("unrecognized SQL: nothing submitted")
         keys.append(key)
     if (seed is None and set(keys) != univ) or (seed is not None and len(keys) != 1):
@@ -68,7 +96,7 @@ def inserts(name, rows):
     return ["INSERT INTO " + name + " VALUES " + ",".join(tuples) + ";"]
 
 
-def batch(keys, cases, profile):
+def batch(keys, cases, profile, inventory=False):
     lines = ["BEGIN;"]
     if profile == "ivory-oracle":
         lines += ["SET LOCAL ivorysql.compatible_mode TO oracle;"]
@@ -87,10 +115,40 @@ def batch(keys, cases, profile):
         lines += [f"COPY (SELECT 'NG:BEGIN:{index}') TO STDOUT;",
                   "COPY (" + c["sql"][:-1] + ") TO STDOUT;",
                   f"COPY (SELECT 'NG:END:{index}') TO STDOUT;"]
+    if inventory:
+        lines += [CATALOG_SQL]
     return "\n".join(lines + ["ROLLBACK;", "COPY (SELECT 'NG:DONE') TO STDOUT;", ""])
 
 
-def check(raw, keys, profile):
+def catalog(lines):
+    rows = []
+    for line in lines:
+        if line.startswith("NG:PROC\t"):
+            _, *fields = line.split("\t")
+            if len(fields) != 10 or not fields[8].isdigit() or fields[4] not in {"f", "a", "w", "p"}:
+                raise ValueError("invalid compatibility catalog record")
+            rows.append(dict(zip(("schema","name","input_types","result","kind",
+                                  "volatility","security_definer","extension","oid","input_type_oids"), fields)))
+    ordinary = [r for r in rows if r["kind"] == "f"]
+    matching = [r for r in ordinary if (r["schema"], r["name"]) == ("sys", "lnnvl")
+                and r["input_type_oids"] == "16"
+                and r["result"] in {"boolean", "pg_catalog.bool"}]
+    if len(matching) != 1:
+        raise ValueError("expected exactly one sys.lnnvl(boolean) in Oracle catalog")
+    # Oracle display names collapse some distinct byte/char type identities.
+    if (len({r["oid"] for r in rows}) != len(rows)
+            or len({(r["schema"], r["name"], r["input_type_oids"]) for r in rows}) != len(rows)):
+        raise ValueError("duplicate signature in compatibility catalog")
+    return {"scope": "Default IvorySQL installation: namespace sys OR ivorysql_ora extension members",
+            "excluded": "implicit syntax; non-member pg_catalog functions; functions/extensions not installed",
+            "ordinary_function_names": len({(r["schema"], r["name"]) for r in ordinary}),
+            "ordinary_function_signatures": len(ordinary),
+            "by_kind": {k: sum(r["kind"] == k for r in rows) for k in ("f","a","w","p")},
+            "generated_suite_function_signatures": ["sys.lnnvl(boolean)"],
+            "catalog_signatures": rows}
+
+
+def check(raw, keys, profile, inventory=False):
     # --single can exit zero even after a statement error: markers, count,
     # ordering, metadata and diagnostics must all match, not just the exit.
     if re.search(r'\b(?:ERROR|FATAL|PANIC):', raw):
@@ -106,7 +164,7 @@ def check(raw, keys, profile):
     current = None
     done = False
     for line in lines:
-        if line.startswith(("NG:VERSION:", "NG:MODE:")):
+        if line.startswith(("NG:VERSION:", "NG:MODE:", "NG:PROC\t")):
             continue
         if line.startswith("NG:BEGIN:"):
             if done or current is not None or at >= len(keys) or line != f"NG:BEGIN:{at}":
@@ -132,9 +190,13 @@ def check(raw, keys, profile):
     if not done or set(rows) != set(keys):
         raise ValueError("incomplete result receipt")
     differences = [{"case": key, "expected": oracle(key), "actual": rows[key]} for key in keys if rows[key] != oracle(key)]
-    return {"engine": version[0], "actual_rows_checked": sum(len(value) for value in rows.values()),
+    result = {"engine": version[0], "actual_rows_checked": sum(len(value) for value in rows.values()),
             "cases_checked": len(keys), "cases_matched": len(keys) - len(differences),
             "differences": differences, "assessment": "MISMATCH" if differences else "PASS"}
+    if inventory:
+        result["oracle_compat_catalog"] = catalog(lines)
+        result["oracle_compat_catalog"]["full_suite_behavior_verified"] = len(keys) == 48 and not differences
+    return result
 
 
 def main():
@@ -142,23 +204,25 @@ def main():
     parser.add_argument("--sqlsmith", required=True, type=Path)
     parser.add_argument("--bindir", required=True, type=Path, help="trusted local PG16 or IvorySQL 6.0 installation; no DSN")
     parser.add_argument("--profile", required=True, choices=["postgres", "ivory-oracle"])
+    parser.add_argument("--suite", choices=SUITES, default="null-branches")
     parser.add_argument("--seed", type=int, help="one generated trial; default enumerates all twelve variants on four fixtures")
     parser.add_argument("--evidence", type=Path, help="new directory for immutable run artifacts")
     args = parser.parse_args()
+    inventory = args.suite == "truth-branches" and args.profile == "ivory-oracle"
     evidence = args.evidence
     if evidence:
         evidence.mkdir(mode=0o700, exist_ok=False)
     result = {"assessment": "ERROR", "generator_exit": None, "initdb_exit": None, "backend_exit": None,
-              "profile": args.profile, "seed": args.seed, "grammar_production_coverage": None}
+              "profile": args.profile, "suite": args.suite, "seed": args.seed, "grammar_production_coverage": None}
     try:
-        gen = subprocess.run([args.sqlsmith.resolve(), "--offline-select", "--pipeline", "--null-branches",
+        gen = subprocess.run([args.sqlsmith.resolve(), "--offline-select", "--pipeline", "--" + args.suite,
                               "--profile=" + args.profile, "--all" if args.seed is None else "--seed=" + str(args.seed)],
                              capture_output=True, timeout=15)
         result["generator_exit"] = gen.returncode
         gen.check_returncode()
         report = json.loads(gen.stdout)
-        keys = validate_generated(report, args.profile, args.seed)
-        sql = batch(keys, report["doing_test"]["cases"], args.profile).encode()
+        keys = validate_generated(report, args.profile, args.seed, args.suite)
+        sql = batch(keys, report["doing_test"]["cases"], args.profile, inventory).encode()
         result.update(variants_generated=len(set(k[1:] for k in keys)), trials_planned=len(keys),
                       sql_sha256=hashlib.sha256(sql).hexdigest())
         if evidence:
@@ -182,10 +246,15 @@ def main():
             if evidence:
                 (evidence / "backend.out").write_bytes(native.stdout)
             native.check_returncode()
-            result.update(check(native.stdout.decode(), keys, args.profile))
+            result.update(check(native.stdout.decode(), keys, args.profile, inventory))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result["error"] = str(exc)
     result["exit_code"] = int(result["assessment"] != "PASS")
+    if "oracle_compat_catalog" in result:
+        inventory_rows = result["oracle_compat_catalog"].pop("catalog_signatures")
+        if evidence:
+            (evidence / "oracle_compat_catalog.json").write_text(
+                json.dumps(inventory_rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     rendered = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if evidence:
         (evidence / "report.json").write_text(rendered, encoding="utf-8")

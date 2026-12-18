@@ -97,6 +97,8 @@ const char *label(opcode operation)
   case opcode::conjunction: return "AND";
   case opcode::disjunction: return "OR";
   case opcode::is_null: return "IS NULL";
+  case opcode::not_true: return "IS NOT TRUE";
+  case opcode::lnnvl: return "sys.lnnvl";
   case opcode::exists: return "EXISTS";
   case opcode::not_exists: return "NOT EXISTS";
   case opcode::count: return "COUNT(*)";
@@ -327,6 +329,17 @@ struct int_choice final : value_expr {
   }
 };
 
+struct truth_check final : bool_expr {
+  opcode code;
+  std::shared_ptr<value_expr> operand;
+  truth_check(prod *p, opcode kind) : bool_expr(p), code(kind) {}
+  void out(std::ostream &o) override {
+    if (code == opcode::lnnvl) o << label(code) << '(' << *operand << ')';
+    else o << '(' << *operand << " IS NOT TRUE)";
+  }
+  void accept(prod_visitor *v) override { v->visit(this); operand->accept(v); }
+};
+
 struct null_check final : bool_expr {
   std::shared_ptr<value_expr> operand;
   explicit null_check(prod *p) : bool_expr(p) {}
@@ -377,6 +390,15 @@ std::shared_ptr<value_expr> bound_select::bind_expr(prod *parent, const expr &e)
     if (!visible.schema->inttype->consistent(test->needle->type))
       throw binding_error("invalid membership type");
     return test;
+  }
+  case opcode::not_true: case opcode::lnnvl: {
+    if (e.args.size() != 1 || (e.kind == opcode::lnnvl) != (profile == dialect::ivory_oracle))
+      throw binding_error("invalid boolean test or profile");
+    auto pred = std::make_shared<truth_check>(parent, e.kind);
+    pred->operand = bind_expr(pred.get(), e.args.front());
+    if (!visible.schema->booltype->consistent(pred->operand->type))
+      throw binding_error("boolean test requires a boolean operand");
+    return pred;
   }
   case opcode::is_null: {
     if (e.args.size() != 1) throw binding_error("invalid null check");

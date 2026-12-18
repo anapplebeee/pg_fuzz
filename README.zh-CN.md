@@ -67,3 +67,16 @@ python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith 
 加 `--seed=17` 可重放单例。核验器只接收该生成器限定的 12 个只读变体，在新建的单用户临时库执行其实际输出，
 逐行核对顺序、重复值、NULL 和空结果。预期值独立计算；错误、缺收据、结果不符均返回 1。证据目录不可覆盖。
 此数字不是全库语法覆盖率；不执行过程体，不连接任何已有数据库，也不构成与 Oracle Database 的对照。
+
+### Oracle 模式三值逻辑和函数目录
+
+```sh
+python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
+  --suite truth-branches --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin \
+  --evidence ./ivory-truth-report
+```
+
+PostgreSQL 16 可用 `--profile postgres` 走标准 `IS NOT TRUE` 对照。原生 C++ 生成投影/过滤、两种比较及三个常量，
+每库 12 变体 × 4 夹具；均包含针对 TRUE、FALSE、NULL 三种结果的检查。IvorySQL 本机回执另外按注册签名列出
+`sys` 或 `ivorysql_ora` 扩展成员，此语句族实际只覆盖其中的 `sys.lnnvl(boolean)`，其余只盘点、不批量调用。
+该目录不是 Oracle Database 函数全集，也不包含不以函数注册的语法表达式或核心 PostgreSQL 函数。

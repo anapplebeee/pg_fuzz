@@ -71,3 +71,20 @@ database. Only the twelve registered variants are accepted. By default all 12 ×
 engine; add `--seed=17` to replay one. It compares ordered result rows, duplicates and NULLs to an
 independently implemented evaluator; mismatch or missing evidence exits 1. Evidence directories must
 be new. These counts measure this family, not coverage of PostgreSQL or IvorySQL grammar productions.
+
+### Oracle-mode boolean selection and compatibility catalog
+
+```sh
+python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
+  --suite truth-branches --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin \
+  --evidence ./ivory-truth-report
+```
+
+Use `--profile postgres` and a PG16 binary directory for the standard `IS NOT TRUE` counterpart.
+The C++ generator uses projections and filters with two comparisons and three constants per
+family; it covers all three boolean inputs, including an unknown comparison on a NULL score.
+There are 12 native variants × four fixtures per engine. The Oracle-mode receipt separately
+inventories registered `sys`/ivorysql_ora extension signatures on the tested installation.
+Only `sys.lnnvl(boolean)` in that catalog is exercised by this generated suite. Other entries
+are inventory only; the catalog excludes implicit SQL expressions and non-extension
+PostgreSQL system functions, and is not an Oracle Database function index.

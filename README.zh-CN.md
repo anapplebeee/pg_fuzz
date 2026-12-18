@@ -4,6 +4,17 @@
 
 用同一组小规模、可复现的 SQL 用例验证 **PostgreSQL** 和 **IvorySQL**，逐项看清预期值、实测值和差异。固定回归套件独立于原有 [SQLsmith](https://github.com/anse1/sqlsmith) C++ 代码，不需要编译或调用 SQLsmith。
 
+## 各组件的职责
+
+| 组件 | 职责 |
+| --- | --- |
+| 原生 C++（`sqlsmith --offline-select`） | 通过 SQLsmith 的 AST 生成 SQL，并在内存夹具上核对；这个命令不把生成语句交给数据库执行。 |
+| [固定兼容性用例与核验](compat_regression/README.zh-CN.md) | `corpus.py` 定义固定语句与预期，`run.py` 生成计划、复核已保存的回执，`verify_local.py` 在一次性单用户测试库执行计划。该套件不调用 SQLsmith。 |
+| [生成用例执行核验器](compat_regression/verify_generated_nulls.py) | 接收原生生成器的限定输出，在一次性测试库执行，并按顺序逐行核对实测结果与独立预期。不是另一套 SQL 生成器。 |
+| Python `test_*.py` 脚本 | 测试驱动，不是另一套业务入口。部分测试需要原生可执行文件，`compat_regression.test_run` 则无需它即可检查固定回执。 |
+
+原生流程和固定回归报告都沿用三阶段命名，但内存核验通过不能替代真库结果，也不能证明固定回归的回执有效。
+
 ## 原生 SQLsmith：离线 SELECT
 
 [编译 SQLsmith](README.org) 后，在构建目录执行 `./sqlsmith --offline-select --all` 或 `./sqlsmith --offline-select --seed=0`。该入口使用原生目录、作用域与类型化表达式，绑定两张合成表上的 8 种 SELECT 结构、18 个变体。它不连接数据库、不进入原版随机语句调度。加 `--profile=postgres` 或 `--profile=ivory-oracle` 可启用新增树：每方言新增 9 类 SELECT、37 个变体；指定 `--kind=procedure` 则输出 6 类过程体、24 个变体，只生成不安装。匹配数只代表内存核验，既不是语法覆盖率，也不计入下方的真库矩阵。详见[绑定原理与验证口径](OFFLINE-SELECT.zh-CN.md)。
@@ -15,7 +26,7 @@
 在仓库根目录使用 Python 3.10+，只依赖标准库。下面两条命令**不需要数据库**：
 
 ```sh
-python3 -m unittest discover -s compat_regression -v
+python3 -B -m unittest -v compat_regression.test_run
 python3 compat_regression/run.py plan --profile ivory-oracle --seed 17
 ```
 

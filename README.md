@@ -4,6 +4,17 @@
 
 Run the same small, deterministic SQL examples against **PostgreSQL** and **IvorySQL** and see exactly where their results differ from the expected values. The fixed regression suite is separate from the original [SQLsmith](https://github.com/anse1/sqlsmith) C++ sources. It does not build or invoke SQLsmith.
 
+## What each component does
+
+| Component | Responsibility |
+| --- | --- |
+| Native C++ (`sqlsmith --offline-select`) | Generates SQL with the SQLsmith AST and checks it against in-memory fixtures. This command does not ask a database to execute the SQL. |
+| [Fixed compatibility fixtures and checker](compat_regression/README.md) | `corpus.py` defines fixed statements and expected results. `run.py` prepares the plan and checks saved receipts; `verify_local.py` executes the plan in a disposable single-user database. This suite does not call SQLsmith. |
+| [Generated-case verifier](compat_regression/verify_generated_nulls.py) | Takes selected output from the native generator and checks the actual ordered rows in a disposable database against independent expectations. It is not a second generator. |
+| Python `test_*.py` scripts | Test drivers, not alternative application entry points. Some check the native CLI and require its binary; `compat_regression.test_run` tests the fixed checker without it. |
+
+Both the native pipeline and fixed regression reports name three stages. A native in-memory match does not replace a database result or certify a fixed-suite receipt.
+
 ## Native SQLsmith: offline SELECT
 
 After [building SQLsmith](README.org), run `./sqlsmith --offline-select --all` or `./sqlsmith --offline-select --seed=0` from the build directory. This entry point uses SQLsmith's own catalog, scopes and typed expressions against two synthetic tables. It binds 18 variants across 8 SELECT shapes, without connecting to a database or entering the original statement generator. The baseline JSON is unchanged. Add `--profile=postgres` or `--profile=ivory-oracle` to select the expanded generator, with `--kind=select` (default) or `--kind=procedure`. Each profile emits 37 bounded SELECT variants across 9 families and 24 procedure-body fragments across 6 families. Counts describe in-memory checks, not engine parser acceptance, grammar coverage or the database matrix below. [Implementation notes (Chinese)](OFFLINE-SELECT.zh-CN.md).
@@ -15,7 +26,7 @@ Add `--pipeline` (with an explicit dialect) to run native `pre_test → doing_te
 From the repository root, use Python 3.10+ (standard library only). These commands do **not** need a database:
 
 ```sh
-python3 -m unittest discover -s compat_regression -v
+python3 -B -m unittest -v compat_regression.test_run
 python3 compat_regression/run.py plan --profile ivory-oracle --seed 17
 ```
 

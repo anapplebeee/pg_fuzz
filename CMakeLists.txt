@@ -121,6 +121,11 @@ if (BUILD_TESTING)
     add_test(NAME offline_pipeline COMMAND test_offline_pipeline)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
+        # Fixed receipt/checker tests use synthetic data and mocked DB processes.
+        if (Python3_VERSION VERSION_GREATER_EQUAL "3.10")
+            add_test(NAME fixed_compatibility_receipts COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/compat_regression/test_run.py")
+        endif ()
         add_test(NAME offline_select_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_select.py" "$<TARGET_FILE:sqlsmith>")
         add_test(NAME offline_dialects_cli COMMAND "${Python3_EXECUTABLE}"

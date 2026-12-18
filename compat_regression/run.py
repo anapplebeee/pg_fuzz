@@ -165,15 +165,15 @@ def extract_receipts(plan: Plan, text: str) -> tuple[dict[str, Any], list[str], 
     prior = -1
     active = None
     for line_no, raw_line in enumerate(text.splitlines(), 1):
-        diagnostic = DIAGNOSTIC.search(raw_line)
-        if diagnostic:
-            diagnostics.append({"line": line_no, "case": active,
-                                "severity": diagnostic[1], "message": diagnostic[2][:240]})
         line = raw_line.strip()
         wrapped = SINGLE_ROW.fullmatch(line)
         if wrapped:
             line = wrapped[1]
         if not line.startswith("pgcr-"):
+            # A wrapped row is data, even when a malformed marker prevents replay.
+            if not wrapped and (diagnostic := DIAGNOSTIC.search(raw_line)):
+                diagnostics.append({"line": line_no, "case": active,
+                                    "severity": diagnostic[1], "message": diagnostic[2][:240]})
             continue
         parsed = RECORD.fullmatch(line)
         if not parsed:

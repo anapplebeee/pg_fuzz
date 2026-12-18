@@ -75,6 +75,9 @@ def execute(plan: run.Plan, bindir: Path, evidence: Path | None) -> dict:
     report["native"] = native
     if native["initdb_exit"] != 0 or native["backend_exit"] != 0:
         report["assessment"] = "EXECUTION_ERROR"
+        # Keep matching receipt counts for diagnosis, but do not advertise a
+        # success rate for a run whose native process failed or did not finish.
+        report["post_test"]["success_rate"] = None
     if evidence:
         (evidence / "plan.sql").write_bytes(sql)
         (evidence / "receipt.out").write_bytes(output)

@@ -1,4 +1,5 @@
 """Structured synthetic receipts exercise the checker, not any database."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -194,6 +195,22 @@ class FixedTests(unittest.TestCase):
         self.assertEqual(report["assessment"], "PASS")
         self.assertEqual(report["post_test"]["execution_coverage"], {"observed": 47, "planned": 47})
 
+    def test_diagnostic_words_in_result_data_are_not_backend_errors(self):
+        original, *rest = self.plan.cases
+        plan = replace(self.plan, cases=(replace(
+            original, expected=["ERROR: an order-status label", "FATAL: a text value",
+                                "PANIC: another text value"]), *rest))
+        raw = receipts(plan)
+        wrapped = "\n".join(
+            f'\t 1: receipt = "{line}" (typeid = 25, len = -1)'
+            for line in raw.splitlines()
+        )
+        for receipt in (raw, wrapped):
+            with self.subTest(wrapped=(receipt == wrapped)):
+                report = fixed.post_test(plan, receipt)
+                self.assertEqual(report["assessment"], "PASS")
+                self.assertEqual(report["post_test"]["database_diagnostics"], [])
+
     def test_cli_acceptance_and_failing_exit(self):
         def call(*args):
             return subprocess.run([sys.executable, "-B", fixed.__file__, *args],
@@ -253,6 +270,8 @@ class LocalTests(unittest.TestCase):
         report = verify_local.execute(self.plan, self.bindir, None)
         self.assertEqual(report["native"]["backend_exit"], 3)
         self.assertEqual(report["assessment"], "EXECUTION_ERROR")
+        self.assertEqual(report["doing_test"]["matched"], len(self.plan.cases))
+        self.assertIsNone(report["post_test"]["success_rate"])
 
     @mock.patch.object(subprocess, "run")
     def test_initdb_failure_or_timeout_never_runs_backend(self, call):

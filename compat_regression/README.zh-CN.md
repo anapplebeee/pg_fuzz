@@ -35,7 +35,7 @@ python3 compat_regression/run.py post_test --profile ivory-oracle \
 2. **doing_test：逐条执行。** 每项都有开始标记、保存点、可选的固定准备语句和一个结果数组。检查后回滚到本项保存点，避免增删改影响后续用例。种子是 32 位无符号整数，只决定顺序与三组取值之一，不改变 SQL 结构或抽掉用例。种子 `0`、`4`、`17` 分别使用 `(1,2)`、`(11,12)`、`(101,102)`。
 3. **post_test：核对结果。** 结束时再次验证计数和求和。整个事务回滚后，检查当前临时模式是否残留 `cr_` 关系或例程，再移除临时数据库集群。[`run.py`](run.py) 核对计划指纹、回执唯一性和顺序、运行环境以及 JSON 值及类型。`true`、`1`、`1.0` 和 `"1"` 不等价。没有收到结果也不等于收到了空数组。
 
-[本地执行器](verify_local.py) 只执行内置计划，不接受外部 SQL、连接串、角色、现有数据目录或额外服务参数。初始化和后端各限时 90 秒，单条语句限时 5 秒。原生报告包含进程退出码、两份二进制、SQL 和原始合并输出的 SHA-256。可选的 `--evidence` 目录保存 `plan.sql`、`receipt.out`、`report.json`。请保留原件：离线复核只检查回执一致性，**不认证来源，也不替代原始退出码**。回执须为 UTF-8，最多 1 MiB。`pgcr-v2` 拒绝旧版或混合回执，`pgcr-v1` 回执请使用原提交复核。
+[本地执行器](verify_local.py) 只执行内置计划，不接受外部 SQL、连接串、角色、现有数据目录或额外服务参数。初始化和后端各限时 90 秒，单条语句限时 5 秒。原生报告包含进程退出码、两份二进制、SQL 和原始合并输出的 SHA-256。可选的 `--evidence` 目录保存 `plan.sql`、`receipt.out`、`report.json`。原生阶段失败时，仍保留已收到的用例统计供排查，但成功率为 `null`。请保留原件：离线复核只检查回执一致性，**不认证来源，也不替代原始退出码**。回执须为 UTF-8，最多 1 MiB。`pgcr-v2` 拒绝旧版或混合回执，`pgcr-v1` 回执请使用原提交复核。
 
 ## 三种模式与用例清单
 
@@ -76,3 +76,12 @@ python3 compat_regression/run.py post_test --profile ivory-oracle \
 - 套件只验证单会话固定数据，不测并发、外部服务器、任意 DDL、权限变更或上游生成器。没有运行 Oracle Database。没有统计 `gram.y` 或 `pl_gram.y` 产生式，`grammar_production_coverage` 固定标记为 `NOT_MEASURED`。
 
 新增场景时，在 [`corpus.py`](corpus.py) 中同时添加查询、独立的带类型预期值和稳定 ID，确保结果顺序确定，再更新[测试](test_run.py)与双语指南。改变实测数字前，请用三组数据分别复验三个模式。
+
+无需数据库即可运行合成回执与校验器的单元测试：
+
+```sh
+python3 -B -m unittest compat_regression.test_run
+```
+
+CMake 构建启用测试且使用 Python 3.10+ 时，也可通过
+`(cd build && ctest -R '^fixed_compatibility_receipts$' --output-on-failure)` 运行。

@@ -35,7 +35,7 @@ python3 compat_regression/run.py post_test --profile ivory-oracle \
 2. **doing_test.** Each case has an entry marker, a savepoint, optional fixed setup and a single result array. The subsequent rollback to its savepoint prevents an insert, update or delete from changing later cases. A seed (unsigned 32-bit) selects the order and one of three integer pairs; it never drops tests or changes SQL structures. Seeds `0`, `4` and `17` use `(1,2)`, `(11,12)` and `(101,102)`, respectively.
 3. **post_test.** The final counts and sums must match the initial contract. After transaction rollback, the suite checks for remaining `cr_` relations and routines in the session's temporary schema. The temporary cluster is then removed. [`run.py`](run.py) verifies the plan fingerprint, ordered unique markers, metadata and typed JSON values. JSON `true`, `1`, `1.0` and `"1"` are different. A missing result is never an empty array.
 
-The [local launcher](verify_local.py) supports only the built-in plan. It accepts no SQL file, connection string, role, existing data directory, or server options. Native stages have 90-second timeouts and a five-second per-statement timeout. The native command records process exit codes and SHA-256 hashes of both binaries, emitted SQL and raw combined output. An optional `--evidence` directory contains `plan.sql`, `receipt.out` and `report.json`. Keep the originals: offline replay checks receipt consistency, **not** native exit codes or provenance. The input limit is 1 MiB, UTF-8. The `pgcr-v2` protocol rejects old or mixed receipts. Use the original checkout for `pgcr-v1` receipts.
+The [local launcher](verify_local.py) supports only the built-in plan. It accepts no SQL file, connection string, role, existing data directory, or server options. Native stages have 90-second timeouts and a five-second per-statement timeout. The native command records process exit codes and SHA-256 hashes of both binaries, emitted SQL and raw combined output. An optional `--evidence` directory contains `plan.sql`, `receipt.out` and `report.json`. A failed native stage leaves the best-effort case counts visible, but sets the success rate to `null`. Keep the originals: offline replay checks receipt consistency, **not** native exit codes or provenance. The input limit is 1 MiB, UTF-8. The `pgcr-v2` protocol rejects old or mixed receipts. Use the original checkout for `pgcr-v1` receipts.
 
 ## Profile matrix
 
@@ -76,3 +76,12 @@ The shared `coalesce_nullif_case` checks the SQL predicate `COALESCE(NULL,0,4)=0
 - This is one session with fixed data, not a test of concurrency, foreign servers, arbitrary DDL, privilege changes or the upstream generator. No Oracle Database was run. No `gram.y` or `pl_gram.y` production counter is installed; `grammar_production_coverage` remains `NOT_MEASURED`.
 
 For changes, add the query and independent typed expectation together in [`corpus.py`](corpus.py), use a stable ID, preserve deterministic ordering, and update [the tests](test_run.py) and both language guides. Recheck all three profiles with the three fixture pairs before changing reported counts.
+
+To run the synthetic receipt/checker tests without any database:
+
+```sh
+python3 -B -m unittest compat_regression.test_run
+```
+
+From a CMake build with Python 3.10+ and testing enabled, use
+`(cd build && ctest -R '^fixed_compatibility_receipts$' --output-on-failure)`.

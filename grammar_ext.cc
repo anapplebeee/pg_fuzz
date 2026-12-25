@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "grammar.hh"
 #include "grammar_ext.hh"
 #include "grammar_manifest.hh"
+#include "keyword_manifest.hh"
 #include "schema.hh"
 #include "expr.hh"
 #include "prod.hh"
@@ -1439,10 +1441,11 @@ struct reindex_stmt : prod {
     if (!col)
       fail("no btree-indexable column for REINDEX");
     string idx = s->stmt_uid("sqlsmith_idx_re");
+    string qualified_idx = tab->schema + "." + idx;
     ostringstream out;
     out << "create index " << idx << " on " << tab->ident() << " ("
         << s->schema->generator->render_column_name(col->name)
-        << "); reindex index " << idx;
+        << "); reindex index " << qualified_idx;
     text = out.str();
   }
   virtual void out(ostream &out) { out << text; }
@@ -1843,6 +1846,16 @@ shared_ptr<prod> make_text_stmt(struct scope *s, const string &text)
 /* ------------------------------------------------------------------ */
 
 bool available_always(struct scope *) { return true; }
+
+// Registered in the coverage table for grammar completeness, but not emitted
+// into live runs because the server lacks the required feature or fixture.
+bool available_syntax_only(struct scope *) { return false; }
+
+bool available_pg_only(struct scope *s)
+{
+  return s && s->schema && s->schema->generator &&
+         !s->schema->generator->supports_ivory_family();
+}
 
 bool available_base_table(struct scope *s)
 {
@@ -2628,7 +2641,149 @@ const vector<statement_family> &base_family_table()
     { "vacuum", "VacuumStmt",
       "VACUUM table (executed outside a transaction block)",
       1, true, available_base_table,
-      [](struct scope *s) -> shared_ptr<prod> { return make_shared<vacuum_stmt>((prod *)0, s); } }
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<vacuum_stmt>((prod *)0, s); } },
+    { "cluster", "ClusterStmt",
+      "CREATE TABLE + INDEX + CLUSTER table USING index (PostgreSQL only)",
+      1, true, available_pg_only,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string t = s->stmt_uid("sqlsmith_cluster_tbl");
+        string idx = s->stmt_uid("sqlsmith_cluster_idx");
+        return make_text_stmt(s, "create table " + t +
+                              " (a integer); create index " + idx +
+                              " on " + t + " (a); cluster " + t +
+                              " using " + idx);
+      } },
+    { "alter_subscription", "AlterSubscriptionStmt",
+      "CREATE SUBSCRIPTION ... WITH (connect = false) + ALTER SUBSCRIPTION",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string sub = s->stmt_uid("sqlsmith_sub_alt");
+        string pub = s->stmt_uid("sqlsmith_pub_alt");
+        string sql = "create subscription " + sub +
+                     " connection 'host=127.0.0.1 port=1 dbname=postgres'"
+                     " publication " + pub +
+                     " with (connect = false); alter subscription " + sub;
+        switch (d6() % 3) {
+        case 0: sql += " set (synchronous_commit = off)"; break;
+        case 1: sql += " set (slot_name = none)"; break;
+        default:
+          sql += " connection 'host=127.0.0.1 port=2 dbname=postgres'";
+          break;
+        }
+        return make_text_stmt(s, sql);
+      } },
+    { "alter_system", "AlterSystemStmt",
+      "ALTER SYSTEM RESET work_mem (autocommit on the disposable test cluster)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "alter system reset work_mem");
+      } },
+    { "copy", "CopyStmt",
+      "COPY (SELECT 1) TO STDOUT (libpq COPY OUT stream is drained)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "copy (select 1) to stdout");
+      } },
+    { "create_assertion", "CreateAssertionStmt",
+      "CREATE ASSERTION (syntax registered; PostgreSQL reports not yet implemented)",
+      1, true, available_syntax_only,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "create assertion " +
+                              s->stmt_uid("sqlsmith_assertion") +
+                              " check (true)");
+      } },
+    { "create_subscription", "CreateSubscriptionStmt",
+      "CREATE SUBSCRIPTION ... WITH (connect = false, create_slot = false, enabled = false)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string sub = s->stmt_uid("sqlsmith_sub");
+        string pub = s->stmt_uid("sqlsmith_pub_sub");
+        return make_text_stmt(s, "create subscription " + sub +
+                              " connection 'host=127.0.0.1 port=1 dbname=postgres'"
+                              " publication " + pub +
+                              " with (connect = false, create_slot = false, "
+                              "enabled = false)");
+      } },
+    { "create_tablespace", "CreateTableSpaceStmt",
+      "CREATE TABLESPACE (syntax registered; needs a pre-provisioned empty directory)",
+      1, true, available_syntax_only,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "create tablespace " +
+                              s->stmt_uid("sqlsmith_ts") +
+                              " location '/tmp/sqlsmith_ts'");
+      } },
+    { "create_transform", "CreateTransformStmt",
+      "CREATE FUNCTION internal IMMUTABLE + CREATE TRANSFORM ... FROM SQL",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_tf_fn");
+        return make_text_stmt(s, "create function " + fn +
+                              "(internal) returns internal language internal "
+                              "immutable as 'int4send'; create transform for int4 "
+                              "language plpgsql (from sql with function " + fn +
+                              "(internal))");
+      } },
+    { "createdb", "CreatedbStmt",
+      "CREATE DATABASE followed by DROP DATABASE (autocommit pair)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string db = s->stmt_uid("sqlsmith_db");
+        return make_text_stmt(s, "create database " + db +
+                              "; drop database " + db);
+      } },
+    { "drop_subscription", "DropSubscriptionStmt",
+      "CREATE SUBSCRIPTION with slot_name=NONE + DROP SUBSCRIPTION",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string sub = s->stmt_uid("sqlsmith_sub_drop");
+        string pub = s->stmt_uid("sqlsmith_pub_drop");
+        return make_text_stmt(s, "create subscription " + sub +
+                              " connection 'host=/nonexistent' publication " +
+                              pub + " with (connect = false, enabled = false, "
+                              "create_slot = false, slot_name = NONE); "
+                              "drop subscription " + sub);
+      } },
+    { "drop_tablespace", "DropTableSpaceStmt",
+      "DROP TABLESPACE IF EXISTS (autocommit no-op)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "drop tablespace if exists " +
+                              s->stmt_uid("sqlsmith_ts_drop"));
+      } },
+    { "drop_transform", "DropTransformStmt",
+      "CREATE FUNCTION + CREATE TRANSFORM + DROP TRANSFORM",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_tf_drop_fn");
+        return make_text_stmt(s, "create function " + fn +
+                              "(internal) returns internal language internal "
+                              "immutable as 'int4send'; create transform for int4 "
+                              "language plpgsql (from sql with function " + fn +
+                              "(internal)); drop transform for int4 language plpgsql");
+      } },
+    { "dropdb", "DropdbStmt",
+      "CREATE DATABASE + DROP DATABASE WITH (FORCE) (autocommit)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string db = s->stmt_uid("sqlsmith_db_drop");
+        return make_text_stmt(s, "create database " + db +
+                              "; drop database " + db + " with (force)");
+      } },
+    { "import_foreign_schema", "ImportForeignSchemaStmt",
+      "IMPORT FOREIGN SCHEMA (syntax registered; needs a configured FDW handler)",
+      1, true, available_syntax_only,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "import foreign schema public from server " +
+                              s->stmt_uid("sqlsmith_fdw_srv") +
+                              " into public");
+      } },
+    { "sec_label", "SecLabelStmt",
+      "SECURITY LABEL (syntax registered; no security label provider is loaded)",
+      1, true, available_syntax_only,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s,
+                              "security label on database postgres is 'sqlsmith'");
+      } }
   };
   return families;
 }
@@ -2638,6 +2793,30 @@ const vector<statement_family> &base_family_table()
 shared_ptr<table_ref> make_table_func_ref(prod *p)
 {
   return make_shared<table_func_ref>(p);
+}
+
+vector<statement_family> ivory_statement_families()
+{
+  static const vector<statement_family> families = {
+    { "repack", "RepackStmt",
+      "REPACK table on IvorySQL",
+      1, true, available_base_table,
+      [](struct scope *s) -> shared_ptr<prod> {
+        table *t = pick_user_base_table(s);
+        return make_text_stmt(s, "repack " + t->ident());
+      } },
+    { "wait", "WaitStmt",
+      "WAIT FOR LSN with primary_flush/standby_replay completion mode",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        const char *mode = (s->schema && s->schema->in_recovery)
+          ? "standby_replay" : "primary_flush";
+        return make_text_stmt(s, "wait for lsn '0/0' with (mode " +
+                              string(mode) +
+                              ", timeout 1000, no_throw true)");
+      } }
+  };
+  return families;
 }
 
 shared_ptr<table_ref> make_values_table_ref(prod *p)
@@ -2655,12 +2834,165 @@ shared_ptr<prod> statement_factory(struct scope *s)
   return native_statement_factory(s);
 }
 
+namespace {
+
+bool safe_only_mode = false;
+std::string last_family_name;
+bool last_family_autocommit = false;
+bool last_family_safe = true;
+
+bool starts_with(const char *name, const char *prefix)
+{
+  if (!name || !prefix)
+    return false;
+  size_t n = strlen(prefix);
+  return strncmp(name, prefix, n) == 0;
+}
+
+bool is_admin_family(const char *name)
+{
+  if (!name)
+    return false;
+  static const char *admin_names[] = {
+    "create_role", "create_user", "create_group", "alter_role",
+    "alter_role_set", "alter_group", "drop_role", "grant_role",
+    "revoke_role", "reassign_owned", "create_plang", "create_event_trig",
+    "alter_event_trig", "create_publication", "alter_publication",
+    "create_am", "alter_object_depends", "alter_tsdictionary",
+    "alter_tsconfiguration", "create_conversion", "load_library",
+    "create_extension", "alter_extension", "alter_extension_contents",
+    "create_fdw", "alter_fdw", "create_foreign_server", "alter_foreign_server",
+    "create_foreign_table", "create_user_mapping", "alter_user_mapping",
+    "drop_user_mapping", "drop_owned", "alter_database",
+    "alter_database_set", "alter_tablespace", "vacuum", "cluster",
+    "alter_subscription", "alter_system", "copy", "create_assertion",
+    "create_subscription", "create_tablespace", "create_transform",
+    "createdb", "drop_subscription", "drop_tablespace", "drop_transform",
+    "dropdb", "import_foreign_schema", "sec_label", "repack", "wait",
+    "checkpoint"
+  };
+  for (const char *n : admin_names)
+    if (strcmp(name, n) == 0)
+      return true;
+  return starts_with(name, "grant_") || starts_with(name, "revoke_") ||
+         starts_with(name, "alter_role_");
+}
+
+} // namespace
+
+const char *family_feature(const char *name)
+{
+  if (!name)
+    return "misc";
+  if (starts_with(name, "oracle_"))
+    return "oracle";
+  if (strcmp(name, "repack") == 0 || strcmp(name, "wait") == 0)
+    return "ivory";
+  if (starts_with(name, "select_") || starts_with(name, "values_") ||
+      starts_with(name, "table_"))
+    return "query";
+  if (starts_with(name, "insert_") || starts_with(name, "update") ||
+      starts_with(name, "delete") || starts_with(name, "merge"))
+    return "dml";
+  if (starts_with(name, "transaction") || starts_with(name, "declare_cursor") ||
+      starts_with(name, "fetch_") || starts_with(name, "close_") ||
+      starts_with(name, "execute_") || strcmp(name, "prepare") == 0 ||
+      strcmp(name, "deallocate") == 0 || strcmp(name, "listen") == 0 ||
+      starts_with(name, "set_") || strcmp(name, "reset") == 0)
+    return "session_control";
+  if (strcmp(name, "do") == 0 || strcmp(name, "call") == 0 ||
+      starts_with(name, "create_function") ||
+      starts_with(name, "alter_function") ||
+      starts_with(name, "drop_function") ||
+      starts_with(name, "create_procedure") ||
+      starts_with(name, "drop_procedure") ||
+      starts_with(name, "create_aggregate") ||
+      starts_with(name, "drop_aggregate"))
+    return "procedural";
+  if (starts_with(name, "grant_") || starts_with(name, "revoke_") ||
+      starts_with(name, "create_role") || starts_with(name, "create_user") ||
+      starts_with(name, "create_group") || starts_with(name, "alter_role") ||
+      starts_with(name, "alter_group") || starts_with(name, "drop_role") ||
+      starts_with(name, "reassign_owned") || starts_with(name, "drop_owned"))
+    return "dcl";
+  if (strcmp(name, "copy") == 0)
+    return "bulk";
+  if (strcmp(name, "vacuum") == 0 || strcmp(name, "cluster") == 0 ||
+      strcmp(name, "checkpoint") == 0 || strcmp(name, "reindex") == 0 ||
+      starts_with(name, "analyze"))
+    return "maintenance";
+  if (starts_with(name, "create_") || starts_with(name, "alter_") ||
+      starts_with(name, "drop_") || strcmp(name, "rename") == 0 ||
+      strcmp(name, "comment") == 0 || strcmp(name, "refresh_matview") == 0)
+    return "ddl";
+  return "misc";
+}
+
+bool family_privileged(const char *name)
+{
+  return is_admin_family(name);
+}
+
+bool family_autocommit(const char *name)
+{
+  if (!name)
+    return false;
+  return strcmp(name, "vacuum") == 0 || strcmp(name, "alter_system") == 0 ||
+         strcmp(name, "createdb") == 0 || strcmp(name, "dropdb") == 0 ||
+         strcmp(name, "drop_tablespace") == 0 ||
+         strcmp(name, "create_tablespace") == 0 ||
+         strcmp(name, "alter_database") == 0 ||
+         strcmp(name, "alter_database_set") == 0 ||
+         strcmp(name, "alter_tablespace") == 0;
+}
+
+bool family_safe_only(const char *name)
+{
+  return !is_admin_family(name);
+}
+
+const char *family_risk(const char *name)
+{
+  if (!family_safe_only(name))
+    return "high";
+  if (family_autocommit(name))
+    return "medium";
+  return "low";
+}
+
+void set_safe_only(bool enabled)
+{
+  safe_only_mode = enabled;
+}
+
+bool safe_only_enabled()
+{
+  return safe_only_mode;
+}
+
+const std::string &last_statement_family()
+{
+  return last_family_name;
+}
+
+bool last_statement_autocommit()
+{
+  return last_family_autocommit;
+}
+
+bool last_statement_safe_only()
+{
+  return last_family_safe;
+}
+
 shared_ptr<prod> native_statement_factory(struct scope *s)
 {
   vector<const statement_family *> candidates;
   auto consider = [&](const statement_family &f) {
     if (s->schema && s->schema->generator &&
         !s->schema->generator->statement_allowed(f.oracle_ok))
+      return;
+    if (safe_only_mode && !family_safe_only(f.name))
       return;
     if (f.available && !f.available(s))
       return;
@@ -2676,6 +3008,16 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       s->schema->generator->supports_oracle_family()) {
     oracle_families = oracle_statement_families();
     for (auto &f : oracle_families)
+      consider(f);
+  }
+
+  // IvorySQL-specific gram.y extras (REPACK, WAIT) exist in both IvorySQL
+  // compatibility modes, not in upstream PostgreSQL.
+  vector<statement_family> ivory_families;
+  if (s->schema && s->schema->generator &&
+      s->schema->generator->supports_ivory_family()) {
+    ivory_families = ivory_statement_families();
+    for (auto &f : ivory_families)
       consider(f);
   }
 
@@ -2699,7 +3041,11 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       }
     }
     try {
-      return chosen->make(s);
+      shared_ptr<prod> generated = chosen->make(s);
+      last_family_name = chosen->name;
+      last_family_autocommit = family_autocommit(chosen->name);
+      last_family_safe = family_safe_only(chosen->name);
+      return generated;
     } catch (runtime_error &e) {
       // Try another statement family.
     }
@@ -2712,6 +3058,8 @@ void dump_grammar_coverage(ostream &out)
   vector<statement_family> families = base_family_table();
   vector<statement_family> oracle_extra = oracle_statement_families();
   families.insert(families.end(), oracle_extra.begin(), oracle_extra.end());
+  vector<statement_family> ivory_extra = ivory_statement_families();
+  families.insert(families.end(), ivory_extra.begin(), ivory_extra.end());
 
   set<string> pg_productions(begin(PG_STMT_PRODUCTIONS), end(PG_STMT_PRODUCTIONS));
   set<string> ivory_productions = pg_productions;
@@ -2724,10 +3072,13 @@ void dump_grammar_coverage(ostream &out)
 
   map<string, vector<string> > by_rule;
   map<string, bool> oracle_ok_rule;
+  size_t live_family_count = 0;
   for (auto &f : families) {
     by_rule[f.grammar_rule].push_back(f.name);
     oracle_ok_rule[f.grammar_rule] =
       oracle_ok_rule[f.grammar_rule] || f.oracle_ok;
+    if (f.available != available_syntax_only)
+      ++live_family_count;
   }
 
   auto supported_count = [&](const set<string> &productions) {
@@ -2745,6 +3096,29 @@ void dump_grammar_coverage(ostream &out)
     return n;
   };
 
+  auto live_supported_count = [&](const set<string> &productions,
+                                  bool require_oracle_ok) {
+    size_t n = 0;
+    for (auto &rule : by_rule) {
+      if (!productions.count(rule.first))
+        continue;
+      bool live = false;
+      for (auto &f : families) {
+        if (f.grammar_rule != rule.first)
+          continue;
+        if (f.available == available_syntax_only)
+          continue;
+        if (require_oracle_ok && !f.oracle_ok)
+          continue;
+        live = true;
+        break;
+      }
+      if (live)
+        ++n;
+    }
+    return n;
+  };
+
   out << "{\n";
   out << "  \"format\": \"sqlsmith-grammar-coverage-v2\",\n";
   out << "  \"scope\": \"top-level gram.y stmt alternatives only; sub-productions and expressions are tracked separately\",\n";
@@ -2754,10 +3128,65 @@ void dump_grammar_coverage(ostream &out)
   out << "    \"ivorysql6_oracle_ora_gram_y_stmt\": " << oracle_productions.size() << "\n";
   out << "  },\n";
   out << "  \"registered_families\": " << families.size() << ",\n";
+  out << "  \"live_emittable_families\": " << live_family_count << ",\n";
   out << "  \"supported_statement_productions\": {\n";
   out << "    \"postgresql16\": " << supported_count(pg_productions) << ",\n";
   out << "    \"ivorysql6\": " << supported_count(ivory_productions) << ",\n";
   out << "    \"ivorysql6_oracle\": " << supported_oracle_count(oracle_productions) << "\n";
+  out << "  },\n";
+  out << "  \"live_emittable_statement_productions\": {\n";
+  out << "    \"postgresql16\": " << live_supported_count(pg_productions, false) << ",\n";
+  out << "    \"ivorysql6\": " << live_supported_count(ivory_productions, false) << ",\n";
+  out << "    \"ivorysql6_oracle\": " << live_supported_count(oracle_productions, true) << "\n";
+  out << "  },\n";
+  // Declared keyword denominators only: keyword occurrences in generated SQL
+  // text are never counted as grammar coverage, so coverage stays NOT_MEASURED.
+  out << "  \"keywords\": {\n";
+  out << "    \"scope\": \"declared keyword catalogues embedded from each dialect's kwlist.h; keyword occurrences in generated SQL text are never used to infer grammar coverage\",\n";
+  out << "    \"grammar_coverage\": \"NOT_MEASURED\",\n";
+  out << "    \"dialects\": {\n";
+  for (int d = 0; d < KEYWORD_DIALECT_COUNT; ++d) {
+    keyword_dialect dialect = static_cast<keyword_dialect>(d);
+    const keyword_dialect_manifest &manifest = keyword_manifest(dialect);
+    keyword_category_counts counts = keyword_manifest_counts(dialect);
+    out << "      \"" << manifest.name << "\": {\n";
+    out << "        \"source\": \"" << manifest.source << "\",\n";
+    out << "        \"declared_total\": " << counts.total << ",\n";
+    out << "        \"categories\": {";
+    for (int c = 0; c < KEYWORD_CATEGORY_COUNT; ++c) {
+      if (c)
+        out << ", ";
+      out << "\"" << keyword_category_key(static_cast<keyword_category>(c))
+          << "\": " << counts.by_category[c];
+    }
+    out << "},\n";
+    out << "        \"grammar_coverage\": \"NOT_MEASURED\"\n";
+    out << "      }" << (d + 1 == KEYWORD_DIALECT_COUNT ? "\n" : ",\n");
+  }
+  out << "    },\n";
+  out << "    \"deltas\": {\n";
+  struct keyword_dialect_pair {
+    const char *name;
+    keyword_dialect from;
+    keyword_dialect to;
+  };
+  const keyword_dialect_pair pairs[] = {
+    {"postgresql16_to_ivorysql6_pg", KEYWORD_DIALECT_POSTGRESQL16,
+     KEYWORD_DIALECT_IVORYSQL6_PG},
+    {"ivorysql6_pg_to_ivorysql6_oracle", KEYWORD_DIALECT_IVORYSQL6_PG,
+     KEYWORD_DIALECT_IVORYSQL6_ORACLE},
+    {"postgresql16_to_ivorysql6_oracle", KEYWORD_DIALECT_POSTGRESQL16,
+     KEYWORD_DIALECT_IVORYSQL6_ORACLE},
+  };
+  const size_t pair_count = sizeof(pairs) / sizeof(pairs[0]);
+  for (size_t i = 0; i < pair_count; ++i) {
+    keyword_delta delta = keyword_manifest_delta(pairs[i].from, pairs[i].to);
+    out << "      \"" << pairs[i].name << "\": {\"added\": "
+        << delta.added.size() << ", \"removed\": " << delta.removed.size()
+        << ", \"recategorized\": " << delta.recategorized.size() << "}"
+        << (i + 1 == pair_count ? "\n" : ",\n");
+  }
+  out << "    }\n";
   out << "  },\n";
   out << "  \"families\": [\n";
   for (size_t i = 0; i < families.size(); ++i) {
@@ -2766,13 +3195,57 @@ void dump_grammar_coverage(ostream &out)
         << "\", \"grammar_rule\": \"" << f.grammar_rule
         << "\", \"weight\": " << f.weight
         << ", \"oracle_ok\": " << (f.oracle_ok ? "true" : "false")
+        << ", \"syntax_only\": "
+        << (f.available == available_syntax_only ? "true" : "false")
+        << ", \"feature\": \"" << family_feature(f.name)
+        << "\", \"risk\": \"" << family_risk(f.name)
+        << "\", \"autocommit\": " << (family_autocommit(f.name) ? "true" : "false")
+        << ", \"privileged\": " << (family_privileged(f.name) ? "true" : "false")
+        << ", \"safe_only\": " << (family_safe_only(f.name) ? "true" : "false")
         << ", \"description\": \"" << f.description << "\"}"
         << (i + 1 == families.size() ? "\n" : ",\n");
   }
   out << "  ],\n";
+  // Feature matrix groups families by coarse feature area; it is a registry
+  // summary, not a claim that every gram.y sub-production was exercised.
+  out << "  \"feature_matrix\": {\n";
+  {
+    map<string, vector<string>> by_feature;
+    map<string, int> live_by_feature;
+    for (auto &f : families) {
+      by_feature[family_feature(f.name)].push_back(f.name);
+      if (f.available != available_syntax_only)
+        live_by_feature[family_feature(f.name)]++;
+    }
+    size_t idx = 0;
+    for (auto &kv : by_feature) {
+      out << "    \"" << kv.first << "\": {\"families\": " << kv.second.size()
+          << ", \"live_emittable\": " << live_by_feature[kv.first]
+          << ", \"names\": [";
+      for (size_t j = 0; j < kv.second.size(); ++j) {
+        if (j) out << ", ";
+        out << "\"" << kv.second[j] << "\"";
+      }
+      out << "]}" << (++idx == by_feature.size() ? "\n" : ",\n");
+    }
+  }
+  out << "  },\n";
+  out << "  \"risk_summary\": {\n";
+  {
+    map<string, int> risk_counts;
+    for (auto &f : families)
+      risk_counts[family_risk(f.name)]++;
+    size_t idx = 0;
+    for (auto &kv : risk_counts) {
+      out << "    \"" << kv.first << "\": " << kv.second
+          << (++idx == risk_counts.size() ? "\n" : ",\n");
+    }
+  }
+  out << "  },\n";
   out << "  \"productions\": [\n";
   vector<string> all_rules;
   set<string> merged = oracle_productions;
+  merged.insert(pg_productions.begin(), pg_productions.end());
   all_rules.assign(merged.begin(), merged.end());
   for (size_t i = 0; i < all_rules.size(); ++i) {
     string rule = all_rules[i];

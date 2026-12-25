@@ -50,26 +50,21 @@ In order to build on Mac OSX, assuming you use Homebrew, run the following
 : ./configure
 : make
 
-** Bounded offline SELECT verification
+** Native PostgreSQL / IvorySQL testing lifecycle
 
-: sqlsmith --offline-select --all
-: sqlsmith --offline-select --seed=0
+The C++ fork runs a real-database lifecycle =pre_test -> doing_test ->
+post_test= against PostgreSQL 16 and IvorySQL 6.0 (PG and Oracle compatibility
+modes).  =--pre-test= creates seeded fixtures in an isolated schema and reloads
+new tables/routines/packages into the generator catalog; =--post-test= cleanup
+drops the schema with =CASCADE=.  See [[file:README.md][README.md]] and
+[[file:README.zh-CN.md][README.zh-CN.md]] for the online architecture,
+evidence/report format, error classification/dedup, SQL minimization,
+independent live verification, Oracle-only statement families, safety gates
+(=--safe-only=, =--require-test-db=, =--allow-database=), nested subquery depth
+(=--subquery-depth=), grammar/keyword coverage and the three-mode CI matrix
+([[file:ci/run_live_matrix.sh][ci/run_live_matrix.sh]]).
 
-This native mode binds a finite set of in-memory fixtures using SQLsmith's
-schema, scope, column_reference and comparison_op. It never connects to
-a database. It does not share statement_factory or its execution loop.
-Only the declared read-only structures are counted, not grammar rules.
-
-: sqlsmith --offline-select --profile=postgres --kind=select --all
-: sqlsmith --offline-select --profile=ivory-oracle --kind=procedure --seed=17
-
-With an explicit profile, this adds 9 SELECT families (37 variants) and
-6 procedure-body families (24 variants) per profile. Procedure bodies
-are fragments only; nothing is installed or executed. Add --pipeline with an explicit profile to run native pre_test, doing_test
-and post_test. The report counts the same generated ASTs once even when a
-query is checked on multiple in-memory fixtures. Add --breadth to include
-bounded FULL OUTER JOIN, set operators, window frames and procedure loops. See
-[[file:OFFLINE-SELECT.zh-CN.md][offline mode documentation (Chinese)]].
+There is no offline/mock execution mode and no fixed SQL regression corpus.
 
 ** Usage
 
@@ -104,6 +99,19 @@ The following options are currently supported:
 | =--dump-all-queries= | dump queries as they are generated                       |
 | =--dump-all-graphs=  | dump generated ASTs for debugging                        |
 | =--rng-state=string= | deserialize dumped rng state                             |
+| =--max-seconds=long= | terminate after this wall-clock budget                   |
+| =--grammar-coverage= | print registered families/features/keywords JSON         |
+| =--subquery-depth=N= | maximum nested subquery depth (default 3, 1..64)        |
+| =--pre-test=         | create seeded fixtures in an isolated schema             |
+| =--evidence-dir=DIR= | write manifest/queries/errors/summary evidence           |
+| =--report=PATH=      | write machine-readable JSON run report                   |
+| =--verify=           | run independent live result-verification cases           |
+| =--fail-on-unexpected= | exit non-zero on unexpected errors or verify failures  |
+| =--safe-only=        | exclude admin/DCL/bulk/maintenance families              |
+| =--require-test-db=  | refuse non-test database names                           |
+| =--allow-database=NAME= | comma-separated exact names allowed by the gate       |
+| =--statement-timeout-ms=N= | per-statement timeout (default 10000 ms)           |
+| =--minimize=FILE=    | minimize a failing SQL file against =--target=           |
 
 Sample output:
 

@@ -9,6 +9,7 @@
 struct ivory_oracle_generator : pg_generator {
   bool oracle_mode() const override { return true; }
   bool supports_oracle_family() const override { return true; }
+  bool supports_ivory_family() const override { return true; }
   bool statement_allowed(bool oracle_ok) const override { return oracle_ok; }
 
   bool allow_cast(sqltype *from, sqltype *to) const override;

@@ -12,6 +12,7 @@
 #include "schema.hh"
 #include "impedance.hh"
 #include "expr.hh"
+#include "query_depth.hh"
 
 using namespace std;
 using impedance::matched;
@@ -157,7 +158,7 @@ shared_ptr<value_expr> value_expr::factory(prod *p, sqltype *type_constraint)
       return make_shared<simple_case_expr>(p, type_constraint);
     else if (p->level < d6() && d6() == 1)
       return make_shared<funcall>(p, type_constraint);
-    else if (d12()==1)
+    else if (d12()==1 && query_depth::can_recurse())
       return make_shared<atomic_subselect>(p, type_constraint);
     else if (p->level< d6() && d9()==1)
       return make_shared<case_expr>(p, type_constraint);
@@ -246,11 +247,11 @@ shared_ptr<bool_expr> bool_expr::factory(prod *p)
 	    return make_shared<distinct_pred>(p);
        else if (d6() < 4)
 	    return make_shared<truth_value>(p);
-       else if (d6() < 4)
+       else if (d6() < 4 && query_depth::can_recurse())
 	    return make_shared<exists_predicate>(p);
-       else if (d6() < 4)
+       else if (d6() < 4 && query_depth::can_recurse())
 	    return make_shared<in_subquery_pred>(p);
-       else if (d6() < 4)
+       else if (d6() < 4 && query_depth::can_recurse())
 	    return make_shared<quantified_subquery_pred>(p);
        else
 	    return make_shared<truth_value>(p);
@@ -262,6 +263,7 @@ shared_ptr<bool_expr> bool_expr::factory(prod *p)
 
 exists_predicate::exists_predicate(prod *p) : bool_expr(p)
 {
+  query_depth::guard g;
   subquery = make_shared<query_spec>(this, scope);
 }
 

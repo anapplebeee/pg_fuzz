@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""CLI/contract checks for the online lifecycle, coverage metadata and reports.
+
+Always runs (no database required):
+  * help advertises the online lifecycle flags and no longer advertises the
+    removed offline pipeline;
+  * --grammar-coverage exposes feature/risk/safe_only/autocommit metadata and
+    a feature_matrix with declared-scope wording;
+  * mutually exclusive/invalid option combinations are rejected.
+
+When SQLSMITH_TARGET is set, also exercises --dry-run evidence/report output,
+run-directory uniqueness, safe-only metadata and the --require-test-db gate.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BINARY = Path(sys.argv.pop(1)).resolve()
+TARGET = os.environ.get("SQLSMITH_TARGET")
+ALLOW_DB = os.environ.get("SQLSMITH_TEST_DB_NAME", "postgres")
+
+
+def run(*args, timeout=90):
+    return subprocess.run([str(BINARY), *args], capture_output=True, text=True,
+                          timeout=timeout, check=False)
+
+
+class StaticChecks(unittest.TestCase):
+    def test_help_flags_and_no_offline(self):
+        proc = run("--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        help_text = proc.stdout + proc.stderr
+        for flag in ("--pre-test", "--evidence-dir", "--report", "--verify",
+                     "--fail-on-unexpected", "--safe-only",
+                     "--require-test-db", "--allow-database",
+                     "--statement-timeout-ms", "--minimize", "--max-seconds"):
+            self.assertIn(flag, help_text, flag)
+        self.assertNotIn("--offline-select", help_text)
+
+    def test_grammar_coverage_feature_metadata(self):
+        proc = run("--grammar-coverage")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        families = data["families"]
+        self.assertTrue(families)
+        for fam in families:
+            self.assertIn("feature", fam)
+            self.assertIn("risk", fam)
+            self.assertIn("safe_only", fam)
+            self.assertIn("autocommit", fam)
+            self.assertIn("privileged", fam)
+            self.assertIn(fam["risk"], ("low", "medium", "high"))
+        self.assertIn("feature_matrix", data)
+        matrix = data["feature_matrix"]
+        self.assertTrue(matrix)
+        total = sum(v["families"] for v in matrix.values())
+        self.assertEqual(total, len(families))
+        for feature, entry in matrix.items():
+            self.assertTrue(entry.get("names"), feature)
+            self.assertEqual(entry["families"], len(entry["names"]))
+        self.assertIn("risk_summary", data)
+        self.assertEqual(sum(data["risk_summary"].values()), len(families))
+        syntax_only = {f["name"] for f in families if f["syntax_only"]}
+        self.assertEqual(syntax_only, {
+            "create_assertion", "create_tablespace", "import_foreign_schema",
+            "sec_label",
+        })
+        # Known high-risk/admin families must be excluded from safe-only.
+        by_name = {f["name"]: f for f in families}
+        for name in ("vacuum", "createdb", "dropdb", "alter_system",
+                     "create_role", "create_extension", "copy", "repack"):
+            self.assertFalse(by_name[name]["safe_only"], name)
+            self.assertEqual(by_name[name]["risk"], "high", name)
+        self.assertTrue(by_name["vacuum"]["autocommit"])
+        self.assertTrue(by_name["select_query"]["safe_only"])
+        self.assertEqual(by_name["select_query"]["risk"], "low")
+
+    def test_invalid_combinations(self):
+        self.assertEqual(run("--pre-test", "--dry-run").returncode, 1)
+        self.assertEqual(run("--verify", "--dry-run").returncode, 1)
+        self.assertEqual(run("--minimize=missing.sql").returncode, 1)
+        self.assertEqual(run("--max-queries=-1").returncode, 1)
+        self.assertEqual(run("--statement-timeout-ms=0").returncode, 1)
+
+
+if TARGET:
+    class LiveDryRunChecks(unittest.TestCase):
+        def setUp(self):
+            self.tmp = Path(tempfile.mkdtemp(prefix="sqlsmith_cli_"))
+
+        def tearDown(self):
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+        def _dry_run(self, *extra):
+            report = self.tmp / "report.json"
+            evidence = self.tmp / "evidence"
+            args = ["--target=" + TARGET, "--dry-run", "--seed=42",
+                    "--max-queries=8", "--report=" + str(report),
+                    "--evidence-dir=" + str(evidence), *extra]
+            proc = subprocess.run([str(BINARY), *args], capture_output=True,
+                                  text=True, timeout=180, check=False)
+            return proc, report, evidence
+
+        def test_dry_run_report_and_evidence(self):
+            proc, report, evidence = self._dry_run()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(report.read_text())
+            self.assertEqual(data["format"], "sqlsmith-run-report-v1")
+            self.assertEqual(data["counts"]["generated"], 8)
+            self.assertEqual(data["counts"]["skipped"], 8)
+            self.assertEqual(data["counts"]["executed"], 0)
+            self.assertEqual(data["seed"], 42)
+            self.assertTrue(data["pre_test"]["enabled"] is False)
+            self.assertEqual(data["post_test"]["cleanup_ok"], True)
+            self.assertIn("NOT_MEASURED", data["coverage_scope"])
+            run_dir = Path(data["evidence"]["run_dir"])
+            self.assertTrue(run_dir.is_dir())
+            for name in ("summary.json", "manifest.json", "queries.jsonl",
+                         "errors.jsonl"):
+                self.assertTrue((run_dir / name).exists(), name)
+            lines = (run_dir / "queries.jsonl").read_text().strip().splitlines()
+            self.assertEqual(len(lines), 8)
+            for line in lines:
+                rec = json.loads(line)
+                self.assertFalse(rec["executed"])
+                self.assertEqual(rec["status"], "skipped")
+                self.assertIn("family", rec)
+            self.assertEqual(json.loads((run_dir / "summary.json").read_text())
+                             ["counts"]["generated"], 8)
+
+        def test_runs_keep_distinct_evidence_dirs(self):
+            proc1, report1, evidence = self._dry_run()
+            self.assertEqual(proc1.returncode, 0, proc1.stderr)
+            dir1 = json.loads(report1.read_text())["evidence"]["run_dir"]
+            report2 = self.tmp / "report2.json"
+            proc2 = subprocess.run(
+                [str(BINARY), "--target=" + TARGET, "--dry-run", "--seed=43",
+                 "--max-queries=3", "--report=" + str(report2),
+                 "--evidence-dir=" + str(evidence)],
+                capture_output=True, text=True, timeout=180, check=False)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            dir2 = json.loads(report2.read_text())["evidence"]["run_dir"]
+            self.assertNotEqual(dir1, dir2)
+            self.assertTrue(Path(dir1).is_dir() and Path(dir2).is_dir())
+
+        def test_safe_only_filters_admin_families(self):
+            proc, report, _ = self._dry_run("--safe-only", "--max-queries=60")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(report.read_text())
+            self.assertTrue(data["options"]["safe_only"])
+            cov = json.loads(run("--grammar-coverage").stdout)
+            safe = {f["name"] for f in cov["families"] if f["safe_only"]}
+            produced = set(data["families"].keys())
+            self.assertTrue(produced)
+            self.assertTrue(produced <= safe,
+                            f"unsafe families generated: {produced - safe}")
+
+        def test_require_test_db_gate(self):
+            proc = run("--target=" + TARGET, "--dry-run", "--max-queries=1",
+                       "--require-test-db", "--allow-database=__no_such_db__")
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("refusing", proc.stderr)
+            proc2 = run("--target=" + TARGET, "--dry-run", "--max-queries=1",
+                        "--require-test-db", "--allow-database=" + ALLOW_DB)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+else:
+    LiveDryRunChecks = None
+
+
+def main():
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(StaticChecks)
+    if LiveDryRunChecks is not None:
+        suite.addTests(
+            unittest.defaultTestLoader.loadTestsFromTestCase(LiveDryRunChecks))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

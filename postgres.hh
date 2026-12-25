@@ -49,6 +49,14 @@ struct schema_pqxx : public schema {
     return c.quote_name(id);
   }
   schema_pqxx(std::string &conninfo, bool no_catalog);
+  /// Re-register routines and package members owned by a freshly created
+  /// test schema (live pre_test).  Safe to call when the catalog has no
+  /// matching objects.
+  void reload_test_schema(const std::string &nsp);
+private:
+  void load_package_members(pqxx::work &w, const std::string &nsp);
+  void load_test_tables(pqxx::work &w, const std::string &nsp);
+  sqltype *resolve_type(const std::string &oracle_type);
 };
 
 struct dut_pqxx : dut_base {
@@ -61,8 +69,11 @@ struct dut_libpq : dut_base {
      PGconn *conn = 0;
      std::string conninfo_;
      virtual void test(const std::string &stmt);
-     void command(const std::string &stmt);
+     virtual dut_exec_result execute(const std::string &stmt,
+                                     bool autocommit_hint = false);
+     void command(const std::string &stmt, long *rows = 0);
      void connect(std::string &conninfo);
+     void set_statement_timeout_ms(long ms);
      dut_libpq(std::string conninfo);
 };
 

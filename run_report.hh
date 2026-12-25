@@ -1,0 +1,163 @@
+/// @file
+/// @brief Machine-readable live-run report, error classification and evidence.
+///
+/// The reporter is deliberately independent of libpq / the generator so its
+/// classification, deduplication and JSON formatting can be unit tested.
+
+#ifndef RUN_REPORT_HH
+#define RUN_REPORT_HH
+
+#include <cstdint>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace run_report {
+
+std::string json_escape(const std::string &text);
+
+enum class error_class {
+  expected,       ///< data/constraint/resource error a random statement may hit
+  timeout,        ///< statement timeout (SQLSTATE 57014)
+  environmental,  ///< privilege, connection or server resource limitation
+  unexpected      ///< syntax/undefined-object/unsupported construct: finding
+};
+
+const char *class_name(error_class kind);
+error_class classify_error(const std::string &sqlstate,
+                           const std::string &message);
+
+/// Stable fingerprint for deduplicating equivalent database errors.
+std::string error_fingerprint(const std::string &sqlstate,
+                              const std::string &message);
+
+struct query_record {
+  long index = 0;
+  std::string family;
+  std::string sql;
+  std::string status;      ///< ok | expected_error | environmental_error |
+                           ///< unexpected_error | timeout | skipped
+  std::string sqlstate;
+  std::string message;
+  long rows = -1;
+  double elapsed_ms = 0;
+  bool executed = true;
+};
+
+struct error_group {
+  std::string fingerprint;
+  std::string sqlstate;
+  std::string normalized_message;
+  std::string classification;
+  long count = 0;
+  std::string example_family;
+  std::string example_sql;
+  double example_elapsed_ms = 0;
+};
+
+struct family_count {
+  long generated = 0;
+  long ok = 0;
+  long expected_errors = 0;
+  long environmental_errors = 0;
+  long unexpected_errors = 0;
+  long timeouts = 0;
+  long skipped = 0;
+};
+
+struct run_config {
+  std::string tool = "SQLsmith";
+  std::string version;
+  std::string run_id;
+  long seed = 0;
+  std::string dialect;          ///< postgres | ivory-pg | ivory-oracle | other
+  std::string target_sanitized; ///< connection string without password
+  std::string database_name;
+  std::string server_version;
+  std::string compatible_mode;
+  long max_queries = -1;
+  long max_seconds = -1;
+  int subquery_depth = 3;
+  bool pre_test = false;
+  bool safe_only = false;
+  bool verify = false;
+  bool fail_on_unexpected = false;
+  std::string evidence_root;
+  std::string report_path;
+};
+
+/// Remove password=... from a libpq connection string before recording it.
+std::string sanitize_conninfo(const std::string &conninfo);
+
+class reporter {
+public:
+  reporter();
+  ~reporter();
+
+  /// Create the unique evidence run directory and start streaming records.
+  void begin(const run_config &config);
+  /// Record one generated statement (also records skipped/not executed ones).
+  void query(const query_record &record);
+  /// Record the outcome of an independent result-verification case.
+  void verify_case(const std::string &name, bool passed,
+                   const std::string &detail);
+  /// Serialize all evidence and return the summary JSON text.
+  std::string finish(const std::string &extra_members = "");
+
+  const run_config &config() const { return cfg_; }
+  const std::string &run_dir() const { return run_dir_; }
+  long count(const std::string &status) const;
+  long generated() const { return records_; }
+  long unexpected() const { return unexpected_errors_; }
+  void note_broken_connection() { ++broken_connections_; }
+  void note_generation_failure() { ++generation_failures_; }
+  long unique_sql() const { return sql_seen_.size(); }
+  long unique_errors() const { return errors_.size(); }
+  const std::map<std::string, family_count> &families() const {
+    return families_;
+  }
+  int exit_code() const;
+
+private:
+  void ensure_started();
+  std::string summary_json(const std::string &extra_members) const;
+  void write_text_file(const std::string &path, const std::string &text) const;
+
+  run_config cfg_;
+  std::string run_dir_;
+  std::string started_at_;
+  std::string started_iso_;
+  std::string finished_at_;
+  long started_ms_ = 0;
+  long duration_ms_ = 0;
+  bool begun_ = false;
+
+  std::ofstream queries_out_;
+  std::map<std::string, family_count> families_;
+  std::map<std::string, error_group> errors_;
+  std::vector<std::string> verification_lines_;
+  std::vector<std::string> verification_records_;
+  long verification_total_ = 0;
+  long verification_passed_ = 0;
+
+  long records_ = 0;
+  long executed_ = 0;
+  long ok_ = 0;
+  long expected_errors_ = 0;
+  long environmental_errors_ = 0;
+  long unexpected_errors_ = 0;
+  long timeouts_ = 0;
+  long skipped_ = 0;
+  long broken_connections_ = 0;
+  long generation_failures_ = 0;
+  long total_rows_ = 0;
+  long rows_known_ = 0;
+  double total_elapsed_ms_ = 0;
+  std::map<std::string, long> statuses_;
+  std::map<std::string, bool> sql_seen_;
+};
+
+} // namespace run_report
+
+#endif

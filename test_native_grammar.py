@@ -37,7 +37,11 @@ def main(argv):
         "do", "create_function", "listen", "deallocate", "create_domain",
         "create_policy", "create_matview", "create_statistics", "call",
         "oracle_package", "oracle_package_body", "oracle_alter_package",
-        "oracle_type_body", "transaction_savepoint", "declare_cursor",
+        "oracle_type_body", "oracle_package_call", "oracle_package_block",
+        "oracle_plsql_block", "oracle_plsql_cursor", "oracle_function",
+        "oracle_procedure", "oracle_package_overload",
+        "oracle_select_into", "oracle_dual_select",
+        "transaction_savepoint", "declare_cursor",
         "fetch_cursor", "close_portal", "execute_prepared", "rename",
         "alter_domain", "alter_enum", "alter_composite_type",
         "alter_function", "drop_function", "drop_aggregate", "create_rule",
@@ -56,11 +60,23 @@ def main(argv):
         "create_foreign_server", "alter_foreign_server", "create_foreign_table",
         "create_user_mapping", "alter_user_mapping", "drop_user_mapping",
         "drop_owned", "alter_database", "alter_database_set", "alter_tablespace",
-        "alter_type_set", "vacuum",
+        "alter_type_set", "vacuum", "cluster", "alter_subscription", "alter_system", "copy",
+        "create_assertion", "create_subscription", "create_tablespace",
+        "create_transform", "createdb", "drop_subscription", "drop_tablespace",
+        "drop_transform", "dropdb", "import_foreign_schema", "sec_label",
+        "repack", "wait",
     ):
         assert required in names, required
     assert all(f["weight"] > 0 for f in families)
     assert all("grammar_rule" in f and f["grammar_rule"] for f in families)
+    assert all("syntax_only" in f for f in families)
+    family_by_name = {f["name"]: f for f in families}
+    syntax_only = {f["name"] for f in families if f["syntax_only"]}
+    assert syntax_only == {
+        "create_assertion", "create_tablespace", "import_foreign_schema",
+        "sec_label",
+    }, syntax_only
+    assert data["live_emittable_families"] == len(families) - len(syntax_only)
 
     productions = data["productions"]
     # Recompute supported statement-level production counts from the mapping.
@@ -73,21 +89,93 @@ def main(argv):
     assert data["supported_statement_productions"]["postgresql16"] == len(pg_supported)
     assert data["supported_statement_productions"]["ivorysql6"] == len(iv_supported)
     assert data["supported_statement_productions"]["ivorysql6_oracle"] == len(ora_supported)
+
+    def live_families(p, require_oracle_ok=False):
+        return [name for name in p["families"]
+                if not family_by_name[name]["syntax_only"]
+                and (not require_oracle_ok or family_by_name[name]["oracle_ok"])]
+
+    pg_live = {p["name"] for p in productions
+               if p["postgresql16"] and live_families(p)}
+    iv_live = {p["name"] for p in productions
+               if p["ivorysql6"] and live_families(p)}
+    ora_live = {p["name"] for p in productions
+                if p["ivorysql6_oracle"] and live_families(p, True)}
+    assert data["live_emittable_statement_productions"]["postgresql16"] == len(pg_live)
+    assert data["live_emittable_statement_productions"]["ivorysql6"] == len(iv_live)
+    assert data["live_emittable_statement_productions"]["ivorysql6_oracle"] == len(ora_live)
+    assert len(pg_live) == len(pg_supported) - len(syntax_only)
+    assert len(iv_live) == len(iv_supported) - len(syntax_only)
+    assert len(ora_live) == len(ora_supported) - len(syntax_only)
     assert "CreatePackageStmt" in ora_supported
     assert "CreatePackageStmt" not in iv_supported
     assert len(pg_supported) > 10, "native registry should cover many statement families"
+    assert not [p["name"] for p in productions
+                if p["postgresql16"] and not p["families"]], "uncovered PostgreSQL productions"
+    assert not [p["name"] for p in productions
+                if p["ivorysql6"] and not p["families"]], "uncovered IvorySQL productions"
+    assert not [p["name"] for p in productions
+                if p["ivorysql6_oracle"]
+                and (not p["families"] or not p["oracle_ok"])], \
+        "uncovered Oracle-mode productions"
     # Every family grammar_rule must be a real gram.y production.
     known = {p["name"] for p in productions}
     for f in families:
         assert f["grammar_rule"] in known, f["grammar_rule"]
-    print("native grammar coverage OK: families=%d pg=%d/%d ivory=%d/%d oracle=%d/%d" % (
+
+    # Keyword catalogues are declared denominators only: keyword occurrences in
+    # generated SQL text are never used to infer grammar coverage.
+    keywords = data["keywords"]
+    assert keywords["grammar_coverage"] == "NOT_MEASURED", keywords["grammar_coverage"]
+    assert "kwlist" in keywords["scope"] and "never" in keywords["scope"], \
+        keywords["scope"]
+    expected_keywords = {
+        "postgresql16": (471, {"unreserved": 315, "col_name": 55,
+                               "type_func_name": 23, "reserved": 78}),
+        "ivorysql6_pg": (511, {"unreserved": 346, "col_name": 64,
+                               "type_func_name": 23, "reserved": 78}),
+        "ivorysql6_oracle": (582, {"unreserved": 394, "col_name": 75,
+                                   "type_func_name": 25, "reserved": 88}),
+    }
+    kw_dialects = keywords["dialects"]
+    assert set(kw_dialects) == set(expected_keywords), sorted(kw_dialects)
+    for dialect, (total, categories) in expected_keywords.items():
+        reported = kw_dialects[dialect]
+        assert reported["declared_total"] == total, (dialect, reported["declared_total"])
+        assert reported["categories"] == categories, (dialect, reported["categories"])
+        assert reported["grammar_coverage"] == "NOT_MEASURED", dialect
+        assert reported["source"].endswith("kwlist.h"), reported["source"]
+        assert sum(reported["categories"].values()) == total, dialect
+    expected_deltas = {
+        "postgresql16_to_ivorysql6_pg": {"added": 41, "removed": 1, "recategorized": 1},
+        "ivorysql6_pg_to_ivorysql6_oracle": {"added": 74, "removed": 3, "recategorized": 1},
+        "postgresql16_to_ivorysql6_oracle": {"added": 111, "removed": 0, "recategorized": 2},
+    }
+    assert keywords["deltas"] == expected_deltas, keywords["deltas"]
+    for name, before, after in (
+        ("postgresql16_to_ivorysql6_pg", "postgresql16", "ivorysql6_pg"),
+        ("ivorysql6_pg_to_ivorysql6_oracle", "ivorysql6_pg", "ivorysql6_oracle"),
+        ("postgresql16_to_ivorysql6_oracle", "postgresql16", "ivorysql6_oracle"),
+    ):
+        delta = expected_deltas[name]
+        assert (expected_keywords[before][0] + delta["added"] - delta["removed"]
+                == expected_keywords[after][0]), name
+
+    print("native grammar coverage OK: families=%d live=%d pg=%d/%d (live %d) ivory=%d/%d (live %d) oracle=%d/%d (live %d) keywords=%d/%d/%d (coverage NOT_MEASURED)" % (
         len(families),
+        data["live_emittable_families"],
         data["supported_statement_productions"]["postgresql16"],
         data["denominators"]["postgresql16_gram_y_stmt"],
+        data["live_emittable_statement_productions"]["postgresql16"],
         data["supported_statement_productions"]["ivorysql6"],
         data["denominators"]["ivorysql6_gram_y_stmt"],
+        data["live_emittable_statement_productions"]["ivorysql6"],
         data["supported_statement_productions"]["ivorysql6_oracle"],
         data["denominators"]["ivorysql6_oracle_ora_gram_y_stmt"],
+        data["live_emittable_statement_productions"]["ivorysql6_oracle"],
+        kw_dialects["postgresql16"]["declared_total"],
+        kw_dialects["ivorysql6_pg"]["declared_total"],
+        kw_dialects["ivorysql6_oracle"]["declared_total"],
     ))
     return 0
 

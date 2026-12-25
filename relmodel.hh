@@ -93,12 +93,17 @@ struct scope {
   struct schema *schema;
   /// Counters for prefixed stmt-unique identifiers
   shared_ptr<map<string,unsigned int> > stmt_seq;
+  /// Current subquery nesting level (0 at the top-level statement).  Mirrored
+  /// from the parent scope and kept in sync by the query_depth guard; the
+  /// query_depth module counter is the source of truth.
+  int subquery_depth = 0;
   scope(struct scope *parent = 0) : parent(parent) {
     if (parent) {
       schema = parent->schema;
       tables = parent->tables;
       refs = parent->refs;
       stmt_seq = parent->stmt_seq;
+      subquery_depth = parent->subquery_depth;
     }
   }
   vector<pair<named_relation*, column> > refs_of_type(sqltype *t) {

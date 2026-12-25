@@ -1,74 +1,91 @@
 # pg_fuzz
 
-[English](README.md) · [SQLsmith 原始文档](README.org)
+[English](README.md) · [原始 SQLsmith 文档](README.org)
 
-`pg_fuzz` 是基于 [SQLsmith](https://github.com/anse1/sqlsmith) 的 fork，扩展为面向 **PostgreSQL** 和 **IvorySQL**（含 Oracle 兼容模式）的可复现随机 SQL 功能测试工具。它使用原生 C++ SQLsmith AST 生成 SQL，在一次性测试库中执行生成语句，并对部分生成族提供有界的独立结果核验；不维护固定 SQL 回归语料库。
+`pg_fuzz` 是基于 [SQLsmith](https://github.com/anse1/sqlsmith) 的 C++ fork，面向 **PostgreSQL 16** 与 **IvorySQL 6.0**（PG 兼容模式和 Oracle 兼容模式）的确定性随机 SQL 功能测试工具。它使用 SQLsmith 原有类型化 AST 与数据库目录元数据生成 SQL，在真实一次性测试库上执行，并输出可分类、去重、复现的证据与报告。项目已移除离线/内存模拟执行架构和固定 SQL 回归语料。
 
-## 各组件的职责
+## 架构
 
 | 组件 | 职责 |
 | --- | --- |
-| 原生 C++（`sqlsmith`） | 通过方言生成器和语句家族注册扩展 SQLsmith，根据目录元数据和类型化 AST 生成随机 SQL，并可选地在测试库执行；`--grammar-coverage` 报告已注册语句家族和顶层 `gram.y` 产生式覆盖。 |
-| 原生 C++（`sqlsmith --offline-select`） | 通过 SQLsmith AST 生成限定 SQL，并在内存夹具上核对；这个命令不把生成语句交给数据库执行。 |
-| [生成用例执行核验器](compat_regression/verify_generated_nulls.py) | 接收原生生成器的限定输出，在一次性测试库执行，并按顺序逐行核对实测结果与独立预期。不是另一套 SQL 生成器。 |
-| Python `test_*.py` 脚本 | 测试驱动，不是另一套业务入口。部分测试需要原生可执行文件。 |
+| `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
+| `grammar_ext.*`、`oracle_grammar.cc` | 统一语句家族注册、feature/risk/safe-only 元数据、IvorySQL 专有与 Oracle 专有语句家族。 |
+| `dialect.*`、`ivory_oracle.*` | `pg_generator` 基类策略；`ivory_pg_generator` 补充 IvorySQL PG 模式差异；`ivory_oracle_generator` 位于独立文件并继承自 `pg_generator`，仅覆盖 Oracle 兼容差异。 |
+| `live_pretest.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 预创建场景、`pg_package.pkgsrc` 成员解析、将新表/例程/package 重新加载进生成器目录并重建索引。 |
+| `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
+| `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
+| `query_depth.*`、`keyword_manifest.*` | N 层子查询深度控制；三方言内嵌关键字清单。 |
+| `test_*.py`、`test_*.cc` | CLI/契约、语法覆盖、深度、报告/最小化与预创建场景测试。 |
 
-## 原生 SQLsmith：离线 SELECT
+## 命令行概要
 
-[编译 SQLsmith](README.org) 后，在构建目录执行 `./sqlsmith --offline-select --all` 或 `./sqlsmith --offline-select --seed=0`。该入口使用原生目录、作用域与类型化表达式，绑定两张合成表上的 8 种 SELECT 结构、18 个变体。它不连接数据库、不进入原版随机语句调度。加 `--profile=postgres` 或 `--profile=ivory-oracle` 可启用新增树：每方言新增 9 类 SELECT、37 个变体；指定 `--kind=procedure` 则输出 6 类过程体、24 个变体，只生成不安装。匹配数只代表内存核验，不是语法覆盖率。详见[绑定原理与验证口径](OFFLINE-SELECT.zh-CN.md)。
-
-显式指定方言并加 `--pipeline`，同一进程依次做 `pre_test → doing_test → post_test`：准备合成目录和数据，复用原生成树，分别计生成变体和实际试验。SELECT 全量是 37 个变体 × 4 组夹具，不是 148 种语法；过程体各 24 次。外部解析和数据库均不运行。加 `--breadth` 可把 FULL OUTER JOIN、各集合运算及其 ALL、窗口和有界过程循环纳入；每方言 49 个 SELECT 变体（196 次夹具试验），过程体 40 次。
-
-## 在真实测试库运行随机 SQL
-
-编译原生可执行文件后，将 `--target` 指向一次性测试库。生成的语句在事务中执行并回滚；`VACUUM` 等 PostgreSQL 不允许在事务块中执行的维护语句在一次性实例上以自动提交方式运行。请使用专用测试库，连接用户仅具备所选语句家族所需权限，不要连接生产数据。
-
-```sh
-./build/sqlsmith \
-  --target="host=/path/to/socket port=PORT user=USER dbname=postgres" \
-  --max-queries=10000 --seed=17 --verbose --dump-all-queries
+```text
+./build/sqlsmith --target="host=... port=5432 user=... dbname=pg_fuzz_test" [options]
 ```
 
-测试 IvorySQL Oracle 模式时，应连接数据目录 `ivorysql.conf` 中 `ivorysql.port` 配置的独立 Oracle 端口（例如 `55435`）。生成器根据连接上的 `ivorysql.compatible_mode = oracle` 自动选择 `ivory_oracle_generator`，不在会话内执行 `SET ivorysql.compatible_mode`。
+主要选项：
 
-## 项目结构与许可
+- `--max-queries=N`、`--max-seconds=N`：限制执行/生成数量或墙钟时间（`--max-queries=0` 只运行 `pre_test`/`--verify` 与清理）。`--dry-run` 只打印 SQL 并记录 `skipped` 证据，不真正执行。
+- `--seed=N`：确定性随机种子，同时决定 `pre_test` 场景对象。
+- `--pre-test[=0|1]`：主循环前执行预创建场景，隔离 schema 名为 `sqlsmith_pt_<hex32(seed)>_<pid>`，循环结束后 `DROP SCHEMA ... CASCADE` 清理。
+- `--evidence-dir=DIR` / `--report=PATH`：生成唯一 `run-YYYYMMDD-HHMMSS-PID/` 证据目录（`manifest.json`、`queries.jsonl`、`errors.jsonl`、`summary.json`）和/或单文件 JSON 报告（`sqlsmith-run-report-v1`）。
+- `--verify`：运行独立真库结果核验（算术、三值逻辑、NULL 传播、N 层标量/派生表子查询、DML/事务回滚、预期 SQLSTATE、`pre_test` 创建的 PG 例程与 Oracle package 调用等），失败退出 1。
+- `--fail-on-unexpected`：存在 unexpected 错误或核验失败时非零退出。
+- `--safe-only`：按家族元数据排除管理/DCL/批量/维护等高风险家族。
+- `--require-test-db` + `--allow-database=NAME[,NAME]`：目标库名不像一次性测试库（不含 `fuzz`/`sqlsmith`/`test` 且不以 `pg_fuzz` 开头）且未显式允许时拒绝运行。
+- `--statement-timeout-ms=N`：语句超时（默认 10000ms），超时归类为 `timeout`。
+- `--subquery-depth=N`：最大子查询/子链接/派生表/CTE 嵌套深度（默认 3，硬上限 64）。
+- `--grammar-coverage`：以 JSON 输出注册家族、feature/risk/autocommit/safe-only 元数据、feature matrix、顶层 `gram.y` 产生式覆盖与关键字清单。
+- `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
 
-- [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)：PostgreSQL 与 IvorySQL Oracle 方言生成器。
-- [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)：原生语句家族实现及 Oracle 专用家族。
-- [`compat_regression/`](compat_regression/)：生成用例数据库核验器及其 Python 测试驱动。
-- [`README.org`](README.org)：保留 SQLsmith 原始构建说明、作者和风险提示。上游 C++ 工具的用途与执行风险不同。
-- SQLsmith 原作者为 Andreas Seltenreich。本项目保留 [GPLv3 许可证](COPYING)。
+### 生命周期与场景
 
-### 原生生成 → 真库执行 → 逐行核对
+1. **pre_test**：按 `--seed` 生成确定性夹具计划并在隔离 schema 中执行。PostgreSQL/IvorySQL PG 创建带主键/CHECK/唯一约束的表、视图、序列、索引、函数、过程、触发器函数和触发器；Oracle 模式使用 `number`/`varchar2`、表约束、视图、序列、索引、独立函数/过程、package 规范+包体（`f_int`、`f_txt`、`f_num`、`p_noarg`）以及对象类型/类型体。每个夹具独立执行，失败记录在 `pre_test.failures`。
+2. **目录刷新**：新表、例程、package 成员和索引加载回 `schema` 并重建全部索引。
+3. **doing_test**：生成语句由单个 libpq DUT 执行；事务型语句执行后回滚，需要 autocommit 的家族（`VACUUM`、集群级 DDL、`CREATE/DROP DATABASE` 对等）按家族元数据执行；失败后 best-effort `ROLLBACK`；`COPY ... TO STDOUT` 消费 COPY 流；每条语句记录状态、SQLSTATE、消息、行数和耗时。
+4. **post_test**：`DROP SCHEMA ... CASCADE` 清理隔离 schema，结果写入 `post_test`。
+
+### 错误分类、去重与证据
+
+语句归类为 `ok`、`expected_error`（22 数据异常、23 完整性约束、54 程序限制）、`timeout`（57014）、`environmental_error`（42501 权限、08 连接、53/58 资源）或 `unexpected_error`。unexpected 错误按归一化指纹（SQLSTATE + 去除字面量/数字后的消息）去重。证据文件：
+
+- `manifest.json`：脱敏后的目标连接串、选项、方言、版本与种子；
+- `queries.jsonl`：流式逐条记录 SQL、family、是否执行、状态、行数、耗时、SQLSTATE 与消息；
+- `errors.jsonl`：唯一错误指纹、计数及首条 SQL/上下文；
+- `summary.json`：计数、family 矩阵、核验用例、`pre_test`/`post_test` 状态与退出码。
+
+报告与证据写入前会脱敏 libpq 连接串中的 `password=...`（包括带引号值）。
+
+### Oracle 模式与方言行为
+
+IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.port` 配置的独立端口（例如 55435）。生成器自动识别 `ivorysql.compatible_mode`，不发送 `SET ivorysql.compatible_mode`。
+
+`oracle_grammar.cc` 注册 Oracle 专有家族：package 规范/包体、`ALTER PACKAGE`、对象类型体、package 函数/过程调用（`schema.package.member`）、匿名块（声明、IF、循环、异常）、游标 FOR 循环、带 `NO_DATA_FOUND` 处理的 `SELECT INTO`、独立 `CREATE OR REPLACE FUNCTION/PROCEDURE`、重载 package 规范/包体，以及使用 `rownum`、`sysdate`、`systimestamp`、`nvl`、`decode`、`to_char`、`to_number`、`number(10,2)`、`varchar2` 的 `dual` 查询。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的函数/过程声明并规范化 Oracle 类型名，使新 package 可被生成调用。已实测不支持的语法（如 `CONNECT BY`、`MINUS`、`CREATE SYNONYM`、`INSERT ALL`）不注册。
+
+`--grammar-coverage` 报告注册家族与元数据，以及顶层 `stmt:` 产生式覆盖：PostgreSQL 16 `124/124`、IvorySQL 6.0 PG `125/125`、Oracle `129/129`（仅顶层计数，不代表子产生式或执行全覆盖）。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具，登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个），并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
+
+嵌套子查询由 `query_depth` 控制：标量子查询、EXISTS/IN/ANY/SOME/ALL 子链接、FROM 派生表、LATERAL 与 CTE 递归到配置深度后回退到非子查询分支。
+
+## CI 矩阵、测试与基线对比
 
 ```sh
-./build/sqlsmith --offline-select --pipeline --null-branches --profile=postgres --seed=17
-python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
-  --profile postgres --bindir /path/to/postgresql-16/bin --evidence ./pg-nulls-report
-python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
-  --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin --evidence ./ivory-nulls-report
+cmake -S . -B build -DBUILD_TESTING=ON ... && cmake --build build -j4
+(cd build && ctest --output-on-failure)     # 纯单测 + CLI/契约测试
+
+PG_TARGET="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
+IVORY_PG_TARGET="host=/tmp/sock_ivpg port=55433 user=rjdb dbname=pg_fuzz_test" \
+IVORY_ORACLE_TARGET="host=/tmp/sock_ivora port=55435 user=rjdb dbname=pg_fuzz_test" \
+SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
+
+python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-覆盖 NULLIF 的投影和过滤，两种参数顺序或两种谓词结构，三个常量。默认每库执行 12 个变体 × 4 组合成夹具 = 48 次；
-加 `--seed=17` 可重放单例。核验器只接收该生成器限定的 12 个只读变体，在新建的单用户临时库执行其实际输出，
-逐行核对顺序、重复值、NULL 和空结果。预期值独立计算；错误、缺收据、结果不符均返回 1。证据目录不可覆盖。
-此数字不是全库语法覆盖率；不执行过程体，不连接任何已有数据库，也不构成与 Oracle Database 的对照。
+`test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入及最小化词法与 delta-debugging；`test_live_pretest.cc` 覆盖 package 源解析、类型规范化、确定性夹具计划、schema 覆盖与 CLI 识别；`test_keyword_manifest.py`、`test_query_depth.py`、`test_native_grammar.py` 覆盖关键字清单、子查询深度校验和语法覆盖元数据。
 
-### Oracle 模式三值逻辑和函数目录
+## 目录结构与许可
 
-```sh
-python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
-  --suite truth-branches --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin \
-  --evidence ./ivory-truth-report
-```
-
-PostgreSQL 16 可用 `--profile postgres` 走标准 `IS NOT TRUE` 对照。原生 C++ 生成投影/过滤、两种比较及三个常量，
-每库 12 变体 × 4 夹具；均包含针对 TRUE、FALSE、NULL 三种结果的检查。IvorySQL 本机回执另外按注册签名列出
-`sys` 或 `ivorysql_ora` 扩展成员，此语句族实际只覆盖其中的 `sys.lnnvl(boolean)`，其余只盘点、不批量调用。
-该目录不是 Oracle Database 函数全集，也不包含不以函数注册的语法表达式或核心 PostgreSQL 函数。
-
-### 方言生成器分层
-
-原生随机生成器通过 [`dialect.hh`](dialect.hh) 中的策略层级区分方言：`pg_generator` 提供 PostgreSQL 默认行为，`ivory_oracle_generator` 定义在独立的 [`ivory_oracle.hh`](ivory_oracle.hh)/[`ivory_oracle.cc`](ivory_oracle.cc) 中并继承自它，只覆盖 Oracle 兼容差异；Oracle 专有语句家族（package、package body、ALTER PACKAGE、type body）放在独立的 [`oracle_grammar.cc`](oracle_grammar.cc) 中，仅由 `ivory_oracle_generator` 注册，不混入 PostgreSQL 家族表。`schema` 持有 `grammar_generator`，语句家族过滤、列名渲染、类型转换、COALESCE/操作符约束、MERGE 子句、DDL/过程语法以及目录查询都通过虚函数分派；共享 AST、表达式和语句生产不复制。
-
-`./sqlsmith --grammar-coverage` 当前报告 125 个已注册家族，按顶层 `stmt:` 产生式口径覆盖 PostgreSQL 16 `109/124`、IvorySQL 6.0 PG 模式 `109/125`、Oracle 模式 `113/129`；这是顶层产生式计数，不等于子产生式或函数签名覆盖。部分 DCL/管理类家族（角色、过程语言、访问方法、扩展、外部数据包装器、事件触发器、表空间和数据库选项等）要求目标是一次性测试库且连接用户具备 CREATEROLE/超级用户权限；除 `VACUUM` 以自动提交方式执行外，DUT 每条生成的语句都在事务中执行后回滚。离线 SELECT/过程体管线继续使用其有界的独立 profile 模型，不把离线内存核验当作真库执行覆盖。
+- [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)：方言生成器继承层次。
+- [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)：语句家族实现与 Oracle 专有家族。
+- [`live_pretest.*`](live_pretest.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)。
+- [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
+- [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。

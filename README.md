@@ -2,99 +2,92 @@
 
 [简体中文](README.zh-CN.md) · [Original SQLsmith documentation](README.org)
 
-`pg_fuzz` is a fork of [SQLsmith](https://github.com/anse1/sqlsmith) extended into a deterministic-seeded random SQL functional testing tool for **PostgreSQL** and **IvorySQL** (including Oracle-compatible mode). It generates SQL from the native C++ SQLsmith AST, executes generated statements against a disposable test database, and provides bounded independent result verification for selected generated families. It does not use a fixed SQL regression corpus.
+`pg_fuzz` is a fork of [SQLsmith](https://github.com/anse1/sqlsmith) extended into a deterministic-seeded random SQL functional testing tool for **PostgreSQL 16** and **IvorySQL 6.0** (PG compatibility mode and Oracle compatibility mode). It generates SQL from SQLsmith's native C++ typed AST and catalog metadata, executes generated statements against a real disposable database, and reports categorized, deduplicated, reproducible evidence. There is no offline/mock execution path and no fixed SQL regression corpus.
 
-## What each component does
+## Architecture
 
 | Component | Responsibility |
 | --- | --- |
-| Native C++ (`sqlsmith`) | Extends SQLsmith with dialect generators and statement-family registration, generates random SQL from catalog metadata and typed ASTs, and optionally runs it against a test database. `--grammar-coverage` reports registered statement families and top-level `gram.y` production coverage. |
-| Native C++ (`sqlsmith --offline-select`) | Generates bounded SQL with the SQLsmith AST and checks it against in-memory fixtures. This command does not ask a database to execute the SQL. |
-| [Generated-case verifier](compat_regression/verify_generated_nulls.py) | Takes selected output from the native generator and checks the actual ordered rows in a disposable database against independent expectations. It is not a second generator. |
-| Python `test_*.py` scripts | Test drivers, not alternative application entry points. Some check the native CLI and require its binary. |
+| `sqlsmith` (native C++) | Dialect-aware random SQL generator, live lifecycle (`pre_test → doing_test → post_test`), result verification, report/evidence writer and SQL minimizer. |
+| `grammar_ext.*`, `oracle_grammar.cc` | Unified statement-family registry, feature/risk/safe-only metadata, IvorySQL-specific and Oracle-only families. |
+| `dialect.*`, `ivory_oracle.*` | `pg_generator` base policy; `ivory_pg_generator` adds IvorySQL PG-mode extras; `ivory_oracle_generator` lives in separate files and inherits from `pg_generator`, overriding only Oracle differences. |
+| `live_pretest.*`, `package_meta.*`, `postgres.*` | Seeded `pre_test` fixtures in an isolated schema, package source (`pg_package.pkgsrc`) member parsing, and reloading of new tables/routines/packages into the generator catalog. |
+| `live_verify.*` | Independent libpq connection checking generated-family semantics against values computed in C++. |
+| `run_report.*`, `sql_minimizer.*` | JSON reports/evidence, error classification/fingerprint deduplication, connection-string redaction, delta-debugging SQL minimization. |
+| `query_depth.*`, `keyword_manifest.*` | Bounded N-layer subquery nesting and embedded keyword catalogues for the three dialects. |
+| `test_*.py`, `test_*.cc` | CLI/contract, coverage, depth, report/minimizer and pre_test unit tests. |
 
-## Native SQLsmith: offline SELECT
+## CLI overview
 
-After [building SQLsmith](README.org), run `./sqlsmith --offline-select --all` or `./sqlsmith --offline-select --seed=0` from the build directory. This entry point uses SQLsmith's own catalog, scopes and typed expressions against two synthetic tables. It binds 18 variants across 8 SELECT shapes, without connecting to a database or entering the original statement generator. The baseline JSON is unchanged. Add `--profile=postgres` or `--profile=ivory-oracle` to select the expanded generator, with `--kind=select` (default) or `--kind=procedure`. Each profile emits 37 bounded SELECT variants across 9 families and 24 procedure-body fragments across 6 families. Counts describe in-memory checks, not engine parser acceptance or grammar coverage. [Implementation notes (Chinese)](OFFLINE-SELECT.zh-CN.md).
-
-Add `--pipeline` (with an explicit dialect) to run native `pre_test → doing_test → post_test`: prepare a validated in-memory fixture, reuse the existing typed ASTs, and report deduplicated generated variants separately from fixture-level trials. SELECT `--all` reports 37 variants × 4 fixtures, not 148 syntax variants. Procedure mode reports 24 local-body trials. No external parser or database validation is performed. Add `--breadth` in the pipeline to include FULL OUTER JOIN, UNION/INTERSECT/EXCEPT with and without ALL, windows, and bounded procedure loop fragments. Per profile this is 49 SELECT variants (196 fixture trials) and 40 procedure-body trials.
-
-## Random SQL testing against a database
-
-Build the native binary and point `--target` at a disposable test database. Generated statements are executed inside a transaction and rolled back, except maintenance statements such as `VACUUM` that PostgreSQL forbids inside a transaction block; `VACUUM` runs in autocommit mode on the disposable instance. Use a dedicated test database and a connection user with only the privileges needed for the selected families. Do not point it at production data.
-
-```sh
-./build/sqlsmith \
-  --target="host=/path/to/socket port=PORT user=USER dbname=postgres" \
-  --max-queries=10000 --seed=17 --verbose --dump-all-queries
+```text
+./build/sqlsmith --target="host=... port=5432 user=... dbname=pg_fuzz_test" [options]
 ```
 
-For IvorySQL Oracle mode, connect to the independent Oracle-mode port configured by `ivorysql.port` in the data directory's `ivorysql.conf` (for example, port 55435). The generator detects `ivorysql.compatible_mode = oracle` on the connection and selects `ivory_oracle_generator`; no session-level `SET ivorysql.compatible_mode` is issued.
+Core options:
+
+- `--max-queries=N`, `--max-seconds=N`: bounded live or dry-run loop (`--max-queries=0` runs only `pre_test`/`--verify` and cleanup). `--dry-run` prints SQL and records `skipped` evidence without connecting to execute.
+- `--seed=N`: deterministic PRNG seed (also determines `pre_test` fixtures).
+- `--pre-test[=0|1]`: run the seeded fixture lifecycle before the main loop. Fixtures are created in schema `sqlsmith_pt_<hex32(seed)>_<pid>` and dropped with `DROP SCHEMA ... CASCADE` after the loop.
+- `--evidence-dir=DIR` / `--report=PATH`: write a unique `run-YYYYMMDD-HHMMSS-PID/` directory (`manifest.json`, `queries.jsonl`, `errors.jsonl`, `summary.json`) and/or a single JSON report (`sqlsmith-run-report-v1`).
+- `--verify`: run independent live result-checking cases (arithmetic, three-valued logic, NULL propagation, N-layer scalar/derived-table subqueries, DML/transaction rollback, expected SQLSTATEs, `pre_test` functions/procedures and Oracle package calls). Exits 1 on mismatch.
+- `--fail-on-unexpected`: exit non-zero when the run records unexpected errors or failed verification cases.
+- `--safe-only`: exclude administrative/DCL/bulk/maintenance families identified by family metadata.
+- `--require-test-db` + `--allow-database=NAME[,NAME]`: refuse to fuzz unless the connected database name looks disposable (contains `fuzz`/`sqlsmith`/`test` or starts with `pg_fuzz`) or is explicitly allowed.
+- `--statement-timeout-ms=N`: per-statement timeout (default 10000 ms); timeouts are classified separately (`57014`).
+- `--subquery-depth=N`: maximum nested subquery/subquery-sublink/derived-table/CTE depth (default 3, hard limit 64).
+- `--grammar-coverage`: print registered families, feature/risk/autocommit/safe-only metadata, feature matrix, top-level `gram.y` production counts and keyword catalogues as JSON, then exit.
+- `--minimize=FILE`: delta-debug a failing SQL file against `--target` (same error fingerprint/SQLSTATE predicate, max 300 evaluations) and print the smallest failing SQL.
+
+### Lifecycle and fixture scenarios
+
+`--pre-test` uses the same libpq target and the normal `pre_test → doing_test → post_test` phases:
+
+1. **pre_test**: a deterministic plan selected from `--seed` creates an isolated schema with fixture rows and scenario objects. PostgreSQL/IvorySQL PG plans create table(s) with primary key/check/unique constraints, view, sequence, index, function, procedure, trigger function/trigger. Oracle plans use Oracle types (`number`, `varchar2`), table constraints, view, sequence, index, standalone function/procedure, package spec+body (`f_int`, `f_txt`, `f_num`, `p_noarg`), and an object type/type body. Each fixture is executed independently; failures are reported in `pre_test.failures`.
+2. **catalog refresh**: newly created tables, routines, package members and indexes are reloaded into the SQLsmith `schema` and indexes are rebuilt.
+3. **doing_test**: generated statements execute through a single libpq DUT. Transactional statements roll back at statement end; families that require autocommit (`VACUUM`, cluster-wide DDL, `CREATE/DROP DATABASE` pairs, etc.) are tagged in family metadata. A failed statement gets a best-effort `ROLLBACK`. `COPY ... TO STDOUT` consumes the COPY stream. Every statement records status, SQLSTATE, message, row count and elapsed time.
+4. **post_test**: the isolated schema is dropped with `DROP SCHEMA ... CASCADE`; cleanup outcome is recorded in `post_test`.
+
+### Error classification, dedup and evidence
+
+Each executed statement is classified as `ok`, `expected_error` (class `22` data exceptions, `23` integrity constraints, `54` program limit), `timeout` (`57014`), `environmental_error` (`42501` permission, class `08` connection, `53`/`58` resources), or `unexpected_error`. Unexpected errors are deduplicated by a normalized fingerprint (SQLSTATE + message with literal values/numbers normalized). Evidence files:
+
+- `manifest.json`: sanitized target/options/dialect/version/seed;
+- `queries.jsonl`: streamed one record per generated statement (SQL, family, executed flag, status, rows, elapsed_ms, SQLSTATE, message);
+- `errors.jsonl`: unique error fingerprints with counts and first SQL/context;
+- `summary.json`: counts, family matrix, verification cases, `pre_test`/`post_test` status and exit code.
+
+Passwords in libpq connection strings (`password=...`, including quoted values) are redacted before being written to reports/evidence.
+
+### Oracle mode and dialect behavior
+
+Connect IvorySQL Oracle mode through the independent Oracle port configured by `ivorysql.port` in the data directory's `ivorysql.conf` (for example port 55435). The generator detects `ivorysql.compatible_mode`; no `SET ivorysql.compatible_mode` is issued.
+
+`oracle_grammar.cc` registers Oracle-only families: package spec/body, `ALTER PACKAGE`, object type body, package function/procedure calls (`schema.package.member`), anonymous blocks (`begin ... end;`, declarations, IF/loops, exceptions), cursor FOR loops, `SELECT INTO` with `NO_DATA_FOUND`, standalone `CREATE OR REPLACE FUNCTION/PROCEDURE`, overloaded package spec/body, and `dual` queries using `rownum`, `sysdate`, `systimestamp`, `nvl`, `decode`, `to_char`, `to_number`, `number(10,2)` and `varchar2`. `package_meta` parses `pg_catalog.pg_package.pkgsrc` declarations (including procedures and normalized Oracle type names) so loaded packages are callable. Confirmed unsupported constructs in this IvorySQL build (for example `CONNECT BY`, `MINUS`, `CREATE SYNONYM`, `INSERT ALL`) are intentionally not registered.
+
+`--grammar-coverage` reports registered statement families, feature/risk/autocommit/safe-only metadata, a feature matrix and risk summary, and top-level `stmt:` production coverage for PostgreSQL 16 (`124/124`), IvorySQL 6.0 PG (`125/125`) and Oracle (`129/129`) — a top-level production count, not exhaustive sub-production/execution coverage. `CREATE ASSERTION`, `CREATE TABLESPACE`, `IMPORT FOREIGN SCHEMA` and `SECURITY LABEL` are registered as `syntax_only` because the tested servers do not implement or lack required providers/fixtures. Keywords are embedded catalogues (PG 471, IvorySQL PG 511, Oracle 582 keywords) with deltas; keyword grammar coverage is declared `NOT_MEASURED`.
+
+Nested subqueries are controlled by `query_depth`: scalar subqueries, EXISTS/IN/ANY/SOME/ALL sublinks, FROM derived tables, LATERAL subqueries and CTE queries recurse up to the configured depth and fall back to non-subquery alternatives at the limit.
+
+## CI matrix, tests and baseline comparison
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON ... && cmake --build build -j4
+(cd build && ctest --output-on-failure)     # pure unit + CLI/contract tests
+
+PG_TARGET="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
+IVORY_PG_TARGET="host=/tmp/sock_ivpg port=55433 user=rjdb dbname=pg_fuzz_test" \
+IVORY_ORACLE_TARGET="host=/tmp/sock_ivora port=55435 user=rjdb dbname=pg_fuzz_test" \
+SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
+
+python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
+```
+
+`test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing and minimizer tokenization/delta debugging. `test_live_pretest.cc` covers package parsing, type normalization, deterministic fixture plans, schema override and CLI detection. `test_keyword_manifest.py`, `test_query_depth.py` and `test_native_grammar.py` cover keyword catalogues, subquery depth validation and grammar coverage metadata.
 
 ## Project layout and license
 
-- [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc): PostgreSQL and IvorySQL Oracle dialect generators.
-- [`grammar_ext.cc`](grammar_ext.cc), [`oracle_grammar.cc`](oracle_grammar.cc): native statement-family implementations and Oracle-only families.
-- [`compat_regression/`](compat_regression/): generated-case database verifier and its Python test driver.
-- [`README.org`](README.org) retains the upstream SQLsmith build instructions, authors and cautions. The original C++ tool has a different scope and operational risks.
-- SQLsmith was created by Andreas Seltenreich. This repository retains the [GPLv3 license](COPYING).
-
-### Generate, execute and verify a bounded SELECT family
-
-The native SQLsmith AST can generate a NULLIF projection or filter (two argument orders /
-two predicate shapes, three constants), with stable seeds and four synthetic fixtures:
-
-```sh
-./build/sqlsmith --offline-select --pipeline --null-branches --profile=postgres --seed=17
-python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
-  --profile postgres --bindir /path/to/postgresql-16/bin --evidence ./pg-nulls-report
-python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
-  --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin --evidence ./ivory-nulls-report
-```
-
-The verifier runs the actual generated SELECTs in a disposable single-user instance, never an existing
-database. Only the twelve registered variants are accepted. By default all 12 × 4 = 48 cases run per
-engine; add `--seed=17` to replay one. It compares ordered result rows, duplicates and NULLs to an
-independently implemented evaluator; mismatch or missing evidence exits 1. Evidence directories must
-be new. These counts measure this family, not coverage of PostgreSQL or IvorySQL grammar productions.
-
-### Oracle-mode boolean selection and compatibility catalog
-
-```sh
-python3 compat_regression/verify_generated_nulls.py --sqlsmith ./build/sqlsmith \
-  --suite truth-branches --profile ivory-oracle --bindir /path/to/ivorysql-6.0/bin \
-  --evidence ./ivory-truth-report
-```
-
-Use `--profile postgres` and a PG16 binary directory for the standard `IS NOT TRUE` counterpart.
-The C++ generator uses projections and filters with two comparisons and three constants per
-family; it covers all three boolean inputs, including an unknown comparison on a NULL score.
-There are 12 native variants × four fixtures per engine. The Oracle-mode receipt separately
-inventories registered `sys`/ivorysql_ora extension signatures on the tested installation.
-Only `sys.lnnvl(boolean)` in that catalog is exercised by this generated suite. Other entries
-are inventory only; the catalog excludes implicit SQL expressions and non-extension
-PostgreSQL system functions, and is not an Oracle Database function index.
-
-### Dialect generator layering
-
-The native random generator separates dialects through the policy hierarchy in
-[`dialect.hh`](dialect.hh): `pg_generator` provides the PostgreSQL default behavior and
-`ivory_oracle_generator` is defined in separate [`ivory_oracle.hh`](ivory_oracle.hh)/
-[`ivory_oracle.cc`](ivory_oracle.cc) files, inheriting from it and overriding only
-Oracle-compatibility differences. Oracle-only statement families (package, package body,
-ALTER PACKAGE and type body) live in [`oracle_grammar.cc`](oracle_grammar.cc) and are
-registered only by `ivory_oracle_generator`, not mixed into the PostgreSQL family table.
-`schema` owns a `grammar_generator`; statement-family filtering, column rendering, cast
-rules, COALESCE/operator constraints, MERGE clauses, DDL/procedure syntax and catalog
-queries are dispatched through virtual methods. Shared AST, expressions and
-statement productions are not duplicated.
-
-`./sqlsmith --grammar-coverage` currently reports 125 registered families and top-level
-`stmt:` production coverage of PostgreSQL 16 `109/124`, IvorySQL 6.0 PG mode `109/125` and
-Oracle mode `113/129`. This is a top-level production count, not sub-production or function
-signature coverage. Some DCL/administration families (roles, procedural languages, access
-methods, extensions, foreign data wrappers, event triggers and tablespace/database options)
-expect a disposable test database and a connection user with CREATEROLE/superuser privileges;
-each generated statement is executed in a transaction and rolled back, except `VACUUM`, which
-runs in autocommit mode. The offline SELECT/procedure pipeline keeps its own bounded profile
-model, and its in-memory checks are not counted as live database execution coverage.
+- [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc): dialect generator hierarchy.
+- [`grammar_ext.cc`](grammar_ext.cc), [`oracle_grammar.cc`](oracle_grammar.cc): statement-family implementations and Oracle-only families.
+- [`live_pretest.*`](live_pretest.cc), [`live_verify.*`](live_verify.cc), [`run_report.*`](run_report.cc), [`sql_minimizer.*`](sql_minimizer.cc), [`package_meta.*`](package_meta.cc), [`query_depth.*`](query_depth.cc), [`keyword_manifest.*`](keyword_manifest.cc).
+- [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live three-mode matrix and baseline regression comparison.
+- [`README.org`](README.org) retains upstream SQLsmith build instructions, authors and cautions. SQLsmith was created by Andreas Seltenreich; this repository retains the [GPLv3 license](COPYING).

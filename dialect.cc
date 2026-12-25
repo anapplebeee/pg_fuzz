@@ -76,3 +76,8 @@ std::shared_ptr<grammar_generator> make_oracle_grammar_generator()
 {
   return std::make_shared<ivory_oracle_generator>();
 }
+
+std::shared_ptr<grammar_generator> make_ivory_pg_grammar_generator()
+{
+  return std::make_shared<ivory_pg_generator>();
+}

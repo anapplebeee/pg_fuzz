@@ -1,0 +1,547 @@
+/// @file
+/// @brief Machine-readable live-run report, error classification and evidence.
+
+#include "run_report.hh"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+
+#ifndef _WIN32
+#include <unistd.h>
+#else
+#include <process.h>
+#endif
+
+namespace run_report {
+
+namespace {
+
+using steady_clock = std::chrono::steady_clock;
+
+long now_ms()
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      steady_clock::now().time_since_epoch()).count();
+}
+
+std::string iso_time(std::time_t t)
+{
+  std::tm tm{};
+#if defined(_WIN32)
+  gmtime_s(&tm, &t);
+#else
+  gmtime_r(&t, &tm);
+#endif
+  std::ostringstream out;
+  out << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
+  return out.str();
+}
+
+std::string local_stamp(std::time_t t)
+{
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &t);
+#else
+  localtime_r(&t, &tm);
+#endif
+  std::ostringstream out;
+  out << std::put_time(&tm, "%Y%m%d-%H%M%S");
+  return out.str();
+}
+
+std::string lower(std::string s)
+{
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  return s;
+}
+
+std::string normalize_message(const std::string &message)
+{
+  std::string out;
+  out.reserve(message.size());
+  bool in_quote = false;
+  bool last_space = false;
+  int digits = 0;
+  for (size_t i = 0; i < message.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(message[i]);
+    if (c == '\'') {
+      in_quote = !in_quote;
+      if (out.empty() || out.back() != '?')
+        out.push_back('\'');
+      out.push_back('?');
+      continue;
+    }
+    if (in_quote) {
+      if (c == '\\' && i + 1 < message.size())
+        ++i;
+      continue;
+    }
+    if (std::isdigit(c)) {
+      if (digits++ == 0)
+        out.push_back('?');
+      continue;
+    }
+    digits = 0;
+    if (std::isspace(c)) {
+      if (!last_space && !out.empty())
+        out.push_back(' ');
+      last_space = true;
+      continue;
+    }
+    last_space = false;
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  while (!out.empty() && out.back() == ' ')
+    out.pop_back();
+  if (out.size() > 180)
+    out.resize(180);
+  return out;
+}
+
+std::string opt(const std::string &name, const std::string &value)
+{
+  return "  \"" + name + "\": " + value;
+}
+
+} // namespace
+
+std::string json_escape(const std::string &text)
+{
+  std::ostringstream out;
+  out << '"';
+  for (unsigned char c : text) {
+    switch (c) {
+    case '"': out << "\\\""; break;
+    case '\\': out << "\\\\"; break;
+    case '\n': out << "\\n"; break;
+    case '\r': out << "\\r"; break;
+    case '\t': out << "\\t"; break;
+    case '\b': out << "\\b"; break;
+    case '\f': out << "\\f"; break;
+    default:
+      if (c < 0x20)
+        out << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+            << static_cast<int>(c) << std::dec;
+      else
+        out << static_cast<char>(c);
+    }
+  }
+  out << '"';
+  return out.str();
+}
+
+const char *class_name(error_class kind)
+{
+  switch (kind) {
+  case error_class::expected: return "expected";
+  case error_class::timeout: return "timeout";
+  case error_class::environmental: return "environmental";
+  case error_class::unexpected: return "unexpected";
+  }
+  return "unexpected";
+}
+
+error_class classify_error(const std::string &sqlstate,
+                           const std::string &message)
+{
+  std::string state = sqlstate;
+  std::string msg = lower(message);
+
+  if (state == "57014" || msg.find("canceling statement due to statement timeout") != std::string::npos ||
+      msg.find("statement timeout") != std::string::npos)
+    return error_class::timeout;
+
+  if (state.size() >= 2) {
+    std::string cls = state.substr(0, 2);
+    if (cls == "22") return error_class::expected;      // data exception
+    if (cls == "23") return error_class::expected;      // integrity constraint
+    if (cls == "54") return error_class::expected;      // program/resource limit
+    if (cls == "42" && state == "42501") return error_class::environmental;
+    if (cls == "08") return error_class::environmental; // connection exception
+    if (cls == "53") return error_class::environmental; // insufficient resources
+    if (cls == "58") return error_class::environmental; // system error
+    if (state == "57P01" || state == "57P02" || state == "57P03")
+      return error_class::environmental;
+  }
+
+  // A missing language/extension handler or an unavailable feature on a
+  // disposable superuser test database is environmental, but a syntax error
+  // (42601), undefined object (42P01/42703/42883), or unsupported construct
+  // (0A000) stays unexpected: it is exactly what the fuzzer is meant to find.
+  if (state == "55000" &&
+      (msg.find("extension") != std::string::npos ||
+       msg.find("must be owner") != std::string::npos))
+    return error_class::environmental;
+
+  return error_class::unexpected;
+}
+
+std::string error_fingerprint(const std::string &sqlstate,
+                              const std::string &message)
+{
+  return sqlstate + "|" + normalize_message(message);
+}
+
+std::string sanitize_conninfo(const std::string &conninfo)
+{
+  std::string out = conninfo;
+  size_t pos = 0;
+  while (pos < out.size()) {
+    std::string key = lower(out.substr(pos, 8));
+    if (key.rfind("password", 0) == 0) {
+      size_t start = pos;
+      size_t eq = out.find('=', pos);
+      if (eq != std::string::npos) {
+        size_t end = out.find_first_of(" \t'\"", eq + 1);
+        if (eq + 1 < out.size() && out[eq + 1] == '\'') {
+          size_t quote = out.find('\'', eq + 2);
+          end = quote == std::string::npos ? std::string::npos : quote + 1;
+        }
+        if (end == std::string::npos)
+          end = out.size();
+        out.replace(start, end - start, "password=***");
+        pos = start + 11;
+        continue;
+      }
+    }
+    ++pos;
+  }
+  return out;
+}
+
+reporter::reporter() = default;
+
+reporter::~reporter()
+{
+  if (queries_out_.is_open())
+    queries_out_.close();
+}
+
+void reporter::write_text_file(const std::string &path,
+                               const std::string &text) const
+{
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << text;
+  out.close();
+}
+
+void reporter::begin(const run_config &config)
+{
+  cfg_ = config;
+  auto now = std::chrono::system_clock::to_time_t(
+      std::chrono::system_clock::now());
+  started_at_ = iso_time(now);
+  started_ms_ = now_ms();
+  begun_ = true;
+  records_ = executed_ = ok_ = expected_errors_ = environmental_errors_ = 0;
+  unexpected_errors_ = timeouts_ = skipped_ = broken_connections_ = 0;
+  generation_failures_ = total_rows_ = rows_known_ = 0;
+  total_elapsed_ms_ = 0;
+  families_.clear();
+  errors_.clear();
+  verification_lines_.clear();
+  verification_records_.clear();
+  verification_total_ = verification_passed_ = 0;
+  sql_seen_.clear();
+  statuses_.clear();
+
+  if (!cfg_.evidence_root.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.evidence_root, ec);
+    std::string base = cfg_.evidence_root + "/run-" + local_stamp(now) +
+                       "-" + std::to_string(
+#ifdef _WIN32
+                           _getpid()
+#else
+                           ::getpid()
+#endif
+                       );
+    std::string dir = base;
+    for (int i = 1; std::filesystem::exists(dir); ++i)
+      dir = base + "-" + std::to_string(i);
+    std::filesystem::create_directories(dir, ec);
+    run_dir_ = dir;
+    cfg_.run_id = std::filesystem::path(dir).filename().string();
+    queries_out_.open(dir + "/queries.jsonl",
+                      std::ios::binary | std::ios::trunc);
+  } else if (!cfg_.report_path.empty()) {
+    cfg_.run_id = "run-" + local_stamp(now);
+  }
+}
+
+void reporter::ensure_started()
+{
+  if (!begun_) {
+    run_config fallback;
+    begin(fallback);
+  }
+}
+
+void reporter::query(const query_record &record)
+{
+  ensure_started();
+  ++records_;
+  statuses_[record.status]++;
+  family_count &fc = families_[record.family];
+  ++fc.generated;
+  if (queries_out_.is_open()) {
+    queries_out_ << "{\"index\": " << record.index
+                 << ", \"family\": " << json_escape(record.family)
+                 << ", \"status\": " << json_escape(record.status)
+                 << ", \"sqlstate\": " << json_escape(record.sqlstate)
+                 << ", \"message\": " << json_escape(record.message)
+                 << ", \"rows\": " << record.rows
+                 << ", \"elapsed_ms\": " << std::fixed << std::setprecision(3)
+                 << record.elapsed_ms
+                 << ", \"executed\": " << (record.executed ? "true" : "false")
+                 << ", \"sql\": " << json_escape(record.sql) << "}\n";
+    queries_out_.flush();
+  }
+  if (!record.executed) {
+    ++skipped_;
+    ++fc.skipped;
+    return;
+  }
+  ++executed_;
+  if (record.rows >= 0) {
+    total_rows_ += record.rows;
+    ++rows_known_;
+  }
+  total_elapsed_ms_ += record.elapsed_ms;
+  sql_seen_[record.sql] = true;
+
+  if (record.status == "ok") {
+    ++ok_;
+    ++fc.ok;
+  } else if (record.status == "expected_error") {
+    ++expected_errors_;
+    ++fc.expected_errors;
+  } else if (record.status == "environmental_error") {
+    ++environmental_errors_;
+    ++fc.environmental_errors;
+  } else if (record.status == "timeout") {
+    ++timeouts_;
+    ++fc.timeouts;
+  } else if (record.status == "skipped") {
+    ++skipped_;
+    ++fc.skipped;
+  } else {
+    ++unexpected_errors_;
+    ++fc.unexpected_errors;
+  }
+
+  if (!record.sqlstate.empty() || record.status != "ok") {
+    std::string fp = error_fingerprint(record.sqlstate, record.message);
+    error_group &g = errors_[fp];
+    if (g.count == 0) {
+      g.fingerprint = fp;
+      g.sqlstate = record.sqlstate;
+      g.normalized_message = normalize_message(record.message);
+      g.classification = record.status == "timeout" ? "timeout"
+          : (record.status == "unexpected_error" ? "unexpected"
+             : (record.status == "environmental_error" ? "environmental"
+                : "expected"));
+      g.example_family = record.family;
+      g.example_sql = record.sql;
+      g.example_elapsed_ms = record.elapsed_ms;
+    }
+    ++g.count;
+  }
+}
+
+void reporter::verify_case(const std::string &name, bool passed,
+                           const std::string &detail)
+{
+  ++verification_total_;
+  if (passed)
+    ++verification_passed_;
+  verification_records_.push_back(
+      "{\"name\": " + json_escape(name) + ", \"passed\": " +
+      (passed ? "true" : "false") + ", \"detail\": " +
+      json_escape(detail) + "}");
+}
+
+long reporter::count(const std::string &status) const
+{
+  auto it = statuses_.find(status);
+  return it == statuses_.end() ? 0 : it->second;
+}
+
+int reporter::exit_code() const
+{
+  if (cfg_.fail_on_unexpected &&
+      (unexpected_errors_ > 0 || verification_passed_ != verification_total_))
+    return 1;
+  return 0;
+}
+
+std::string reporter::summary_json(const std::string &extra_members) const
+{
+  std::ostringstream out;
+  out << "{\n";
+  out << opt("format", json_escape("sqlsmith-run-report-v1")) << ",\n";
+  out << opt("tool", json_escape(cfg_.tool)) << ",\n";
+  out << opt("version", json_escape(cfg_.version)) << ",\n";
+  out << opt("run_id", json_escape(cfg_.run_id)) << ",\n";
+  out << opt("started_at", json_escape(started_at_)) << ",\n";
+  out << opt("finished_at", json_escape(finished_at_)) << ",\n";
+  out << opt("duration_ms", std::to_string(duration_ms_)) << ",\n";
+  out << opt("seed", std::to_string(cfg_.seed)) << ",\n";
+  out << opt("dialect", json_escape(cfg_.dialect)) << ",\n";
+  out << opt("target", json_escape(sanitize_conninfo(cfg_.target_sanitized)))
+      << ",\n";
+  out << "  \"database\": {\"name\": " << json_escape(cfg_.database_name)
+      << ", \"server_version\": " << json_escape(cfg_.server_version)
+      << ", \"compatible_mode\": " << json_escape(cfg_.compatible_mode)
+      << "},\n";
+  out << "  \"options\": {\"max_queries\": " << cfg_.max_queries
+      << ", \"max_seconds\": " << cfg_.max_seconds
+      << ", \"subquery_depth\": " << cfg_.subquery_depth
+      << ", \"pre_test\": " << (cfg_.pre_test ? "true" : "false")
+      << ", \"safe_only\": " << (cfg_.safe_only ? "true" : "false")
+      << ", \"verify\": " << (cfg_.verify ? "true" : "false")
+      << ", \"fail_on_unexpected\": "
+      << (cfg_.fail_on_unexpected ? "true" : "false") << "},\n";
+  out << "  \"counts\": {\"generated\": " << records_
+      << ", \"executed\": " << executed_
+      << ", \"ok\": " << ok_
+      << ", \"expected_errors\": " << expected_errors_
+      << ", \"environmental_errors\": " << environmental_errors_
+      << ", \"unexpected_errors\": " << unexpected_errors_
+      << ", \"timeouts\": " << timeouts_
+      << ", \"skipped\": " << skipped_
+      << ", \"broken_connections\": " << broken_connections_
+      << ", \"generation_failures\": " << generation_failures_
+      << ", \"unique_sql\": " << sql_seen_.size()
+      << ", \"unique_errors\": " << errors_.size()
+      << ", \"avg_elapsed_ms\": "
+      << std::fixed << std::setprecision(3)
+      << (rows_known_ ? total_elapsed_ms_ / executed_ : 0.0)
+      << "},\n";
+  out << "  \"coverage_scope\": "
+      << json_escape("runtime counts are per generated statement family; "
+                     "grammar sub-rule coverage is NOT_MEASURED and keyword "
+                     "grammar coverage is NOT_MEASURED") << ",\n";
+  out << "  \"families\": {\n";
+  size_t fi = 0;
+  for (const auto &kv : families_) {
+    const family_count &f = kv.second;
+    out << "    " << json_escape(kv.first) << ": {\"generated\": "
+        << f.generated << ", \"ok\": " << f.ok
+        << ", \"expected_errors\": " << f.expected_errors
+        << ", \"environmental_errors\": " << f.environmental_errors
+        << ", \"unexpected_errors\": " << f.unexpected_errors
+        << ", \"timeouts\": " << f.timeouts
+        << ", \"skipped\": " << f.skipped << "}"
+        << (++fi == families_.size() ? "\n" : ",\n");
+  }
+  out << "  },\n";
+  out << "  \"errors\": [\n";
+  size_t ei = 0;
+  for (const auto &kv : errors_) {
+    const error_group &g = kv.second;
+    out << "    {\"fingerprint\": " << json_escape(g.fingerprint)
+        << ", \"sqlstate\": " << json_escape(g.sqlstate)
+        << ", \"message\": " << json_escape(g.normalized_message)
+        << ", \"classification\": " << json_escape(g.classification)
+        << ", \"count\": " << g.count
+        << ", \"example_family\": " << json_escape(g.example_family)
+        << ", \"example_elapsed_ms\": " << std::fixed << std::setprecision(3)
+        << g.example_elapsed_ms
+        << ", \"example_sql\": " << json_escape(g.example_sql) << "}"
+        << (++ei == errors_.size() ? "\n" : ",\n");
+  }
+  out << "  ],\n";
+  out << "  \"verification\": {\"total\": " << verification_total_
+      << ", \"passed\": " << verification_passed_
+      << ", \"failed\": " << (verification_total_ - verification_passed_)
+      << ", \"cases\": [\n    ";
+  for (size_t i = 0; i < verification_records_.size(); ++i) {
+    if (i) out << ",\n    ";
+    out << verification_records_[i];
+  }
+  out << "\n  ]},\n";
+  out << "  \"evidence\": {\"run_dir\": " << json_escape(run_dir_)
+      << ", \"queries\": "
+      << json_escape(run_dir_.empty() ? "" : run_dir_ + "/queries.jsonl")
+      << ", \"errors\": "
+      << json_escape(run_dir_.empty() ? "" : run_dir_ + "/errors.jsonl")
+      << ", \"summary\": "
+      << json_escape(run_dir_.empty() ? "" : run_dir_ + "/summary.json")
+      << ", \"manifest\": "
+      << json_escape(run_dir_.empty() ? "" : run_dir_ + "/manifest.json")
+      << "}";
+  if (!extra_members.empty())
+    out << ",\n" << extra_members;
+  out << "\n}\n";
+  return out.str();
+}
+
+std::string reporter::finish(const std::string &extra_members)
+{
+  ensure_started();
+  finished_at_ = iso_time(std::chrono::system_clock::to_time_t(
+      std::chrono::system_clock::now()));
+  duration_ms_ = now_ms() - started_ms_;
+  if (queries_out_.is_open()) {
+    queries_out_.flush();
+    queries_out_.close();
+  }
+
+  std::string summary = summary_json(extra_members);
+  if (!run_dir_.empty()) {
+    std::ostringstream errs;
+    errs << "{\n  \"format\": \"sqlsmith-errors-v1\",\n  \"errors\": [\n";
+    size_t i = 0;
+    for (const auto &kv : errors_) {
+      const error_group &g = kv.second;
+      errs << "    " << json_escape(g.fingerprint) << ": {\"sqlstate\": "
+           << json_escape(g.sqlstate) << ", \"count\": " << g.count
+           << ", \"classification\": " << json_escape(g.classification)
+           << ", \"message\": " << json_escape(g.normalized_message)
+           << ", \"example_family\": " << json_escape(g.example_family)
+           << ", \"example_sql\": " << json_escape(g.example_sql) << "}"
+           << (++i == errors_.size() ? "\n" : ",\n");
+    }
+    errs << "  ]\n}\n";
+    write_text_file(run_dir_ + "/errors.jsonl", errs.str());
+    write_text_file(run_dir_ + "/summary.json", summary);
+
+    std::ostringstream manifest;
+    manifest << "{\n"
+             << opt("format", json_escape("sqlsmith-run-manifest-v1")) << ",\n"
+             << opt("run_id", json_escape(cfg_.run_id)) << ",\n"
+             << opt("started_at", json_escape(started_at_)) << ",\n"
+             << opt("tool", json_escape(cfg_.tool)) << ",\n"
+             << opt("version", json_escape(cfg_.version)) << ",\n"
+             << opt("seed", std::to_string(cfg_.seed)) << ",\n"
+             << opt("dialect", json_escape(cfg_.dialect)) << ",\n"
+             << opt("database", json_escape(cfg_.database_name)) << ",\n"
+             << opt("server_version", json_escape(cfg_.server_version)) << ",\n"
+             << opt("compatible_mode", json_escape(cfg_.compatible_mode))
+             << ",\n"
+             << opt("target_sanitized",
+                    json_escape(sanitize_conninfo(cfg_.target_sanitized)))
+             << "\n}\n";
+    write_text_file(run_dir_ + "/manifest.json", manifest.str());
+  }
+  if (!cfg_.report_path.empty()) {
+    std::error_code ec;
+    auto parent = std::filesystem::path(cfg_.report_path).parent_path();
+    if (!parent.empty())
+      std::filesystem::create_directories(parent, ec);
+    write_text_file(cfg_.report_path, summary);
+  }
+  return summary;
+}
+
+} // namespace run_report

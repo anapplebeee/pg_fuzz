@@ -17,9 +17,10 @@ endif
 
 sqlsmith_SOURCES = relmodel.cc schema.cc $(DUT)	 			\
     dialect.cc dialect.hh ivory_oracle.cc ivory_oracle.hh \
-    random.cc prod.cc expr.cc grammar.cc grammar_ext.cc grammar_ext.hh grammar_manifest.hh \
-    oracle_grammar.cc log.cc dump.cc impedance.cc	\
-    sqlsmith.cc offline_select.cc offline_select.hh offline_select_model.cc offline_select_model.hh offline_body.cc offline_body.hh offline_pipeline.cc offline_pipeline.hh
+    random.cc prod.cc query_depth.cc query_depth.hh expr.cc grammar.cc grammar_ext.cc grammar_ext.hh grammar_manifest.hh \
+    keyword_manifest.cc keyword_manifest.hh package_meta.cc package_meta.hh live_pretest.cc live_pretest.hh \
+    run_report.cc run_report.hh live_verify.cc live_verify.hh sql_minimizer.cc sql_minimizer.hh \
+    oracle_grammar.cc log.cc dump.cc impedance.cc sqlsmith.cc
 
 sqlsmith_LDADD = $(LIBPQXX_LIBS) $(MONETDB_MAPI_LIBS) $(BOOST_REGEX_LIB) $(POSTGRESQL_LIBS)
 
@@ -32,9 +33,13 @@ EXTRA_DIST = gitrev.h dump.hh expr.hh grammar.hh log.hh prod.hh		\
     random.hh relmodel.hh schema.hh impedance.hh known.txt known_re.txt log.sql	\
     README.org TODO.org ast.png logo.png dump.xsl util.hh sqlite.hh	\
     dut.hh postgres.hh monetdb.hh log-v1.0-to-v1.2.sql boring_sqlstates.txt \
-    OFFLINE-SELECT.zh-CN.md test_offline_select.py test_offline_select_model.cc test_offline_dialects.py \
-    test_offline_pipeline.cc test_offline_pipeline.py test_offline_breadth.py test_native_grammar.py \
-    grammar_ext.hh grammar_ext.cc grammar_manifest.hh oracle_grammar.cc compat_regression
+    test_native_grammar.py test_keyword_manifest.py test_query_depth.py \
+    test_live_pretest.cc test_live_cli.py test_report_logic.cc \
+    keyword_manifest.hh keyword_manifest.cc package_meta.hh package_meta.cc \
+    live_pretest.hh live_pretest.cc run_report.hh run_report.cc \
+    live_verify.hh live_verify.cc sql_minimizer.hh sql_minimizer.cc \
+    grammar_ext.hh grammar_ext.cc grammar_manifest.hh oracle_grammar.cc \
+    ci/run_live_matrix.sh ci/compare_baseline.py README.md README.zh-CN.md
 
 gitrev.h: $(HEADERS) $(SOURCES)
 	-if git describe --exclude='debian*' --dirty --tags --always > /dev/null ; then \

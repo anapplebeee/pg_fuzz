@@ -14,6 +14,24 @@
 #include "random.hh"
 #include "dialect.hh"
 
+/// Package procedure discovered in Oracle mode: a callable member with no
+/// scalar result.  Kept separate from scalar routines because CALL syntax
+/// differs and the routine model requires a non-null result type.
+struct package_proc {
+  std::string schema;   /// namespace owner (empty for unqualified lookups)
+  std::string package;  /// package name qualifier
+  std::string name;
+  std::vector<sqltype *> argtypes;
+  std::string ident() const {
+    std::string out;
+    if (!schema.empty())
+      out += schema + ".";
+    if (!package.empty())
+      out += package + ".";
+    return out + name;
+  }
+};
+
 struct schema {
   sqltype *booltype;
   sqltype *inttype;
@@ -25,6 +43,7 @@ struct schema {
   std::vector<table> tables;
   std::vector<op> operators;
   std::vector<routine> routines;
+  std::vector<package_proc> package_procedures;
   std::vector<routine> aggregates;
   // Window functions (pg_proc.prokind = 'w') and set-returning functions
   // usable as FROM items. Kept separate from scalar routines because their
@@ -101,6 +120,7 @@ struct schema {
 
   string version;
   int version_num; // comparable version number
+  bool in_recovery = false;
 
   const char *true_literal = "true";
   const char *false_literal = "false";

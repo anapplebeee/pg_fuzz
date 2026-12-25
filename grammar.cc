@@ -11,13 +11,14 @@
 #include "grammar_ext.hh"
 #include "schema.hh"
 #include "impedance.hh"
+#include "query_depth.hh"
 
 using namespace std;
 
 shared_ptr<table_ref> table_ref::factory(prod *p) {
   try {
     if (p->level < 3 + d6()) {
-      if (d6() > 3 && p->level < d6())
+      if (d6() > 3 && p->level < d6() && query_depth::can_recurse())
 	return make_shared<table_subquery>(p);
       if (d6() > 3)
 	return make_shared<joined_table>(p);
@@ -86,6 +87,7 @@ void table_sample::out(std::ostream &out) {
 
 table_subquery::table_subquery(prod *p, bool lateral)
   : table_ref(p), is_lateral(lateral) {
+  query_depth::guard g;
   query = make_shared<query_spec>(this, scope, lateral);
   string alias = scope->stmt_uid("subq");
   auto *aliased_rel = &query->select_list->derived_table;
@@ -373,7 +375,7 @@ from_clause::from_clause(prod *p) : prod(p) {
     if (!impedance::matched(typeid(lateral_subquery)))
       break;
     // add another FROM item (comma separated / implicit cross join)
-    if (d6() > 3) {
+    if (d6() > 3 && query_depth::can_recurse()) {
       reflist.push_back(make_shared<lateral_subquery>(this));
     } else {
       reflist.push_back(table_ref::factory(this));
@@ -528,6 +530,7 @@ query_spec::query_spec(prod *p, struct scope *s, bool lateral,
   prod(p), myscope(s)
 {
   scope = &myscope;
+  scope->subquery_depth = query_depth::current();
   scope->tables = s->tables;
 
   if (lateral)
@@ -940,23 +943,26 @@ common_table_expression::common_table_expression(prod *parent, struct scope *s)
   : prod(parent), myscope(s)
 {
   scope = &myscope;
-  do {
-    shared_ptr<query_spec> query = make_shared<query_spec>(this, s);
-    with_queries.push_back(query);
-    string alias = scope->stmt_uid("jennifer");
-    auto *relation = &query->select_list->derived_table;
-    auto aliased_rel = make_shared<aliased_relation>(alias, relation);
-    refs.push_back(aliased_rel);
-    scope->tables.push_back(&*aliased_rel);
-    int style = d6();
-    if (style == 1)
-      materialized.push_back("materialized ");
-    else if (style == 2)
-      materialized.push_back("not materialized ");
-    else
-      materialized.push_back("");
-    with_column_list.push_back(d6() > 3);
-  } while (d6() > 2);
+  {
+    query_depth::guard g;
+    do {
+      shared_ptr<query_spec> query = make_shared<query_spec>(this, s);
+      with_queries.push_back(query);
+      string alias = scope->stmt_uid("jennifer");
+      auto *relation = &query->select_list->derived_table;
+      auto aliased_rel = make_shared<aliased_relation>(alias, relation);
+      refs.push_back(aliased_rel);
+      scope->tables.push_back(&*aliased_rel);
+      int style = d6();
+      if (style == 1)
+        materialized.push_back("materialized ");
+      else if (style == 2)
+        materialized.push_back("not materialized ");
+      else
+        materialized.push_back("");
+      with_column_list.push_back(d6() > 3);
+    } while (d6() > 2);
+  }
 
  retry:
   do {

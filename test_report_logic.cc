@@ -1,0 +1,209 @@
+/// @file
+/// @brief Pure unit tests for run_report and sql_minimizer (no database).
+
+#include "run_report.hh"
+#include "sql_minimizer.hh"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+void require(bool ok, const std::string &message)
+{
+  if (!ok)
+    throw std::runtime_error(message);
+}
+
+bool contains(const std::string &hay, const std::string &needle)
+{
+  return hay.find(needle) != std::string::npos;
+}
+
+std::string slurp(const std::string &path)
+{
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
+} // namespace
+
+int main()
+try {
+  using namespace run_report;
+
+  // JSON escaping
+  require(json_escape("a\"b\\c\n\t") == "\"a\\\"b\\\\c\\n\\t\"",
+          "json_escape basic");
+  require(json_escape(std::string("\x01", 1)) == "\"\\u0001\"",
+          "json_escape control");
+
+  // Error classification
+  require(classify_error("22012", "division by zero") == error_class::expected,
+          "22 class expected");
+  require(classify_error("23505", "duplicate key value violates unique constraint") == error_class::expected,
+          "23 class expected");
+  require(classify_error("57014", "canceling statement due to statement timeout") == error_class::timeout,
+          "timeout SQLSTATE");
+  require(classify_error("", "ERROR: canceling statement due to statement timeout") == error_class::timeout,
+          "timeout message");
+  require(classify_error("42501", "permission denied") == error_class::environmental,
+          "privilege environmental");
+  require(classify_error("08006", "connection failure") == error_class::environmental,
+          "connection environmental");
+  require(classify_error("42601", "syntax error") == error_class::unexpected,
+          "syntax unexpected");
+  require(classify_error("42P01", "relation does not exist") == error_class::unexpected,
+          "undefined relation unexpected");
+  require(classify_error("42883", "function does not exist") == error_class::unexpected,
+          "undefined function unexpected");
+  require(classify_error("0A000", "feature not supported") == error_class::unexpected,
+          "unsupported feature unexpected");
+  require(classify_error("XX000", "internal error") == error_class::unexpected,
+          "internal unexpected");
+
+  // Fingerprint normalization and dedup
+  require(error_fingerprint("22012", "division by zero") ==
+              error_fingerprint("22012", "division by zero"),
+          "fingerprint stable");
+  require(error_fingerprint("22P02", "invalid input syntax for type integer: \"12\"") ==
+              error_fingerprint("22P02", "invalid input syntax for type integer: \"99\""),
+          "fingerprint normalizes quoted literals");
+  require(error_fingerprint("22003", "value 123 out of range for type integer") ==
+              error_fingerprint("22003", "value 7 out of range for type integer"),
+          "fingerprint normalizes numbers");
+  require(error_fingerprint("22012", "division by zero") !=
+              error_fingerprint("23505", "duplicate key"),
+          "fingerprint keeps sqlstate");
+
+  // Connection string redaction
+  std::string redacted = sanitize_conninfo(
+      "host=localhost port=5432 password=secret user=rjdb");
+  require(!contains(redacted, "secret") && contains(redacted, "password=***"),
+          "conninfo password redacted");
+  std::string quoted = sanitize_conninfo("host=h password='a b' dbname=x");
+  require(!contains(quoted, "a b") && contains(quoted, "password=***"),
+          "quoted conninfo password redacted");
+
+  // Reporter evidence directory, dedup and summary
+  std::string root = (std::filesystem::temp_directory_path() /
+      ("sqlsmith_report_test_" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+  run_config cfg;
+  cfg.seed = 17;
+  cfg.dialect = "postgres";
+  cfg.target_sanitized = "host=h password=secret user=u";
+  cfg.database_name = "pg_fuzz_test";
+  cfg.server_version = "16.4";
+  cfg.evidence_root = root;
+  cfg.fail_on_unexpected = true;
+  reporter rep;
+  rep.begin(cfg);
+  require(!rep.run_dir().empty(), "run dir created");
+  query_record ok;
+  ok.index = 1;
+  ok.family = "select_query";
+  ok.sql = "select 1";
+  ok.status = "ok";
+  ok.rows = 1;
+  ok.elapsed_ms = 0.5;
+  rep.query(ok);
+  for (int i = 0; i < 2; ++i) {
+    query_record bad;
+    bad.index = 2 + i;
+    bad.family = "select_agg";
+    bad.sql = i == 0 ? "select a from t" : "select b from u";
+    bad.status = "unexpected_error";
+    bad.sqlstate = "42P01";
+    bad.message = "relation \"x" + std::to_string(i) + "\" does not exist";
+    bad.elapsed_ms = 1.0;
+    rep.query(bad);
+  }
+  query_record expected;
+  expected.index = 4;
+  expected.family = "select_query";
+  expected.sql = "select 1/0";
+  expected.status = "expected_error";
+  expected.sqlstate = "22012";
+  expected.message = "division by zero";
+  rep.query(expected);
+  query_record skipped;
+  skipped.index = 5;
+  skipped.family = "select_query";
+  skipped.sql = "select 2";
+  skipped.status = "skipped";
+  skipped.executed = false;
+  rep.query(skipped);
+  rep.verify_case("expr_arithmetic", true, "passed");
+  rep.verify_case("subquery_depth", false, "mismatch");
+  std::string summary = rep.finish("\"post_test\": {\"cleanup_ok\": true}");
+  require(rep.generated() == 5, "reporter generated count");
+  require(rep.count("ok") == 1, "reporter ok count");
+  require(rep.unexpected() == 2, "reporter unexpected count");
+  require(rep.unique_errors() == 2, "reporter unique error dedup");
+  require(rep.exit_code() == 1, "fail-on-unexpected exit code");
+  require(contains(summary, "\"unexpected_errors\": 2"), "summary unexpected");
+  require(contains(summary, "\"unique_errors\": 2"), "summary unique errors");
+  require(contains(summary, "\"passed\": 1"), "verification summary");
+  require(contains(summary, "post_test"), "extra members preserved");
+  require(!contains(summary, "secret"), "target redacted in summary");
+  require(std::filesystem::exists(rep.run_dir() + "/summary.json"),
+          "summary.json exists");
+  require(std::filesystem::exists(rep.run_dir() + "/manifest.json"),
+          "manifest.json exists");
+  require(std::filesystem::exists(rep.run_dir() + "/queries.jsonl"),
+          "queries.jsonl exists");
+  require(std::filesystem::exists(rep.run_dir() + "/errors.jsonl"),
+          "errors.jsonl exists");
+  std::string qlines = slurp(rep.run_dir() + "/queries.jsonl");
+  size_t newlines = 0;
+  for (char c : qlines)
+    if (c == '\n')
+      ++newlines;
+  require(newlines == 5, "queries.jsonl has one line per record including skipped");
+  require(contains(qlines, "\"executed\": false"),
+          "skipped record retained in queries.jsonl");
+
+  // Minimizer tokenizer and delta debugging
+  std::vector<std::string> toks = sql_minimizer::tokenize(
+      "select 1/0 from t where s = 'a b' -- trailing\n");
+  require(toks.size() >= 7, "tokenizer splits atoms");
+  require(sql_minimizer::join(toks).find("'a b'") != std::string::npos,
+          "string literal kept together");
+  auto dollar = sql_minimizer::tokenize("do $$ begin return 1; end $$");
+  require(dollar.size() == 2 &&
+              dollar[1].find("return 1") != std::string::npos,
+          "dollar quoted body kept together");
+
+  auto predicate = [](const std::string &sql) {
+    return sql.find("1 / 0") != std::string::npos &&
+           sql.find("select") != std::string::npos;
+  };
+  std::string failing =
+      "select a, b, c, 1 / 0, d + e from tbl where x = 1 order by y limit 5";
+  auto min = sql_minimizer::minimize(failing, predicate, 300);
+  require(min.minimized, "minimizer found predicate");
+  require(min.minimized_tokens < min.original_tokens, "minimizer reduced tokens");
+  require(contains(min.sql, "1 / 0"), "minimized SQL retains failing core");
+  require(min.evaluations >= 2, "minimizer recorded evaluations");
+
+  auto nofail = sql_minimizer::minimize(failing,
+      [](const std::string &) { return false; }, 50);
+  require(!nofail.minimized && nofail.sql == failing,
+          "minimizer returns original when predicate false");
+
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::cout << "PASS report classification/dedup/evidence and minimizer logic\n";
+  return 0;
+} catch (const std::exception &e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

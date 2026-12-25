@@ -13,10 +13,12 @@ Option(USE_UPSTREAM_LIBPQXX "Fetch and use libpqxx from Github.")
 # define our executable early, so we can set the properties, based on our dependencies
 add_executable(sqlsmith)
 target_sources(sqlsmith PRIVATE
-        relmodel.cc schema.cc random.cc prod.cc expr.cc grammar.cc grammar_ext.cc
-        grammar_ext.hh grammar_manifest.hh oracle_grammar.cc
+        relmodel.cc schema.cc random.cc prod.cc query_depth.cc expr.cc grammar.cc grammar_ext.cc
+        query_depth.hh grammar_ext.hh grammar_manifest.hh keyword_manifest.hh keyword_manifest.cc oracle_grammar.cc
+        package_meta.cc package_meta.hh live_pretest.cc live_pretest.hh
+        run_report.cc run_report.hh live_verify.cc live_verify.hh
+        sql_minimizer.cc sql_minimizer.hh
         log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc
-        offline_select.cc offline_select.hh offline_select_model.cc offline_select_model.hh offline_body.cc offline_body.hh offline_pipeline.cc offline_pipeline.hh
         dialect.cc dialect.hh ivory_oracle.cc ivory_oracle.hh)
 
 target_link_libraries(sqlsmith PostgreSQL::PostgreSQL)
@@ -107,34 +109,24 @@ target_include_directories(sqlsmith PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 include(CTest)
 if (BUILD_TESTING)
-    # Tests compile the same binding code but do not link the query factory,
-    # client adapters, or the SQLsmith main loop.
-    add_executable(test_offline_select_model test_offline_select_model.cc
-        offline_select_model.cc relmodel.cc random.cc prod.cc impedance.cc dialect.cc ivory_oracle.cc)
     get_target_property(SQLSMITH_STD sqlsmith CXX_STANDARD)
-    set_target_properties(test_offline_select_model PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
-    target_link_libraries(test_offline_select_model PRIVATE PostgreSQL::PostgreSQL)
-    if (USE_UPSTREAM_LIBPQXX)
-        target_link_libraries(test_offline_select_model PRIVATE pqxx)
-    else ()
-        target_link_libraries(test_offline_select_model PRIVATE PQXX::PQXX)
-    endif ()
-    add_test(NAME offline_select_model COMMAND test_offline_select_model)
-    add_executable(test_offline_pipeline test_offline_pipeline.cc offline_pipeline.cc)
-    add_test(NAME offline_pipeline COMMAND test_offline_pipeline)
+    # Pure C++ tests: report classification/JSON/dedup, minimizer tokenizer and
+    # pre_test plan/package parser; no pqxx or libpqxx linkage needed.
+    add_executable(test_live_pretest test_live_pretest.cc package_meta.cc live_pretest.cc)
+    set_target_properties(test_live_pretest PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+    add_test(NAME live_pretest_unit COMMAND test_live_pretest)
+    add_executable(test_report_logic test_report_logic.cc run_report.cc sql_minimizer.cc)
+    set_target_properties(test_report_logic PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+    add_test(NAME report_minimizer_unit COMMAND test_report_logic)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
-        add_test(NAME offline_select_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_select.py" "$<TARGET_FILE:sqlsmith>")
-        add_test(NAME offline_dialects_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_dialects.py" "$<TARGET_FILE:sqlsmith>")
-        add_test(NAME offline_pipeline_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_pipeline.py" "$<TARGET_FILE:sqlsmith>")
-        add_test(NAME generated_nulls_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/compat_regression/test_generated_nulls.py" "$<TARGET_FILE:sqlsmith>")
-        add_test(NAME offline_breadth_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_breadth.py" "$<TARGET_FILE:sqlsmith>")
         add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_native_grammar.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME keyword_manifest_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_keyword_manifest.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME query_depth_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_query_depth.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME live_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_live_cli.py" "$<TARGET_FILE:sqlsmith>")
     endif ()
 endif ()

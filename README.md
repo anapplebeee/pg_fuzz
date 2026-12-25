@@ -1,67 +1,42 @@
 # pg_fuzz
 
-[简体中文](README.zh-CN.md) · [Compatibility guide](compat_regression/README.md) · [Original SQLsmith documentation](README.org)
+[简体中文](README.zh-CN.md) · [Original SQLsmith documentation](README.org)
 
-Run the same small, deterministic SQL examples against **PostgreSQL** and **IvorySQL** and see exactly where their results differ from the expected values. The fixed regression suite is separate from the original [SQLsmith](https://github.com/anse1/sqlsmith) C++ sources. It does not build or invoke SQLsmith.
+`pg_fuzz` is a fork of [SQLsmith](https://github.com/anse1/sqlsmith) extended into a deterministic-seeded random SQL functional testing tool for **PostgreSQL** and **IvorySQL** (including Oracle-compatible mode). It generates SQL from the native C++ SQLsmith AST, executes generated statements against a disposable test database, and provides bounded independent result verification for selected generated families. It does not use a fixed SQL regression corpus.
 
 ## What each component does
 
 | Component | Responsibility |
 | --- | --- |
-| Native C++ (`sqlsmith --offline-select`) | Generates SQL with the SQLsmith AST and checks it against in-memory fixtures. This command does not ask a database to execute the SQL. |
-| [Fixed compatibility fixtures and checker](compat_regression/README.md) | `corpus.py` defines fixed statements and expected results. `run.py` prepares the plan and checks saved receipts; `verify_local.py` executes the plan in a disposable single-user database. This suite does not call SQLsmith. |
+| Native C++ (`sqlsmith`) | Extends SQLsmith with dialect generators and statement-family registration, generates random SQL from catalog metadata and typed ASTs, and optionally runs it against a test database. `--grammar-coverage` reports registered statement families and top-level `gram.y` production coverage. |
+| Native C++ (`sqlsmith --offline-select`) | Generates bounded SQL with the SQLsmith AST and checks it against in-memory fixtures. This command does not ask a database to execute the SQL. |
 | [Generated-case verifier](compat_regression/verify_generated_nulls.py) | Takes selected output from the native generator and checks the actual ordered rows in a disposable database against independent expectations. It is not a second generator. |
-| Python `test_*.py` scripts | Test drivers, not alternative application entry points. Some check the native CLI and require its binary; `compat_regression.test_run` tests the fixed checker without it. |
-
-Both the native pipeline and fixed regression reports name three stages. A native in-memory match does not replace a database result or certify a fixed-suite receipt.
+| Python `test_*.py` scripts | Test drivers, not alternative application entry points. Some check the native CLI and require its binary. |
 
 ## Native SQLsmith: offline SELECT
 
-After [building SQLsmith](README.org), run `./sqlsmith --offline-select --all` or `./sqlsmith --offline-select --seed=0` from the build directory. This entry point uses SQLsmith's own catalog, scopes and typed expressions against two synthetic tables. It binds 18 variants across 8 SELECT shapes, without connecting to a database or entering the original statement generator. The baseline JSON is unchanged. Add `--profile=postgres` or `--profile=ivory-oracle` to select the expanded generator, with `--kind=select` (default) or `--kind=procedure`. Each profile emits 37 bounded SELECT variants across 9 families and 24 procedure-body fragments across 6 families. Counts describe in-memory checks, not engine parser acceptance, grammar coverage or the database matrix below. [Implementation notes (Chinese)](OFFLINE-SELECT.zh-CN.md).
+After [building SQLsmith](README.org), run `./sqlsmith --offline-select --all` or `./sqlsmith --offline-select --seed=0` from the build directory. This entry point uses SQLsmith's own catalog, scopes and typed expressions against two synthetic tables. It binds 18 variants across 8 SELECT shapes, without connecting to a database or entering the original statement generator. The baseline JSON is unchanged. Add `--profile=postgres` or `--profile=ivory-oracle` to select the expanded generator, with `--kind=select` (default) or `--kind=procedure`. Each profile emits 37 bounded SELECT variants across 9 families and 24 procedure-body fragments across 6 families. Counts describe in-memory checks, not engine parser acceptance or grammar coverage. [Implementation notes (Chinese)](OFFLINE-SELECT.zh-CN.md).
 
 Add `--pipeline` (with an explicit dialect) to run native `pre_test → doing_test → post_test`: prepare a validated in-memory fixture, reuse the existing typed ASTs, and report deduplicated generated variants separately from fixture-level trials. SELECT `--all` reports 37 variants × 4 fixtures, not 148 syntax variants. Procedure mode reports 24 local-body trials. No external parser or database validation is performed. Add `--breadth` in the pipeline to include FULL OUTER JOIN, UNION/INTERSECT/EXCEPT with and without ALL, windows, and bounded procedure loop fragments. Per profile this is 49 SELECT variants (196 fixture trials) and 40 procedure-body trials.
 
-## Fixed regression suite: quick start
+## Random SQL testing against a database
 
-From the repository root, use Python 3.10+ (standard library only). These commands do **not** need a database:
-
-```sh
-python3 -B -m unittest -v compat_regression.test_run
-python3 compat_regression/run.py plan --profile ivory-oracle --seed 17
-```
-
-A plan reports `NOT_RUN`. For a real run, point `--bindir` at a **trusted local installation** containing `initdb` and `postgres`. Run as an unprivileged OS user on Linux. Replace the example path with your own.
+Build the native binary and point `--target` at a disposable test database. Generated statements are executed inside a transaction and rolled back; use a dedicated test instance and a connection user with only the privileges needed for the selected families. Do not point it at production data.
 
 ```sh
-python3 compat_regression/verify_local.py --profile postgres \
-  --bindir /opt/postgresql/16/bin --seed 17 --evidence pg-run-17
+./build/sqlsmith \
+  --target="host=/path/to/socket port=PORT user=USER dbname=postgres" \
+  --max-queries=10000 --seed=17 --verbose --dump-all-queries
 ```
 
-The runner creates a fresh temporary cluster, uses a single backend without a listener, rolls back, checks cleanup and removes the cluster. It accepts no database address, existing data directory or input SQL. `--evidence` writes the SQL, output and JSON verdict to a **new** directory. To recheck the output offline:
-
-```sh
-python3 compat_regression/run.py post_test --profile postgres \
-  --seed 17 --receipt pg-run-17/receipt.out
-```
-
-## What ran
-
-These are **fixed semantic checks**, not grammar coverage. Each seed runs the full profile. The three seeds `0`, `4` and `17` exercise three different synthetic integer pairs and case orders.
-
-| Profile | Tested installation | Matching cases per seed | CLI exit |
-| --- | --- | ---: | ---: |
-| `postgres` | PostgreSQL 16.4 | 47 / 47 | 0 |
-| `ivory-pg` | IvorySQL 6.0, PG mode | 47 / 47 | 0 |
-| `ivory-oracle` | IvorySQL 6.0, Oracle mode | 60 / 61 | 2 |
-
-**Why exit 2?** In all three Oracle-mode runs, `ora_topn_rownum` returned `[2, 1]` instead of `[3, 2]`. Both `FETCH FIRST` and `ROW_NUMBER` returned `[3, 2]`. This matches the symptom tracked in [IvorySQL #3789](https://github.com/IvorySQL/IvorySQL/issues/3789). The checker keeps the [documented expectation](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/ROWNUM-Pseudocolumn.html) and reports `MISMATCH`, even when the database process exits 0. No Oracle Database instance was run.
-
-There are **69 distinct case IDs**: 39 shared, 8 for PG semantics and 22 specific to the IvorySQL Oracle profile. They include joins, nested subqueries, grouping, window functions, partitions, inheritance, triggers, DML results, procedural calls, dates and NULL handling. Replaying seeds does not increase that inventory. See the [profile matrix and result contract](compat_regression/README.md) for boundaries and reproduction steps.
+For IvorySQL Oracle mode, connect to the independent Oracle-mode port configured by `ivorysql.port` in the data directory's `ivorysql.conf` (for example, port 55435). The generator detects `ivorysql.compatible_mode = oracle` on the connection and selects `ivory_oracle_generator`; no session-level `SET ivorysql.compatible_mode` is issued.
 
 ## Project layout and license
 
-- [`compat_regression/`](compat_regression/) contains the fixed corpus, offline checker, disposable runner and tests.
-- [`README.org`](README.org) retains the upstream SQLsmith build instructions, authors and cautions. The original C++ tool has a different scope and operational risks; none of its execution paths are part of the matrix above.
+- [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc): PostgreSQL and IvorySQL Oracle dialect generators.
+- [`grammar_ext.cc`](grammar_ext.cc), [`oracle_grammar.cc`](oracle_grammar.cc): native statement-family implementations and Oracle-only families.
+- [`compat_regression/`](compat_regression/): generated-case database verifier and its Python test driver.
+- [`README.org`](README.org) retains the upstream SQLsmith build instructions, authors and cautions. The original C++ tool has a different scope and operational risks.
 - SQLsmith was created by Andreas Seltenreich. This repository retains the [GPLv3 license](COPYING).
 
 ### Generate, execute and verify a bounded SELECT family
@@ -120,11 +95,5 @@ Oracle mode `94/129`. This is a top-level production count, not sub-production o
 signature coverage. Some DCL/administration families (roles, procedural languages, access
 methods and event triggers) expect a disposable test database and a connection user with
 CREATEROLE/superuser privileges; each generated statement is executed in a transaction and
-rolled back.
-
-To test IvorySQL Oracle mode, connect to the independent Oracle-mode port configured by
-`ivorysql.port` in the data directory's `ivorysql.conf` (for example, port 55435). The
-generator detects `ivorysql.compatible_mode = oracle` on the connection and selects
-`ivory_oracle_generator`; no session-level `SET ivorysql.compatible_mode` is issued. The
-offline SELECT/procedure pipeline keeps its own bounded profile model, and its in-memory
-checks are not counted as live database execution coverage.
+rolled back. The offline SELECT/procedure pipeline keeps its own bounded profile model, and
+its in-memory checks are not counted as live database execution coverage.

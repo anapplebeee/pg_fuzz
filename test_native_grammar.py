@@ -51,7 +51,12 @@ def main(argv):
         "create_plang", "create_event_trig", "alter_event_trig",
         "create_publication", "alter_publication", "create_am",
         "alter_object_depends", "alter_tsdictionary", "alter_tsconfiguration",
-        "create_conversion",
+        "create_conversion", "checkpoint", "load_library", "create_extension",
+        "alter_extension", "alter_extension_contents", "create_fdw", "alter_fdw",
+        "create_foreign_server", "alter_foreign_server", "create_foreign_table",
+        "create_user_mapping", "alter_user_mapping", "drop_user_mapping",
+        "drop_owned", "alter_database", "alter_database_set", "alter_tablespace",
+        "alter_type_set", "vacuum",
     ):
         assert required in names, required
     assert all(f["weight"] > 0 for f in families)

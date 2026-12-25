@@ -21,7 +21,7 @@ Add `--pipeline` (with an explicit dialect) to run native `pre_test → doing_te
 
 ## Random SQL testing against a database
 
-Build the native binary and point `--target` at a disposable test database. Generated statements are executed inside a transaction and rolled back; use a dedicated test instance and a connection user with only the privileges needed for the selected families. Do not point it at production data.
+Build the native binary and point `--target` at a disposable test database. Generated statements are executed inside a transaction and rolled back, except maintenance statements such as `VACUUM` that PostgreSQL forbids inside a transaction block; `VACUUM` runs in autocommit mode on the disposable instance. Use a dedicated test database and a connection user with only the privileges needed for the selected families. Do not point it at production data.
 
 ```sh
 ./build/sqlsmith \
@@ -89,11 +89,12 @@ rules, COALESCE/operator constraints, MERGE clauses, DDL/procedure syntax and ca
 queries are dispatched through virtual methods. Shared AST, expressions and
 statement productions are not duplicated.
 
-`./sqlsmith --grammar-coverage` currently reports 106 registered families and top-level
-`stmt:` production coverage of PostgreSQL 16 `90/124`, IvorySQL 6.0 PG mode `90/125` and
-Oracle mode `94/129`. This is a top-level production count, not sub-production or function
+`./sqlsmith --grammar-coverage` currently reports 125 registered families and top-level
+`stmt:` production coverage of PostgreSQL 16 `109/124`, IvorySQL 6.0 PG mode `109/125` and
+Oracle mode `113/129`. This is a top-level production count, not sub-production or function
 signature coverage. Some DCL/administration families (roles, procedural languages, access
-methods and event triggers) expect a disposable test database and a connection user with
-CREATEROLE/superuser privileges; each generated statement is executed in a transaction and
-rolled back. The offline SELECT/procedure pipeline keeps its own bounded profile model, and
-its in-memory checks are not counted as live database execution coverage.
+methods, extensions, foreign data wrappers, event triggers and tablespace/database options)
+expect a disposable test database and a connection user with CREATEROLE/superuser privileges;
+each generated statement is executed in a transaction and rolled back, except `VACUUM`, which
+runs in autocommit mode. The offline SELECT/procedure pipeline keeps its own bounded profile
+model, and its in-memory checks are not counted as live database execution coverage.

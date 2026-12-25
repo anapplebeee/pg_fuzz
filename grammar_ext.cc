@@ -1182,6 +1182,21 @@ struct analyze_stmt : prod {
   virtual void out(ostream &out) { out << text; }
 };
 
+struct vacuum_stmt : prod {
+  string text;
+  vacuum_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    table *tab = pick_user_base_table(s);
+    ostringstream out;
+    out << "vacuum ";
+    if (d6() > 4)
+      out << "(analyze) ";
+    out << tab->ident();
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
 struct privilege_stmt : prod {
   string text;
   privilege_stmt(prod *p, struct scope *s) : prod(p) {
@@ -2451,7 +2466,169 @@ const vector<statement_family> &base_family_table()
         return make_text_stmt(s, "create conversion " + c +
                               " for 'EUC_CN' to 'UTF8' from "
                               "pg_catalog.euc_cn_to_utf8");
-      } }
+      } },
+    { "checkpoint", "CheckPointStmt",
+      "CHECKPOINT on the disposable test cluster",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "checkpoint");
+      } },
+    { "load_library", "LoadStmt",
+      "LOAD 'plpgsql'",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "load 'plpgsql'");
+      } },
+    { "create_extension", "CreateExtensionStmt",
+      "CREATE EXTENSION IF NOT EXISTS plpgsql",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "create extension if not exists plpgsql");
+      } },
+    { "alter_extension", "AlterExtensionStmt",
+      "CREATE EXTENSION + ALTER EXTENSION plpgsql UPDATE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "create extension if not exists plpgsql; "
+                              "alter extension plpgsql update");
+      } },
+    { "alter_extension_contents", "AlterExtensionContentsStmt",
+      "CREATE TABLE + ALTER EXTENSION plpgsql ADD TABLE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string t = s->stmt_uid("sqlsmith_ext_tbl");
+        return make_text_stmt(s, "create extension if not exists plpgsql; "
+                              "create table public." + t + " (a integer); "
+                              "alter extension plpgsql add table public." + t);
+      } },
+    { "create_fdw", "CreateFdwStmt",
+      "CREATE FOREIGN DATA WRAPPER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_fdw");
+        return make_text_stmt(s, "create foreign data wrapper " + f);
+      } },
+    { "alter_fdw", "AlterFdwStmt",
+      "CREATE FOREIGN DATA WRAPPER + ALTER ... OPTIONS (ADD ...)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_fdw_alt");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; alter foreign data wrapper " + f +
+                              " options (add x '1')");
+      } },
+    { "create_foreign_server", "CreateForeignServerStmt",
+      "CREATE FOREIGN DATA WRAPPER + CREATE SERVER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_srv_fdw");
+        string srv = s->stmt_uid("sqlsmith_srv");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; create server " + srv +
+                              " foreign data wrapper " + f);
+      } },
+    { "alter_foreign_server", "AlterForeignServerStmt",
+      "CREATE SERVER + ALTER SERVER OPTIONS (ADD ...)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_asrv_fdw");
+        string srv = s->stmt_uid("sqlsmith_asrv");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; create server " + srv +
+                              " foreign data wrapper " + f +
+                              "; alter server " + srv + " options (add x '1')");
+      } },
+    { "create_foreign_table", "CreateForeignTableStmt",
+      "CREATE FOREIGN DATA WRAPPER + SERVER + FOREIGN TABLE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_ft_fdw");
+        string srv = s->stmt_uid("sqlsmith_ft_srv");
+        string t = s->stmt_uid("sqlsmith_ft");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; create server " + srv +
+                              " foreign data wrapper " + f +
+                              "; create foreign table public." + t +
+                              " (a integer) server " + srv);
+      } },
+    { "create_user_mapping", "CreateUserMappingStmt",
+      "CREATE SERVER + CREATE USER MAPPING FOR CURRENT_USER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_um_fdw");
+        string srv = s->stmt_uid("sqlsmith_um_srv");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; create server " + srv +
+                              " foreign data wrapper " + f +
+                              "; create user mapping for current_user server " + srv);
+      } },
+    { "alter_user_mapping", "AlterUserMappingStmt",
+      "CREATE USER MAPPING + ALTER USER MAPPING OPTIONS (ADD ...)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_aum_fdw");
+        string srv = s->stmt_uid("sqlsmith_aum_srv");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; create server " + srv +
+                              " foreign data wrapper " + f +
+                              "; create user mapping for current_user server " + srv +
+                              "; alter user mapping for current_user server " + srv +
+                              " options (add x '1')");
+      } },
+    { "drop_user_mapping", "DropUserMappingStmt",
+      "CREATE USER MAPPING + DROP USER MAPPING",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_dum_fdw");
+        string srv = s->stmt_uid("sqlsmith_dum_srv");
+        return make_text_stmt(s, "create foreign data wrapper " + f +
+                              "; create server " + srv +
+                              " foreign data wrapper " + f +
+                              "; create user mapping for current_user server " + srv +
+                              "; drop user mapping for current_user server " + srv);
+      } },
+    { "drop_owned", "DropOwnedStmt",
+      "CREATE ROLE + owned table + DROP OWNED BY role",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_drop_owned_role");
+        string t = s->stmt_uid("sqlsmith_drop_owned_tbl");
+        return make_text_stmt(s, "create role " + r +
+                              "; create table public." + t +
+                              " (a integer); alter table public." + t +
+                              " owner to " + r + "; drop owned by " + r);
+      } },
+    { "alter_database", "AlterDatabaseStmt",
+      "ALTER DATABASE template1 WITH CONNECTION LIMIT",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "alter database template1 with connection limit 5");
+      } },
+    { "alter_database_set", "AlterDatabaseSetStmt",
+      "ALTER DATABASE template1 SET search_path",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "alter database template1 set search_path to public");
+      } },
+    { "alter_tablespace", "AlterTblSpcStmt",
+      "ALTER TABLESPACE pg_default SET (random_page_cost = 1)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s,
+                              "alter tablespace pg_default set (random_page_cost = 1)");
+      } },
+    { "alter_type_set", "AlterTypeStmt",
+      "ALTER TYPE pg_catalog.int4 SET (SEND, RECEIVE)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_text_stmt(s, "alter type pg_catalog.int4 set "
+                              "(send = pg_catalog.int4send, "
+                              "receive = pg_catalog.int4recv)");
+      } },
+    { "vacuum", "VacuumStmt",
+      "VACUUM table (executed outside a transaction block)",
+      1, true, available_base_table,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<vacuum_stmt>((prod *)0, s); } }
   };
   return families;
 }

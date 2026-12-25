@@ -603,6 +603,12 @@ void dut_libpq::command(const std::string &stmt)
 
 void dut_libpq::test(const std::string &stmt)
 {
+    // VACUUM is forbidden inside a transaction block. It does not modify
+    // user data, so run it in autocommit mode on the disposable test DB.
+    if (stmt.compare(0, 7, "vacuum ") == 0) {
+	command(stmt.c_str());
+	return;
+    }
     command("ROLLBACK;");
     command("BEGIN;");
     command(stmt.c_str());

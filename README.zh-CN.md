@@ -21,7 +21,7 @@
 
 ## 在真实测试库运行随机 SQL
 
-编译原生可执行文件后，将 `--target` 指向一次性测试库。生成的语句在事务中执行并回滚；请使用专用测试实例，连接用户仅具备所选语句家族所需权限，不要连接生产数据。
+编译原生可执行文件后，将 `--target` 指向一次性测试库。生成的语句在事务中执行并回滚；`VACUUM` 等 PostgreSQL 不允许在事务块中执行的维护语句在一次性实例上以自动提交方式运行。请使用专用测试库，连接用户仅具备所选语句家族所需权限，不要连接生产数据。
 
 ```sh
 ./build/sqlsmith \
@@ -71,4 +71,4 @@ PostgreSQL 16 可用 `--profile postgres` 走标准 `IS NOT TRUE` 对照。原�
 
 原生随机生成器通过 [`dialect.hh`](dialect.hh) 中的策略层级区分方言：`pg_generator` 提供 PostgreSQL 默认行为，`ivory_oracle_generator` 定义在独立的 [`ivory_oracle.hh`](ivory_oracle.hh)/[`ivory_oracle.cc`](ivory_oracle.cc) 中并继承自它，只覆盖 Oracle 兼容差异；Oracle 专有语句家族（package、package body、ALTER PACKAGE、type body）放在独立的 [`oracle_grammar.cc`](oracle_grammar.cc) 中，仅由 `ivory_oracle_generator` 注册，不混入 PostgreSQL 家族表。`schema` 持有 `grammar_generator`，语句家族过滤、列名渲染、类型转换、COALESCE/操作符约束、MERGE 子句、DDL/过程语法以及目录查询都通过虚函数分派；共享 AST、表达式和语句生产不复制。
 
-`./sqlsmith --grammar-coverage` 当前报告 106 个已注册家族，按顶层 `stmt:` 产生式口径覆盖 PostgreSQL 16 `90/124`、IvorySQL 6.0 PG 模式 `90/125`、Oracle 模式 `94/129`；这是顶层产生式计数，不等于子产生式或函数签名覆盖。部分 DCL/管理类家族（角色、过程语言、访问方法、事件触发器等）要求目标是一次性测试库且连接用户具备 CREATEROLE/超级用户权限；DUT 每条生成的语句都在事务中执行后回滚。离线 SELECT/过程体管线继续使用其有界的独立 profile 模型，不把离线内存核验当作真库执行覆盖。
+`./sqlsmith --grammar-coverage` 当前报告 125 个已注册家族，按顶层 `stmt:` 产生式口径覆盖 PostgreSQL 16 `109/124`、IvorySQL 6.0 PG 模式 `109/125`、Oracle 模式 `113/129`；这是顶层产生式计数，不等于子产生式或函数签名覆盖。部分 DCL/管理类家族（角色、过程语言、访问方法、扩展、外部数据包装器、事件触发器、表空间和数据库选项等）要求目标是一次性测试库且连接用户具备 CREATEROLE/超级用户权限；除 `VACUUM` 以自动提交方式执行外，DUT 每条生成的语句都在事务中执行后回滚。离线 SELECT/过程体管线继续使用其有界的独立 profile 模型，不把离线内存核验当作真库执行覆盖。

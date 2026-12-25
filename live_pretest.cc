@@ -50,8 +50,11 @@ std::string oracle_package_ddl(const std::string &schema,
   body << "create or replace package body " << schema << "." << pkg << " as";
   for (const auto &m : members) {
     if (m.is_procedure) {
-      spec << " procedure " << m.name << ";";
-      body << " procedure " << m.name << " is begin null; end;";
+      std::string sig = m.name;
+      if (!m.arg_type.empty())
+        sig += "(i " + m.arg_type + ")";
+      spec << " procedure " << sig << ";";
+      body << " procedure " << sig << " is begin null; end;";
     } else {
       spec << " function " << m.name << "(x " << m.arg_type << ") return "
            << m.restype << ";";
@@ -153,7 +156,6 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
 
   std::mt19937_64 rng(seed);
   std::uniform_int_distribution<int> fn_count(1, 2);
-  std::uniform_int_distribution<int> proc_flag(0, 1);
 
   const std::vector<planned_member> fn_menu = {
     {"f_int", "integer", "integer", false},
@@ -168,8 +170,9 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
   std::shuffle(order.begin(), order.end(), rng);
   for (int i = 0; i < nfn && i < static_cast<int>(order.size()); ++i)
     members.push_back(fn_menu[order[i]]);
-  if (proc_flag(rng))
-    members.push_back({"p_noarg", "", "", true});
+  members.push_back({"p_noarg", "", "", true});
+  members.push_back({"p_int", "integer", "", true});
+  members.push_back({"p_txt", "varchar2", "", true});
 
   add_schema_and_table(p, oracle_mode, h);
   std::string table_ident = p.objects[1].ident;

@@ -40,7 +40,7 @@
 
 ### 生命周期与场景
 
-1. **pre_test**：按 `--seed` 生成确定性夹具计划并在隔离 schema 中执行。PostgreSQL/IvorySQL PG 创建带主键/CHECK/唯一约束的表、视图、序列、索引、函数、过程、触发器函数和触发器；Oracle 模式使用 `number`/`varchar2`、表约束、视图、序列、索引、独立函数/过程、package 规范+包体（`f_int`、`f_txt`、`f_num`、`p_noarg`）以及对象类型/类型体。每个夹具独立执行，失败记录在 `pre_test.failures`。
+1. **pre_test**：按 `--seed` 生成确定性夹具计划并在隔离 schema 中执行。PostgreSQL/IvorySQL PG 创建带主键/CHECK/唯一约束的表、视图、序列、索引、函数、过程、触发器函数和触发器；Oracle 模式使用 `number`/`varchar2`、表约束、视图、序列、索引、独立函数/过程、package 规范+包体（`f_int`、`f_txt`、`f_num` 的子集，以及 `p_noarg`、`p_int(i integer)`、`p_txt(i varchar2)`）以及对象类型/类型体。每个夹具独立执行，失败记录在 `pre_test.failures`。
 2. **目录刷新**：新表、例程、package 成员和索引加载回 `schema` 并重建全部索引。
 3. **doing_test**：生成语句由单个 libpq DUT 执行；事务型语句执行后回滚，需要 autocommit 的家族（`VACUUM`、集群级 DDL、`CREATE/DROP DATABASE` 对等）按家族元数据执行；失败后 best-effort `ROLLBACK`；`COPY ... TO STDOUT` 消费 COPY 流；每条语句记录状态、SQLSTATE、消息、行数和耗时。
 4. **post_test**：`DROP SCHEMA ... CASCADE` 清理隔离 schema，结果写入 `post_test`。
@@ -60,7 +60,7 @@
 
 IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.port` 配置的独立端口（例如 55435）。生成器自动识别 `ivorysql.compatible_mode`，不发送 `SET ivorysql.compatible_mode`。
 
-`oracle_grammar.cc` 注册 Oracle 专有家族：package 规范/包体、`ALTER PACKAGE`、对象类型体、package 函数/过程调用（`schema.package.member`）、匿名块（声明、IF、循环、异常）、游标 FOR 循环、带 `NO_DATA_FOUND` 处理的 `SELECT INTO`、独立 `CREATE OR REPLACE FUNCTION/PROCEDURE`、重载 package 规范/包体，以及使用 `rownum`、`sysdate`、`systimestamp`、`nvl`、`decode`、`to_char`、`to_number`、`number(10,2)`、`varchar2` 的 `dual` 查询。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的函数/过程声明并规范化 Oracle 类型名，使新 package 可被生成调用。已实测不支持的语法（如 `CONNECT BY`、`MINUS`、`CREATE SYNONYM`、`INSERT ALL`）不注册。
+`oracle_grammar.cc` 注册 29 个 Oracle 专有家族：package 规范/包体（含重载、包变量、初始化块、包内 RECORD、成员过程）、`ALTER PACKAGE`、对象类型体（含成员函数/过程）、package 函数/过程调用（`schema.package.member`，覆盖带参数过程）、匿名块（声明、IF/ELSIF、`CASE`、正向/反向循环、嵌套块、异常）、游标 FOR 循环/参数化游标/显式 OPEN-FETCH-CLOSE、带 `NO_DATA_FOUND` 处理的 `SELECT INTO`、独立 `CREATE OR REPLACE FUNCTION/PROCEDURE`、`%TYPE`/`%ROWTYPE`、局部 `TYPE ... IS RECORD`、`RAISE`/用户异常/`PRAGMA EXCEPTION_INIT`、`(+)` 外连接，以及 12 个内置 package 的安全 API 矩阵（`DBMS_LOCK`、`DBMS_OUTPUT`、`DBMS_RANDOM`、`DBMS_SCHEDULER`、`DBMS_SESSION`、`DBMS_TRANSACTION`、`DBMS_UTILITY`、`UTL_ENCODE`、`UTL_FILE`、`UTL_MATCH`、`UTL_RAW`、`UTL_URL`，覆盖函数、过程及 OUT 参数调用）和函数矩阵（`TO_CHAR`/`TO_NUMBER`/`TO_DATE`/`TO_TIMESTAMP(_TZ)`、`TRUNC`、`NEXT_DAY`、`NEW_TIME`、`FROM_TZ`、`TIMEZONE`、`EXTRACT`、年月日间隔函数、`REGEXP_*`、`NVL`/`NVL2`/`DECODE`/`VSIZE`、`INSTRB`/`SUBSTRB`、`MONTHS_BETWEEN`/`TZ_OFFSET`、`TO_BINARY_DOUBLE`/`TO_BINARY_FLOAT`、`HEXTORAW`、XML 函数及 `sys.*` 限定调用）。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的函数/过程声明并规范化 Oracle 类型名，使新 package 可被生成调用。已实测不支持或会破坏测试连接的语法/接口（`CONNECT BY`、`MINUS`、`CREATE SYNONYM`、`INSERT ALL`、`BULK COLLECT`、`FORALL`、`VARRAY`/`NESTED TABLE`、`EXECUTE IMMEDIATE`、`GOTO`、依赖 dblink 的 `PRAGMA AUTONOMOUS_TRANSACTION`，以及当前探测会触发后端 FATAL 断连的 `DBMS_TRANSACTION.SAVEPOINT`/`ROLLBACK_SAVEPOINT`）不注册到 safe-only 家族。
 
 `--grammar-coverage` 报告注册家族与元数据，以及顶层 `stmt:` 产生式覆盖：PostgreSQL 16 `124/124`、IvorySQL 6.0 PG `125/125`、Oracle `129/129`（仅顶层计数，不代表子产生式或执行全覆盖）。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具，登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个），并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
 

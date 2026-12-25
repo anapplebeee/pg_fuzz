@@ -149,6 +149,14 @@ try {
   require(contains(pkg->ddl, "create or replace package body "), "package body DDL");
   require(contains(pkg->ddl, "function f_"), "package function member");
   require(contains(pkg->ddl, "procedure p_noarg;"), "package procedure member");
+  require(contains(pkg->ddl, "procedure p_int(i integer);"),
+          "package integer-argument procedure member");
+  require(contains(pkg->ddl, "procedure p_int(i integer) is begin null; end;"),
+          "package integer-argument procedure body");
+  require(contains(pkg->ddl, "procedure p_txt(i varchar2);"),
+          "package text-argument procedure member");
+  require(contains(pkg->ddl, "procedure p_txt(i varchar2) is begin null; end;"),
+          "package text-argument procedure body");
   std::string pkg_ddl = pkg->ddl;
 
   auto ora_drops = live_pretest::cleanup_sql(ora);

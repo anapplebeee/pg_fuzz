@@ -7,6 +7,17 @@ import sys
 from pathlib import Path
 
 
+OFFICIAL_FAMILIES = (
+    "oracle_official_set_operators", "oracle_official_cte_recursive",
+    "oracle_official_hierarchical", "oracle_official_grouping_sets",
+    "oracle_official_analytic_functions", "oracle_official_fetch_offset",
+    "oracle_official_json_functions", "oracle_official_xmltable",
+    "oracle_official_model_clause", "oracle_official_create_table",
+    "oracle_official_create_view", "oracle_official_create_sequence",
+    "oracle_official_datatypes", "oracle_official_merge_dml",
+)
+
+
 def main(argv):
     if len(argv) != 2:
         print("usage: test_native_grammar.py <sqlsmith>", file=sys.stderr)
@@ -14,9 +25,12 @@ def main(argv):
     sqlsmith = argv[1]
 
     help_proc = subprocess.run([sqlsmith, "--help"], capture_output=True, text=True)
-    if "--grammar-coverage" not in help_proc.stderr + help_proc.stdout:
-        print("help does not advertise --grammar-coverage", file=sys.stderr)
-        return 1
+    help_text = help_proc.stderr + help_proc.stdout
+    for flag in ("--grammar-coverage", "--generator=NAME",
+                 "--skip-ivory-unsupported"):
+        if flag not in help_text:
+            print("help does not advertise " + flag, file=sys.stderr)
+            return 1
 
     proc = subprocess.run([sqlsmith, "--grammar-coverage"], capture_output=True, text=True)
     if proc.returncode != 0:
@@ -24,7 +38,7 @@ def main(argv):
         return 1
     data = json.loads(proc.stdout)
 
-    assert data["format"] == "sqlsmith-grammar-coverage-v2", data["format"]
+    assert data["format"] == "sqlsmith-grammar-coverage-v3", data["format"]
     assert data["denominators"]["postgresql16_gram_y_stmt"] == 124
     assert data["denominators"]["ivorysql6_gram_y_stmt"] == 125
     assert data["denominators"]["ivorysql6_oracle_ora_gram_y_stmt"] == 129
@@ -60,6 +74,7 @@ def main(argv):
         "oracle_dbms_transaction_savepoint", "oracle_pivot",
         "oracle_keep_dense_rank", "oracle_xmlagg_getclobval",
         "oracle_utl_raw_cast_varchar2",
+        "oracle_builtin_function_matrix", "oracle_datatype_declarations",
         "transaction_savepoint", "declare_cursor",
         "fetch_cursor", "close_portal", "execute_prepared", "rename",
         "alter_domain", "alter_enum", "alter_composite_type",
@@ -84,11 +99,14 @@ def main(argv):
         "create_transform", "createdb", "drop_subscription", "drop_tablespace",
         "drop_transform", "dropdb", "import_foreign_schema", "sec_label",
         "repack", "wait",
-    ):
+    ) + OFFICIAL_FAMILIES:
         assert required in names, required
     assert all(f["weight"] > 0 for f in families)
     assert all("grammar_rule" in f and f["grammar_rule"] for f in families)
-    assert all("syntax_only" in f for f in families)
+    assert all(isinstance(f["generators"], list) and f["generators"]
+               for f in families)
+    assert all(set(f["generators"]) <= {"pg", "ivorysql_oracle", "oracle"}
+               for f in families)
     family_by_name = {f["name"]: f for f in families}
     syntax_only = {f["name"] for f in families if f["syntax_only"]}
     assert syntax_only == {
@@ -97,46 +115,103 @@ def main(argv):
     }, syntax_only
     assert data["live_emittable_families"] == len(families) - len(syntax_only)
 
+    generators = data["generators"]
+    assert set(generators) == {"pg", "ivorysql_oracle", "oracle"}, sorted(generators)
+    pg = generators["pg"]
+    iv = generators["ivorysql_oracle"]
+    ora = generators["oracle"]
+    assert pg["denominator_key"] == "postgresql16_gram_y_stmt"
+    assert iv["denominator_key"] == "ivorysql6_oracle_ora_gram_y_stmt"
+    assert pg["statement_production_denominator"] == 124
+    assert iv["statement_production_denominator"] == 129
+    assert pg["supported_statement_productions"] == 124
+    assert pg["live_emittable_statement_productions"] == 120
+    assert iv["supported_statement_productions"] == 129
+    assert iv["live_emittable_statement_productions"] == 125
+    assert ora["statement_production_coverage"] == \
+        "NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR"
+    assert ora["official_syntax_additions"] == len(OFFICIAL_FAMILIES)
+
+    gen_names = {
+        g: {f["name"] for f in families if g in f["generators"]}
+        for g in ("pg", "ivorysql_oracle", "oracle")
+    }
+    assert len(gen_names["pg"]) == pg["registered_families"]
+    assert len(gen_names["ivorysql_oracle"]) == iv["registered_families"]
+    assert len(gen_names["oracle"]) == ora["registered_families"]
+    assert pg["live_emittable_families"] == len(gen_names["pg"] - syntax_only)
+    assert iv["live_emittable_families"] == len(
+        gen_names["ivorysql_oracle"] - syntax_only)
+    assert ora["live_emittable_families"] == len(gen_names["oracle"] - syntax_only)
+    assert gen_names["pg"] <= gen_names["ivorysql_oracle"]
+    # The two Ivory-only families are exactly the ora_gram.y REPACK/WAIT extras.
+    assert gen_names["ivorysql_oracle"] - gen_names["pg"] - \
+        gen_names["oracle"] == {"repack", "wait"}
+    for name in OFFICIAL_FAMILIES:
+        f = family_by_name[name]
+        assert f["generators"] == ["oracle"], (name, f["generators"])
+        assert f["oracle_skip_ivory_unsupported"] is False, name
+    for name in (
+        "oracle_create_synonym", "oracle_insert_all", "oracle_bulk_collect",
+        "oracle_forall", "oracle_varray", "oracle_nested_table",
+        "oracle_execute_immediate", "oracle_goto",
+        "oracle_raise_exception_using", "oracle_raise_application_error",
+        "oracle_object_constructor", "oracle_dbms_transaction_savepoint",
+        "oracle_connect_by", "oracle_minus", "oracle_pivot",
+        "oracle_keep_dense_rank", "oracle_xmlagg_getclobval",
+        "oracle_utl_raw_cast_varchar2", "oracle_sys_function_matrix",
+    ):
+        f = family_by_name[name]
+        assert "oracle" in f["generators"], name
+        assert "ivorysql_oracle" not in f["generators"], name
+        assert f["oracle_skip_ivory_unsupported"] is False, name
+    skip_names = {f["name"] for f in families
+                  if f.get("oracle_skip_ivory_unsupported")}
+    assert len(skip_names) == ora["skip_ivory_unsupported_families"]
+    assert skip_names <= gen_names["oracle"]
+    assert skip_names == gen_names["oracle"] & gen_names["ivorysql_oracle"]
+
     productions = data["productions"]
-    # Recompute supported statement-level production counts from the mapping.
-    supported = {p["name"] for p in productions if p["families"]}
-    pg_supported = {p["name"] for p in productions if p["postgresql16"] and p["families"]}
-    iv_supported = {p["name"] for p in productions if p["ivorysql6"] and p["families"]}
-    ora_supported = {p["name"] for p in productions
-                     if p["ivorysql6_oracle"] and p["oracle_ok"] and p["families"]}
-    assert len(supported) <= len(productions)
-    assert data["supported_statement_productions"]["postgresql16"] == len(pg_supported)
-    assert data["supported_statement_productions"]["ivorysql6"] == len(iv_supported)
-    assert data["supported_statement_productions"]["ivorysql6_oracle"] == len(ora_supported)
+    assert all("generators" in p for p in productions)
+    for p in productions:
+        expected_gens = [g for g in ("pg", "ivorysql_oracle", "oracle")
+                         if any(g in family_by_name[name]["generators"]
+                                for name in p["families"])]
+        assert p["generators"] == expected_gens, (
+            p["name"], p["generators"], expected_gens)
 
-    def live_families(p, require_oracle_ok=False):
-        return [name for name in p["families"]
-                if not family_by_name[name]["syntax_only"]
-                and (not require_oracle_ok or family_by_name[name]["oracle_ok"])]
+    def prod_names(grammar_flag, gen, live=False):
+        out = set()
+        for p in productions:
+            if not p[grammar_flag] or gen not in p["generators"]:
+                continue
+            names_for_rule = [family_by_name[name] for name in p["families"]
+                              if gen in family_by_name[name]["generators"]]
+            if live and not [f for f in names_for_rule if not f["syntax_only"]]:
+                continue
+            out.add(p["name"])
+        return out
 
-    pg_live = {p["name"] for p in productions
-               if p["postgresql16"] and live_families(p)}
-    iv_live = {p["name"] for p in productions
-               if p["ivorysql6"] and live_families(p)}
-    ora_live = {p["name"] for p in productions
-                if p["ivorysql6_oracle"] and live_families(p, True)}
-    assert data["live_emittable_statement_productions"]["postgresql16"] == len(pg_live)
-    assert data["live_emittable_statement_productions"]["ivorysql6"] == len(iv_live)
-    assert data["live_emittable_statement_productions"]["ivorysql6_oracle"] == len(ora_live)
-    assert len(pg_live) == len(pg_supported) - len(syntax_only)
-    assert len(iv_live) == len(iv_supported) - len(syntax_only)
-    assert len(ora_live) == len(ora_supported) - len(syntax_only)
-    assert "CreatePackageStmt" in ora_supported
-    assert "CreatePackageStmt" not in iv_supported
-    assert len(pg_supported) > 10, "native registry should cover many statement families"
+    pg_supported = prod_names("postgresql16", "pg")
+    iv_supported = prod_names("ivorysql6_oracle", "ivorysql_oracle")
+    pg_live = prod_names("postgresql16", "pg", live=True)
+    iv_live = prod_names("ivorysql6_oracle", "ivorysql_oracle", live=True)
+    assert len(pg_supported) == pg["supported_statement_productions"]
+    assert len(iv_supported) == iv["supported_statement_productions"]
+    assert len(pg_live) == pg["live_emittable_statement_productions"]
+    assert len(iv_live) == iv["live_emittable_statement_productions"]
+    assert len(pg_supported) == 124
+    assert len(iv_supported) == 129
     assert not [p["name"] for p in productions
-                if p["postgresql16"] and not p["families"]], "uncovered PostgreSQL productions"
-    assert not [p["name"] for p in productions
-                if p["ivorysql6"] and not p["families"]], "uncovered IvorySQL productions"
+                if p["postgresql16"] and "pg" not in p["generators"]], \
+        "uncovered PostgreSQL productions by pg generator"
     assert not [p["name"] for p in productions
                 if p["ivorysql6_oracle"]
-                and (not p["families"] or not p["oracle_ok"])], \
-        "uncovered Oracle-mode productions"
+                and "ivorysql_oracle" not in p["generators"]], \
+        "uncovered Oracle-mode productions by ivorysql_oracle generator"
+    assert "CreatePackageStmt" in iv_supported
+    assert "CreatePackageStmt" not in pg_supported
+    assert len(pg_supported) > 10, "native registry should cover many statement families"
     # Every family grammar_rule must be a real gram.y production.
     known = {p["name"] for p in productions}
     for f in families:
@@ -160,8 +235,10 @@ def main(argv):
     assert set(kw_dialects) == set(expected_keywords), sorted(kw_dialects)
     for dialect, (total, categories) in expected_keywords.items():
         reported = kw_dialects[dialect]
-        assert reported["declared_total"] == total, (dialect, reported["declared_total"])
-        assert reported["categories"] == categories, (dialect, reported["categories"])
+        assert reported["declared_total"] == total, (
+            dialect, reported["declared_total"])
+        assert reported["categories"] == categories, (
+            dialect, reported["categories"])
         assert reported["grammar_coverage"] == "NOT_MEASURED", dialect
         assert reported["source"].endswith("kwlist.h"), reported["source"]
         assert sum(reported["categories"].values()) == total, dialect
@@ -185,6 +262,12 @@ def main(argv):
     # can. Timezone conversions must avoid timestamp year 9999 overflow.
     oracle_src = Path(__file__).with_name("oracle_grammar.cc").read_text(
         encoding="utf-8")
+    # Regression: alias every projected expression so derived-table wrappers
+    # never emit duplicate column names rejected by Oracle (ORA-00918).
+    sel_start = oracle_src.index("string oracle_select(")
+    sel_end = oracle_src.index("string oracle_vary_select(", sel_start)
+    sel_block = oracle_src[sel_start:sel_end]
+    assert '<< " as c" << i' in sel_block
     sys_start = oracle_src.index("struct oracle_sys_function_matrix_stmt")
     sys_end = oracle_src.index("struct oracle_func_sys_extra_stmt", sys_start)
     sys_block = oracle_src[sys_start:sys_end]
@@ -204,22 +287,28 @@ def main(argv):
     assert "from_tz(timestamp '\" + sfts" in dt_block
     assert "sys_extract_utc(to_timestamp_tz('\" + sfts" in dt_block
 
-    print("native grammar coverage OK: families=%d live=%d pg=%d/%d (live %d) ivory=%d/%d (live %d) oracle=%d/%d (live %d) keywords=%d/%d/%d (coverage NOT_MEASURED)" % (
-        len(families),
-        data["live_emittable_families"],
-        data["supported_statement_productions"]["postgresql16"],
-        data["denominators"]["postgresql16_gram_y_stmt"],
-        data["live_emittable_statement_productions"]["postgresql16"],
-        data["supported_statement_productions"]["ivorysql6"],
-        data["denominators"]["ivorysql6_gram_y_stmt"],
-        data["live_emittable_statement_productions"]["ivorysql6"],
-        data["supported_statement_productions"]["ivorysql6_oracle"],
-        data["denominators"]["ivorysql6_oracle_ora_gram_y_stmt"],
-        data["live_emittable_statement_productions"]["ivorysql6_oracle"],
-        kw_dialects["postgresql16"]["declared_total"],
-        kw_dialects["ivorysql6_pg"]["declared_total"],
-        kw_dialects["ivorysql6_oracle"]["declared_total"],
-    ))
+    print("native grammar coverage OK: families=%d live=%d "
+          "pg=%d/%d (live %d, families %d) "
+          "ivorysql_oracle=%d/%d (live %d, families %d) "
+          "oracle=official_families %d (additions %d, skip_ivory %d) "
+          "keywords=%d/%d/%d (coverage NOT_MEASURED)" % (
+              len(families),
+              data["live_emittable_families"],
+              pg["supported_statement_productions"],
+              pg["statement_production_denominator"],
+              pg["live_emittable_statement_productions"],
+              pg["registered_families"],
+              iv["supported_statement_productions"],
+              iv["statement_production_denominator"],
+              iv["live_emittable_statement_productions"],
+              iv["registered_families"],
+              ora["registered_families"],
+              ora["official_syntax_additions"],
+              ora["skip_ivory_unsupported_families"],
+              kw_dialects["postgresql16"]["declared_total"],
+              kw_dialects["ivorysql6_pg"]["declared_total"],
+              kw_dialects["ivorysql6_oracle"]["declared_total"],
+          ))
     return 0
 
 

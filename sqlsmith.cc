@@ -199,7 +199,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -242,6 +242,8 @@ int main(int argc, char *argv[])
       "    --allow-database=NAME comma-separated exact database names for the gate" << endl <<
       "    --statement-timeout-ms=N override DUT statement_timeout (default 10000)" << endl <<
       "    --minimize=FILE      minimize a failing SQL file against --target and exit" << endl <<
+      "    --generator=NAME     select generator: pg | ivorysql_oracle | oracle" << endl <<
+      "    --skip-ivory-unsupported with --generator=oracle, skip families IvorySQL does not support" << endl <<
       "    --verbose            emit progress output" << endl <<
       "    --version            print version information and exit" << endl <<
       "    --help               print available command line options and exit" << endl;
@@ -253,6 +255,31 @@ int main(int argc, char *argv[])
   if (options.count("grammar-coverage")) {
     dump_grammar_coverage(cout);
     return 0;
+  }
+
+  if (options.count("skip-ivory-unsupported")) {
+    if (!options.count("generator") || options["generator"] != "oracle") {
+      cerr << "--skip-ivory-unsupported requires --generator=oracle" << endl;
+      return 1;
+    }
+    if (options["skip-ivory-unsupported"] == "0" ||
+        options["skip-ivory-unsupported"] == "false" ||
+        options["skip-ivory-unsupported"] == "off") {
+      set_skip_ivory_unsupported(false);
+    } else {
+      set_skip_ivory_unsupported(true);
+    }
+  }
+
+  string generator_override;
+  if (options.count("generator")) {
+    generator_override = options["generator"];
+    generator_kind parsed_kind = generator_kind::pg;
+    if (!parse_generator_kind(generator_override, parsed_kind)) {
+      cerr << "invalid --generator value '" << generator_override
+           << "' (expected pg, ivorysql_oracle or oracle)" << endl;
+      return 1;
+    }
   }
 
   if (options.count("subquery-depth")) {
@@ -343,7 +370,8 @@ int main(int argc, char *argv[])
 #endif
       }
       else
-	schema = make_shared<schema_pqxx>(options["target"], options.count("exclude-catalog"));
+	schema = make_shared<schema_pqxx>(options["target"], options.count("exclude-catalog"),
+	                                   generator_override);
 
       long seed = options.count("seed") ? stol(options["seed"]) : getpid();
       if (options.count("rng-state")) {
@@ -370,10 +398,10 @@ int main(int argc, char *argv[])
         dialect = "sqlite";
       else if (options.count("monetdb"))
         dialect = "monetdb";
+      else if (schema->generator && schema->generator->kind() == generator_kind::oracle)
+        dialect = "oracle";
       else if (oracle_mode)
         dialect = "ivory-oracle";
-      else if (schema->generator && schema->generator->supports_ivory_family())
-        dialect = "ivory-pg";
 
       run_report::run_config rcfg;
       rcfg.version = GITREV;

@@ -1,5 +1,6 @@
 #include "dialect.hh"
 #include "ivory_oracle.hh"
+#include "oracle_official.hh"
 #include "schema.hh"
 
 #include <initializer_list>
@@ -72,12 +73,45 @@ std::string grammar_generator::type_load_query() const
          "from pg_type ";
 }
 
-std::shared_ptr<grammar_generator> make_oracle_grammar_generator()
+const char *generator_kind_name(generator_kind kind)
 {
-  return std::make_shared<ivory_oracle_generator>();
+  switch (kind) {
+  case generator_kind::pg:
+    return "pg";
+  case generator_kind::ivorysql_oracle:
+    return "ivorysql_oracle";
+  case generator_kind::oracle:
+    return "oracle";
+  }
+  return "pg";
 }
 
-std::shared_ptr<grammar_generator> make_ivory_pg_grammar_generator()
+bool parse_generator_kind(const std::string &name, generator_kind &out)
 {
-  return std::make_shared<ivory_pg_generator>();
+  if (name == "pg") {
+    out = generator_kind::pg;
+    return true;
+  }
+  if (name == "ivorysql_oracle") {
+    out = generator_kind::ivorysql_oracle;
+    return true;
+  }
+  if (name == "oracle") {
+    out = generator_kind::oracle;
+    return true;
+  }
+  return false;
+}
+
+std::shared_ptr<grammar_generator> make_generator(generator_kind kind)
+{
+  switch (kind) {
+  case generator_kind::pg:
+    return std::make_shared<pg_generator>();
+  case generator_kind::ivorysql_oracle:
+    return std::make_shared<ivory_oracle_generator>();
+  case generator_kind::oracle:
+    return std::make_shared<oracle_official_generator>();
+  }
+  return std::make_shared<pg_generator>();
 }

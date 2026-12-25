@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -265,7 +266,9 @@ string oracle_select(const vector<string> &exprs)
   for (size_t i = 0; i < exprs.size(); ++i) {
     if (i)
       list << ", ";
-    list << exprs[i];
+    // Unique aliases keep generated SELECTs valid when wrapped in an inline
+    // view; Oracle rejects duplicate derived-column names (ORA-00918).
+    list << exprs[i] << " as c" << i;
   }
   string l = list.str();
   switch (oracle_int(0, 5)) {
@@ -1153,9 +1156,8 @@ struct oracle_pct_type_stmt : prod {
           << "; begin select dummy into v from dual; select * into r from dual; end;";
       break;
     case 1:
-      out << "declare v pg_catalog.pg_class.oid%type; begin select oid into v"
-          << " from pg_catalog.pg_class limit " << (k % 5 + 1)
-          << "; exception when no_data_found then null; end;";
+      out << "declare r dual%rowtype; begin select * into r from dual;"
+          << " exception when no_data_found then null; end;";
       break;
     default:
       out << "declare r dual%rowtype; v dual.dummy%type; begin"
@@ -1273,14 +1275,14 @@ struct oracle_outer_join_stmt : prod {
           << " where t1.dummy = t2.dummy(+) and rownum <= " << k;
       break;
     case 1:
-      out << "select t1.relname, t2.dummy from pg_catalog.pg_class t1, dual t2"
-          << " where cast(t1.relkind as text) = t2.dummy(+)"
-          << " and rownum <= " << k;
+      out << "select t1.dummy d1, t2.v d2 from dual t1, "
+          << "(select 'X' v from dual union all select 'Y' from dual) t2"
+          << " where t1.dummy = t2.v(+) and rownum <= " << k;
       break;
     default:
-      out << "select t1.typname, t2.dummy from pg_catalog.pg_type t1, dual t2"
-          << " where cast(t1.typtype as text) = t2.dummy(+)"
-          << " and rownum <= " << k;
+      out << "select t1.x, t2.y from (select 1 x from dual) t1, "
+          << "(select 1 y from dual union all select 2 from dual) t2"
+          << " where t1.x = t2.y(+) and rownum <= " << k;
       break;
     }
     text = oracle_vary_select(out.str());
@@ -1391,8 +1393,7 @@ struct oracle_create_synonym_stmt : prod {
   oracle_create_synonym_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string name = oracle_name(s, "sqlsmith_syn");
-    text = string("create or replace synonym ") + name +
-           oracle_pick({" for dual", " for pg_catalog.pg_class"});
+    text = string("create or replace synonym ") + name + " for dual";
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1402,22 +1403,33 @@ struct oracle_insert_all_stmt : prod {
   oracle_insert_all_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     int k = oracle_int(1, 99);
-    ostringstream out;
+    string tbl = oracle_name(s, "sqlsmith_ins");
+    string ddl = "create table " + tbl +
+                 "(id number, name varchar2(10))";
+    string dml;
     switch (oracle_int(0, 2)) {
     case 0:
-      out << "insert all into pg_catalog.pg_class(oid, relname) values ("
-          << k << ", 'x') select 1 from dual";
+      dml = "insert all into " + tbl + "(id, name) values (" +
+            to_string(k) + ", ''x'') into " + tbl +
+            "(id, name) values (" + to_string(k + 1) +
+            ", ''y'') select 1 from dual";
       break;
     case 1:
-      out << "insert all when 1 = 1 then into pg_catalog.pg_class(oid, relname)"
-          << " values (" << k << ", 'x') select 1 from dual";
+      dml = "insert all when 1 = 1 then into " + tbl +
+            "(id, name) values (id, ''pos'') select " +
+            to_string(k) + " id from dual";
       break;
     default:
-      out << "insert first when 1 = 1 then into pg_catalog.pg_class(oid, relname)"
-          << " values (" << k << ", 'x') select 1 from dual";
+      dml = "insert first when 1 = 1 then into " + tbl +
+            "(id, name) values (id, ''first'') select " +
+            to_string(k) + " id from dual";
       break;
     }
-    text = out.str();
+    string drop = "drop table " + tbl;
+    text = "begin execute immediate '" + ddl + "'; execute immediate '" +
+           dml + "'; execute immediate '" + drop +
+           "'; exception when others then begin execute immediate '" + drop +
+           "'; exception when others then null; end; end;";
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -2369,6 +2381,64 @@ struct oracle_structured_query_stmt : prod {
   virtual void out(ostream &out) { out << text; }
 };
 
+struct oracle_builtin_function_matrix_stmt : prod {
+  string text;
+  oracle_builtin_function_matrix_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    vector<vector<string> > groups = {
+      { "ascii('A')", "asciistr('abc')", "initcap('hello world')",
+        "lower('ABC')", "upper('abc')" },
+      { "length('abc')", "lengthb('abc')", "lengthc('abc')",
+        "lpad('a', 5, 'x')", "rpad('a', 5, 'x')" },
+      { "ltrim('  x')", "rtrim('x  ')", "trim('  x  ')",
+        "replace('abc', 'b', 'X')", "translate('abc', 'ab', 'XY')" },
+      { "compose('a')", "decompose('abc')", "to_single_byte('abc')",
+        "to_multi_byte('abc')" },
+      { "bitand(6, 3)", "nanvl(1, 2)", "round(1.234, 2)", "sign(-3)",
+        "power(2, 3)", "exp(1)", "ln(2)", "log(10, 100)", "sqrt(4)",
+        "mod(7, 2)", "floor(1.2)", "ceil(1.2)", "greatest(1, 2)",
+        "least(1, 2)" },
+      { "uid", "user", "current_date", "current_timestamp",
+        "localtimestamp", "systimestamp", "sessiontimezone", "dbtimezone",
+        "sys_context('userenv', 'current_schema')" },
+      { "to_blob('abc')", "to_clob('abc')" }
+    };
+    ostringstream out;
+    out << "select ";
+    bool first = true;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      // Session/environment functions are excluded from cross-engine value
+      // comparison; keep them in the matrix probabilistically so the
+      // remaining rows still compare pure built-ins against real Oracle.
+      if (gi == 5 && oracle_int(0, 2) != 0)
+        continue;
+      if (!first)
+        out << ", ";
+      first = false;
+      out << oracle_pick(groups[gi]);
+    }
+    out << " from dual";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct oracle_datatype_declarations_stmt : prod {
+  string text;
+  oracle_datatype_declarations_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    // Types accepted by IvorySQL Oracle PL/SQL declarations and Oracle 21c.
+    text = "declare a number; b number(10,2); c binary_float; "
+           "d binary_double; e date; f timestamp; "
+           "g timestamp with time zone; h timestamp with local time zone; "
+           "i interval year to month; j interval day to second; "
+           "k char(5); l varchar2(10); m nchar(5); o raw(4); p long raw; "
+           "q clob; r blob; s rowid; t urowid; u xmltype; v boolean; "
+           "y integer; begin null; end;";
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
 } // namespace
 
 vector<statement_family> oracle_statement_families()
@@ -2679,6 +2749,67 @@ vector<statement_family> oracle_statement_families()
       2, true, oracle_available_always,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_utl_raw_cast_varchar2_stmt>((prod *)0, s);
+      } },
+    { "oracle_builtin_function_matrix", "SelectStmt",
+      "Oracle string/numeric/context/LOB built-in function matrix",
+      4, true, oracle_available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_shared<oracle_builtin_function_matrix_stmt>((prod *)0, s);
+      } },
+    { "oracle_datatype_declarations", "DoStmt",
+      "Oracle PL/SQL declarations across NUMBER/BINARY/DATE/TIMESTAMP/"
+      "INTERVAL/CHAR/VARCHAR2/NCHAR/RAW/LOB/ROWID/XMLTYPE/BOOLEAN types",
+      2, true, oracle_available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_shared<oracle_datatype_declarations_stmt>((prod *)0, s);
       } }
   };
+}
+
+bool oracle_family_ivorysql_supported(const char *name)
+{
+  if (!name)
+    return false;
+  // Oracle-only additions live in oracle_official_grammar.cc and are named
+  // with this prefix; they are deliberately not emitted by the IvorySQL
+  // generator unless later proven supported by ora_gram.y/pl_gram.y.
+  static const char official_prefix[] = "oracle_official_";
+  if (strncmp(name, official_prefix, sizeof(official_prefix) - 1) == 0)
+    return false;
+
+  // Observed on IvorySQL 6.0: these Oracle features are rejected by
+  // IvorySQL's ora_gram.y/pl_gram.y or call package members not installed by
+  // contrib/ivorysql_ora. Keep them in the official Oracle generator only.
+  static const std::set<string> unsupported = {
+    "oracle_create_synonym",
+    "oracle_insert_all",
+    "oracle_bulk_collect",
+    "oracle_forall",
+    "oracle_varray",
+    "oracle_nested_table",
+    "oracle_execute_immediate",
+    "oracle_goto",
+    "oracle_raise_exception_using",
+    "oracle_raise_application_error",
+    "oracle_object_constructor",
+    "oracle_dbms_transaction_savepoint",
+    "oracle_connect_by",
+    "oracle_minus",
+    "oracle_pivot",
+    "oracle_keep_dense_rank",
+    "oracle_xmlagg_getclobval",
+    "oracle_utl_raw_cast_varchar2",
+    "oracle_sys_function_matrix"
+  };
+  return unsupported.count(name) == 0;
+}
+
+vector<statement_family> ivory_oracle_statement_families()
+{
+  vector<statement_family> out;
+  for (auto &family : oracle_statement_families()) {
+    if (oracle_family_ivorysql_supported(family.name))
+      out.push_back(family);
+  }
+  return out;
 }

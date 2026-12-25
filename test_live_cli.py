@@ -39,7 +39,8 @@ class StaticChecks(unittest.TestCase):
         for flag in ("--pre-test", "--evidence-dir", "--report", "--verify",
                      "--fail-on-unexpected", "--safe-only",
                      "--require-test-db", "--allow-database",
-                     "--statement-timeout-ms", "--minimize", "--max-seconds"):
+                     "--statement-timeout-ms", "--minimize", "--max-seconds",
+                     "--generator=NAME", "--skip-ivory-unsupported"):
             self.assertIn(flag, help_text, flag)
         self.assertNotIn("--offline-select", help_text)
 
@@ -87,6 +88,10 @@ class StaticChecks(unittest.TestCase):
         self.assertEqual(run("--minimize=missing.sql").returncode, 1)
         self.assertEqual(run("--max-queries=-1").returncode, 1)
         self.assertEqual(run("--statement-timeout-ms=0").returncode, 1)
+        self.assertEqual(run("--generator=bogus").returncode, 1)
+        self.assertEqual(run("--skip-ivory-unsupported").returncode, 1)
+        self.assertEqual(run("--generator=ivorysql_oracle",
+                             "--skip-ivory-unsupported").returncode, 1)
 
 
 if TARGET:

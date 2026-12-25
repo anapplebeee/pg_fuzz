@@ -14,7 +14,7 @@ Option(USE_UPSTREAM_LIBPQXX "Fetch and use libpqxx from Github.")
 add_executable(sqlsmith)
 target_sources(sqlsmith PRIVATE
         relmodel.cc schema.cc random.cc prod.cc query_depth.cc expr.cc grammar.cc grammar_ext.cc
-        query_depth.hh grammar_ext.hh grammar_manifest.hh keyword_manifest.hh keyword_manifest.cc oracle_grammar.cc
+        query_depth.hh grammar_ext.hh grammar_manifest.hh keyword_manifest.hh keyword_manifest.cc oracle_grammar.cc oracle_official_grammar.cc
         package_meta.cc package_meta.hh live_pretest.cc live_pretest.hh
         run_report.cc run_report.hh live_verify.cc live_verify.hh
         sql_minimizer.cc sql_minimizer.hh

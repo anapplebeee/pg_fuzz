@@ -2837,6 +2837,7 @@ shared_ptr<prod> statement_factory(struct scope *s)
 namespace {
 
 bool safe_only_mode = false;
+bool skip_ivory_unsupported_mode = false;
 std::string last_family_name;
 bool last_family_autocommit = false;
 bool last_family_safe = true;
@@ -2970,6 +2971,16 @@ bool safe_only_enabled()
   return safe_only_mode;
 }
 
+void set_skip_ivory_unsupported(bool enabled)
+{
+  skip_ivory_unsupported_mode = enabled;
+}
+
+bool skip_ivory_unsupported_enabled()
+{
+  return skip_ivory_unsupported_mode;
+}
+
 const std::string &last_statement_family()
 {
   return last_family_name;
@@ -2988,9 +2999,11 @@ bool last_statement_safe_only()
 shared_ptr<prod> native_statement_factory(struct scope *s)
 {
   vector<const statement_family *> candidates;
+  grammar_generator *generator = (s->schema && s->schema->generator)
+      ? s->schema->generator.get() : nullptr;
+  generator_kind kind = generator ? generator->kind() : generator_kind::pg;
   auto consider = [&](const statement_family &f) {
-    if (s->schema && s->schema->generator &&
-        !s->schema->generator->statement_allowed(f.oracle_ok))
+    if (generator && !generator->statement_allowed(f.oracle_ok))
       return;
     if (safe_only_mode && !family_safe_only(f.name))
       return;
@@ -2998,24 +3011,33 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       return;
     candidates.push_back(&f);
   };
-  for (auto &f : base_family_table())
-    consider(f);
+  if (!generator || generator->include_base_families())
+    for (auto &f : base_family_table())
+      consider(f);
 
-  // Oracle-only families are registered by the derived dialect generator,
-  // never by the base PostgreSQL table.
+  // Two Oracle family tables are intentionally distinct:
+  //  * ivorysql_oracle: only features accepted by IvorySQL's grammars/packages
+  //  * oracle: complete official Oracle syntax set, optionally filtered by
+  //    --skip-ivory-unsupported for comparable Oracle/IvorySQL differentials.
   vector<statement_family> oracle_families;
-  if (s->schema && s->schema->generator &&
-      s->schema->generator->supports_oracle_family()) {
-    oracle_families = oracle_statement_families();
+  if (kind == generator_kind::ivorysql_oracle) {
+    oracle_families = ivory_oracle_statement_families();
     for (auto &f : oracle_families)
       consider(f);
+  } else if (kind == generator_kind::oracle) {
+    oracle_families = oracle_official_statement_families();
+    for (auto &f : oracle_families) {
+      if (skip_ivory_unsupported_mode &&
+          !oracle_family_ivorysql_supported(f.name))
+        continue;
+      consider(f);
+    }
   }
 
-  // IvorySQL-specific gram.y extras (REPACK, WAIT) exist in both IvorySQL
-  // compatibility modes, not in upstream PostgreSQL.
+  // IvorySQL-specific ora_gram.y extras (REPACK, WAIT) live in ora_gram.y,
+  // not in upstream PostgreSQL. They are emitted by ivorysql_oracle only.
   vector<statement_family> ivory_families;
-  if (s->schema && s->schema->generator &&
-      s->schema->generator->supports_ivory_family()) {
+  if (kind == generator_kind::ivorysql_oracle) {
     ivory_families = ivory_statement_families();
     for (auto &f : ivory_families)
       consider(f);
@@ -3055,11 +3077,53 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
 
 void dump_grammar_coverage(ostream &out)
 {
-  vector<statement_family> families = base_family_table();
-  vector<statement_family> oracle_extra = oracle_statement_families();
-  families.insert(families.end(), oracle_extra.begin(), oracle_extra.end());
-  vector<statement_family> ivory_extra = ivory_statement_families();
-  families.insert(families.end(), ivory_extra.begin(), ivory_extra.end());
+  auto dedup = [](vector<statement_family> &v) {
+    set<string> seen;
+    vector<statement_family> outv;
+    for (auto &f : v)
+      if (seen.insert(f.name).second)
+        outv.push_back(f);
+    v.swap(outv);
+  };
+
+  vector<statement_family> pg_families = base_family_table();
+  vector<statement_family> ivory_families;
+  for (auto &f : base_family_table())
+    if (f.oracle_ok)
+      ivory_families.push_back(f);
+  for (auto &f : ivory_oracle_statement_families())
+    ivory_families.push_back(f);
+  for (auto &f : ivory_statement_families())
+    ivory_families.push_back(f);
+  dedup(ivory_families);
+
+  vector<statement_family> oracle_families = oracle_official_statement_families();
+  vector<statement_family> oracle_skip_families;
+  for (auto &f : oracle_families)
+    if (oracle_family_ivorysql_supported(f.name))
+      oracle_skip_families.push_back(f);
+
+  auto names_of = [](const vector<statement_family> &src) {
+    set<string> names;
+    for (auto &f : src)
+      names.insert(f.name);
+    return names;
+  };
+  set<string> pg_names = names_of(pg_families);
+  set<string> ivory_names = names_of(ivory_families);
+  set<string> oracle_names = names_of(oracle_families);
+  set<string> oracle_skip_names = names_of(oracle_skip_families);
+
+  vector<statement_family> families;
+  set<string> seen_names;
+  auto add_union = [&](const vector<statement_family> &src) {
+    for (auto &f : src)
+      if (seen_names.insert(f.name).second)
+        families.push_back(f);
+  };
+  add_union(pg_families);
+  add_union(ivory_families);
+  add_union(oracle_families);
 
   set<string> pg_productions(begin(PG_STMT_PRODUCTIONS), end(PG_STMT_PRODUCTIONS));
   set<string> ivory_productions = pg_productions;
@@ -3072,6 +3136,19 @@ void dump_grammar_coverage(ostream &out)
 
   map<string, vector<string> > by_rule;
   map<string, bool> oracle_ok_rule;
+  map<string, vector<string> > rule_generators;
+  auto add_rule_generators = [&](const vector<statement_family> &src,
+                                 const char *gen) {
+    set<string> rules;
+    for (auto &f : src)
+      rules.insert(f.grammar_rule);
+    for (auto &r : rules)
+      rule_generators[r].push_back(gen);
+  };
+  add_rule_generators(pg_families, "pg");
+  add_rule_generators(ivory_families, "ivorysql_oracle");
+  add_rule_generators(oracle_families, "oracle");
+
   size_t live_family_count = 0;
   for (auto &f : families) {
     by_rule[f.grammar_rule].push_back(f.name);
@@ -3081,64 +3158,100 @@ void dump_grammar_coverage(ostream &out)
       ++live_family_count;
   }
 
-  auto supported_count = [&](const set<string> &productions) {
+  auto live_count = [](const vector<statement_family> &src) {
     size_t n = 0;
-    for (auto &rule : by_rule)
-      if (productions.count(rule.first))
+    for (auto &f : src)
+      if (f.available != available_syntax_only)
         ++n;
     return n;
   };
-  auto supported_oracle_count = [&](const set<string> &productions) {
-    size_t n = 0;
-    for (auto &rule : by_rule)
-      if (productions.count(rule.first) && oracle_ok_rule[rule.first])
-        ++n;
-    return n;
+  auto count_rules = [](const vector<statement_family> &src,
+                        const set<string> &denominator,
+                        bool live_only) {
+    set<string> rules;
+    for (auto &f : src) {
+      if (!denominator.count(f.grammar_rule))
+        continue;
+      if (live_only && f.available == available_syntax_only)
+        continue;
+      rules.insert(f.grammar_rule);
+    }
+    return rules.size();
   };
 
-  auto live_supported_count = [&](const set<string> &productions,
-                                  bool require_oracle_ok) {
-    size_t n = 0;
-    for (auto &rule : by_rule) {
-      if (!productions.count(rule.first))
-        continue;
-      bool live = false;
-      for (auto &f : families) {
-        if (f.grammar_rule != rule.first)
-          continue;
-        if (f.available == available_syntax_only)
-          continue;
-        if (require_oracle_ok && !f.oracle_ok)
-          continue;
-        live = true;
-        break;
-      }
-      if (live)
-        ++n;
-    }
-    return n;
+  auto emit_grammar_generator = [&](const char *name, const char *source,
+                                    const char *denom_key, size_t denominator,
+                                    const vector<statement_family> &src,
+                                    const set<string> &denom_rules) {
+    out << "    \"" << name << "\": {\n";
+    out << "      \"source_grammar\": \"" << source << "\",\n";
+    out << "      \"denominator_key\": \"" << denom_key << "\",\n";
+    out << "      \"statement_production_denominator\": " << denominator << ",\n";
+    out << "      \"registered_families\": " << src.size() << ",\n";
+    out << "      \"live_emittable_families\": " << live_count(src) << ",\n";
+    out << "      \"supported_statement_productions\": "
+        << count_rules(src, denom_rules, false) << ",\n";
+    out << "      \"live_emittable_statement_productions\": "
+        << count_rules(src, denom_rules, true) << ",\n";
+    out << "      \"coverage_scope\": \"top-level statement productions only; "
+           "sub-productions and expressions are NOT_MEASURED\"\n";
+    out << "    }";
   };
 
   out << "{\n";
-  out << "  \"format\": \"sqlsmith-grammar-coverage-v2\",\n";
-  out << "  \"scope\": \"top-level gram.y stmt alternatives only; sub-productions and expressions are tracked separately\",\n";
+  out << "  \"format\": \"sqlsmith-grammar-coverage-v3\",\n";
+  out << "  \"scope\": \"per-generator coverage: pg uses PostgreSQL 16 gram.y; "
+         "ivorysql_oracle uses IvorySQL 6.0 ora_gram.y/pl_gram.y; oracle uses "
+         "Oracle Database 21c official SQL/PLSQL syntax families (no in-tree "
+         "Oracle yacc grammar)\",\n";
   out << "  \"denominators\": {\n";
   out << "    \"postgresql16_gram_y_stmt\": " << pg_productions.size() << ",\n";
   out << "    \"ivorysql6_gram_y_stmt\": " << ivory_productions.size() << ",\n";
   out << "    \"ivorysql6_oracle_ora_gram_y_stmt\": " << oracle_productions.size() << "\n";
   out << "  },\n";
+  out << "  \"generators\": {\n";
+  emit_grammar_generator("pg", "PostgreSQL 16 gram.y",
+                         "postgresql16_gram_y_stmt", pg_productions.size(),
+                         pg_families, pg_productions);
+  out << ",\n";
+  emit_grammar_generator("ivorysql_oracle",
+                         "IvorySQL 6.0 ora_gram.y + pl_gram.y + ivorysql_ora",
+                         "ivorysql6_oracle_ora_gram_y_stmt",
+                         oracle_productions.size(), ivory_families,
+                         oracle_productions);
+  out << ",\n";
+  size_t official_additions = 0;
+  map<string, size_t> oracle_features;
+  for (auto &f : oracle_families) {
+    if (strncmp(f.name, "oracle_official_", 16) == 0)
+      ++official_additions;
+    oracle_features[family_feature(f.name)]++;
+  }
+  out << "    \"oracle\": {\n";
+  out << "      \"source_grammar\": \"Oracle Database 21c SQL Language Reference "
+         "(official-syntax family catalogue; no in-tree Oracle yacc grammar)\",\n";
+  out << "      \"statement_production_coverage\": "
+         "\"NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR\",\n";
+  out << "      \"registered_families\": " << oracle_families.size() << ",\n";
+  out << "      \"live_emittable_families\": " << live_count(oracle_families) << ",\n";
+  out << "      \"official_syntax_additions\": " << official_additions << ",\n";
+  out << "      \"skip_ivory_unsupported_families\": "
+      << oracle_skip_families.size() << ",\n";
+  out << "      \"feature_areas\": {";
+  size_t fidx = 0;
+  for (auto &kv : oracle_features) {
+    if (fidx++)
+      out << ", ";
+    out << "\"" << kv.first << "\": " << kv.second;
+  }
+  out << "},\n";
+  out << "      \"coverage_scope\": \"official syntax categories only; "
+         "accuracy against Oracle is validated by live differential execution, "
+         "not by claiming an in-tree grammar denominator\"\n";
+  out << "    }\n";
+  out << "  },\n";
   out << "  \"registered_families\": " << families.size() << ",\n";
   out << "  \"live_emittable_families\": " << live_family_count << ",\n";
-  out << "  \"supported_statement_productions\": {\n";
-  out << "    \"postgresql16\": " << supported_count(pg_productions) << ",\n";
-  out << "    \"ivorysql6\": " << supported_count(ivory_productions) << ",\n";
-  out << "    \"ivorysql6_oracle\": " << supported_oracle_count(oracle_productions) << "\n";
-  out << "  },\n";
-  out << "  \"live_emittable_statement_productions\": {\n";
-  out << "    \"postgresql16\": " << live_supported_count(pg_productions, false) << ",\n";
-  out << "    \"ivorysql6\": " << live_supported_count(ivory_productions, false) << ",\n";
-  out << "    \"ivorysql6_oracle\": " << live_supported_count(oracle_productions, true) << "\n";
-  out << "  },\n";
   // Declared keyword denominators only: keyword occurrences in generated SQL
   // text are never counted as grammar coverage, so coverage stays NOT_MEASURED.
   out << "  \"keywords\": {\n";
@@ -3202,7 +3315,27 @@ void dump_grammar_coverage(ostream &out)
         << "\", \"autocommit\": " << (family_autocommit(f.name) ? "true" : "false")
         << ", \"privileged\": " << (family_privileged(f.name) ? "true" : "false")
         << ", \"safe_only\": " << (family_safe_only(f.name) ? "true" : "false")
-        << ", \"description\": \"" << f.description << "\"}"
+        << ", \"generators\": [";
+    bool first_gen = true;
+    if (pg_names.count(f.name)) {
+      out << "\"pg\"";
+      first_gen = false;
+    }
+    if (ivory_names.count(f.name)) {
+      if (!first_gen) out << ", ";
+      out << "\"ivorysql_oracle\"";
+      first_gen = false;
+    }
+    if (oracle_names.count(f.name)) {
+      if (!first_gen) out << ", ";
+      out << "\"oracle\"";
+      first_gen = false;
+    }
+    out << "]";
+    if (oracle_names.count(f.name))
+      out << ", \"oracle_skip_ivory_unsupported\": "
+          << (oracle_skip_names.count(f.name) ? "true" : "false");
+    out << ", \"description\": \"" << f.description << "\"}"
         << (i + 1 == families.size() ? "\n" : ",\n");
   }
   out << "  ],\n";
@@ -3246,6 +3379,8 @@ void dump_grammar_coverage(ostream &out)
   vector<string> all_rules;
   set<string> merged = oracle_productions;
   merged.insert(pg_productions.begin(), pg_productions.end());
+  for (auto &kv : rule_generators)
+    merged.insert(kv.first);
   all_rules.assign(merged.begin(), merged.end());
   for (size_t i = 0; i < all_rules.size(); ++i) {
     string rule = all_rules[i];
@@ -3258,7 +3393,13 @@ void dump_grammar_coverage(ostream &out)
         << (oracle_productions.count(rule) ? "true" : "false")
         << ", \"oracle_ok\": "
         << (oracle_ok_rule[rule] ? "true" : "false")
-        << ", \"families\": [";
+        << ", \"generators\": [";
+    auto &gens = rule_generators[rule];
+    for (size_t j = 0; j < gens.size(); ++j) {
+      if (j) out << ", ";
+      out << "\"" << gens[j] << "\"";
+    }
+    out << "], \"families\": [";
     for (size_t j = 0; j < fl.size(); ++j) {
       if (j) out << ", ";
       out << "\"" << fl[j] << "\"";

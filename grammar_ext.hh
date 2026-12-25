@@ -44,10 +44,21 @@ bool last_statement_autocommit();
 bool last_statement_safe_only();
 
 std::shared_ptr<prod> native_statement_factory(struct scope *s);
-/// Oracle-only statement families live in oracle_grammar.cc and are appended
-/// only by ivory_oracle_generator, layered on top of the PostgreSQL families.
+/// Oracle families in oracle_grammar.cc are the Oracle-compatible subset.
 std::vector<statement_family> oracle_statement_families();
-/// IvorySQL PostgreSQL-compatibility mode extras (REPACK and WAIT).
+/// Oracle families that IvorySQL's SQL/PLiSQL grammars and built-in packages
+/// actually accept. This is the only Oracle-family set emitted by the
+/// ivorysql_oracle generator.
+std::vector<statement_family> ivory_oracle_statement_families();
+/// Complete Oracle Database official-syntax family table (existing Oracle
+/// families plus Oracle-official-only additions).
+std::vector<statement_family> oracle_official_statement_families();
+/// True when an Oracle family is supported by IvorySQL rather than requiring
+/// the official Oracle-only generator. Used by --skip-ivory-unsupported.
+bool oracle_family_ivorysql_supported(const char *name);
+void set_skip_ivory_unsupported(bool enabled);
+bool skip_ivory_unsupported_enabled();
+/// IvorySQL-specific gram.y extras (REPACK and WAIT, present in ora_gram.y).
 std::vector<statement_family> ivory_statement_families();
 std::shared_ptr<table_ref> make_table_func_ref(struct prod *p);
 std::shared_ptr<table_ref> make_values_table_ref(struct prod *p);

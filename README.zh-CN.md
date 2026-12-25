@@ -9,8 +9,8 @@
 | 组件 | 职责 |
 | --- | --- |
 | `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
-| `grammar_ext.*`、`oracle_grammar.cc` | 统一语句家族注册、feature/risk/safe-only 元数据、IvorySQL 专有与 Oracle 专有语句家族。 |
-| `dialect.*`、`ivory_oracle.*` | `pg_generator` 基类策略；`ivory_pg_generator` 补充 IvorySQL PG 模式差异；`ivory_oracle_generator` 位于独立文件并继承自 `pg_generator`，仅覆盖 Oracle 兼容差异。 |
+| `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族，以及 Oracle 官方语法专属家族。 |
+| `dialect.*`、`ivory_oracle.*`、`oracle_official.*` | 三个显式生成器：`pg`（`pg_generator`）、`ivorysql_oracle`（`ivory_oracle_generator` 继承 `pg_generator`）、`oracle`（`oracle_official_generator`，仅官方语法家族，不含 PG 基础家族）。 |
 | `live_pretest.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 预创建场景、`pg_package.pkgsrc` 成员解析、将新表/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
@@ -35,7 +35,9 @@
 - `--require-test-db` + `--allow-database=NAME[,NAME]`：目标库名不像一次性测试库（不含 `fuzz`/`sqlsmith`/`test` 且不以 `pg_fuzz` 开头）且未显式允许时拒绝运行。
 - `--statement-timeout-ms=N`：语句超时（默认 10000ms），超时归类为 `timeout`。
 - `--subquery-depth=N`：最大子查询/子链接/派生表/CTE 嵌套深度（默认 3，硬上限 64）。
-- `--grammar-coverage`：以 JSON 输出注册家族、feature/risk/autocommit/safe-only 元数据、feature matrix、顶层 `gram.y` 产生式覆盖与关键字清单。
+- `--grammar-coverage`：以 JSON 输出注册家族、按生成器分列的语法覆盖（`pg`、`ivorysql_oracle`、`oracle`）、feature/risk/autocommit/safe-only 元数据、feature matrix 与关键字清单。
+- `--generator=pg|ivorysql_oracle|oracle`：显式选择生成器。不指定时，服务端报告 `ivorysql.compatible_mode=oracle` 则选择 `ivorysql_oracle`，否则选择 `pg`；`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。
+- `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
 
 ### 生命周期与场景
@@ -62,7 +64,14 @@
 
 IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.port` 配置的独立端口（例如 55435）。生成器自动识别 `ivorysql.compatible_mode`，不发送 `SET ivorysql.compatible_mode`。
 
-`oracle_grammar.cc` 注册 51 个 Oracle 专有家族：package 规范/包体（含重载、包变量、初始化块、包内 RECORD、成员过程）、`ALTER PACKAGE`、对象类型体（含成员函数/过程）、package 函数/过程调用（`schema.package.member`，覆盖带参数过程）、匿名块（声明、IF/ELSIF、`CASE`、正向/反向循环、嵌套块、异常）、游标 FOR 循环/参数化游标/显式 OPEN-FETCH-CLOSE、带 `NO_DATA_FOUND` 处理的 `SELECT INTO`、独立 `CREATE OR REPLACE FUNCTION/PROCEDURE`、`%TYPE`/`%ROWTYPE`、局部 `TYPE ... IS RECORD`、`RAISE`/用户异常/`PRAGMA EXCEPTION_INIT`、`(+)` 外连接，12 个内置 package 的安全 API 矩阵（`DBMS_LOCK`、`DBMS_OUTPUT`、`DBMS_RANDOM`、`DBMS_SCHEDULER`、`DBMS_SESSION`、`DBMS_TRANSACTION`、`DBMS_UTILITY`、`UTL_ENCODE`、`UTL_FILE`、`UTL_MATCH`、`UTL_RAW`、`UTL_URL`，覆盖函数、过程及 OUT 参数调用），函数矩阵（`TO_CHAR`/`TO_NUMBER`/`TO_DATE`/`TO_TIMESTAMP(_TZ)`、`TRUNC`、`NEXT_DAY`、`NEW_TIME`、`FROM_TZ`、`SYS_EXTRACT_UTC`、`EXTRACT`、年月日间隔函数、`REGEXP_*`、`NVL`/`NVL2`/`DECODE`/`VSIZE`、`INSTRB`/`SUBSTRB`、`MONTHS_BETWEEN`/`TZ_OFFSET`、`TO_BINARY_DOUBLE`/`TO_BINARY_FLOAT`、`HEXTORAW`、XML 函数及 `sys.utl_raw`/`sys.utl_match`/`sys.utl_encode` 限定调用），以及高风险路径家族：`CONNECT BY`/`START WITH`/`SYS_CONNECT_BY_PATH`、`MINUS`、`CREATE [OR REPLACE] SYNONYM`、`INSERT ALL`/`INSERT FIRST`、`BULK COLLECT`、`FORALL`、`VARRAY`/嵌套表、`EXECUTE IMMEDIATE`、`GOTO`、`PRAGMA AUTONOMOUS_TRANSACTION`、`RAISE EXCEPTION USING`、预定义异常、`RAISE_APPLICATION_ERROR`、对象构造/字段访问、`DBMS_TRANSACTION.SAVEPOINT`/`ROLLBACK_SAVEPOINT`、`PIVOT`/`UNPIVOT`、`KEEP (DENSE_RANK FIRST ...)`、`XMLAGG(XMLELEMENT(...)).getClobVal()` 与 `UTL_RAW.CAST_TO_VARCHAR2`。这些高风险家族不再在正常生成中被人为跳过，IvorySQL 的兼容缺口会以分类错误/证据形式暴露；`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的声明，使已加载 package 可被调用。
+`oracle_grammar.cc` 存放共享 Oracle 兼容家族表；`oracle_official_grammar.cc` 新增 14 个 Oracle 官方专属家族（集合操作 `UNION`/`INTERSECT`/`EXCEPT`/`MINUS`、递归 CTE 与 `SEARCH`/`CYCLE`、`START WITH`/`CONNECT BY`/`ORDER SIBLINGS BY`、`ROLLUP`/`CUBE`/`GROUPING SETS`/`GROUPING_ID`、分析/窗口函数与 `RATIO_TO_REPORT`、`OFFSET`/`FETCH ... WITH TIES`、SQL/JSON、`XMLTABLE`/`XMLQUERY`、`MODEL`、Oracle `CREATE TABLE`/`VIEW`/`SEQUENCE`、Oracle 专属 PL/SQL 数据类型与 `MERGE`）。
+
+三个生成器明确分离：
+- `pg`：只生成 PostgreSQL 基础语句家族。
+- `ivorysql_oracle`：生成基础 Oracle 兼容家族 + IvorySQL 6.0 接受的共享 Oracle 家族 + `ora_gram.y` 中的 `REPACK`/`WAIT`；经实机确认被 IvorySQL `ora_gram.y`/`pl_gram.y` 拒绝的家族（如 `CREATE SYNONYM`、`INSERT ALL`、集合类型/`BULK COLLECT`/`FORALL`、`EXECUTE IMMEDIATE`、`GOTO`、`MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`）不会由此生成器发出。
+- `oracle`：生成完整官方语法家族表（共享 + 官方专属）；配合 `--skip-ivory-unsupported` 时过滤到 IvorySQL 同样支持的 34 个共享家族，用于 IvorySQL 与真实 Oracle 行为差分。
+
+共享 Oracle 家族覆盖 package 规范/包体（含重载、包变量、初始化块、包内 RECORD、成员过程）、`ALTER PACKAGE`、对象类型体、package 调用、匿名块/PL/iSQL 控制流/游标/异常/记录/`%TYPE`/`%ROWTYPE`、独立函数与过程、`(+)` 外连接、12 个内置 package 的安全 API 矩阵（`DBMS_LOCK`、`DBMS_OUTPUT`、`DBMS_RANDOM`、`DBMS_SCHEDULER`、`DBMS_SESSION`、`DBMS_TRANSACTION`、`DBMS_UTILITY`、`UTL_ENCODE`、`UTL_FILE`、`UTL_MATCH`、`UTL_RAW`、`UTL_URL`）、Oracle 内置函数/类型矩阵以及高风险路径家族。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的声明，使已加载 package 可被调用。显式使用 `--generator=oracle` 且不加跳过参数在 IvorySQL 上运行时，不支持的语法会以分类错误/证据形式暴露。
 
 Oracle 生成器内置边缘输入与结构多样性：数值字面量覆盖 0、正负值、int32/int64 边界、高精度和科学计数法；字符串覆盖空串/空格/引号/`%_`/中文/emoji/长串；日期/时间戳边界值覆盖 0001 到 9999 年及闰日。`oracle_select` 与 `oracle_vary_select` 将 `from dual` 查询变化为派生表、CTE、`ROWNUM` 过滤和 `UNION ALL`；`oracle_structured_query` 将随机 CTE 行集与 1–4 层谓词、`IN`/`EXISTS` 子查询、`DISTINCT`、排序/`FETCH`/`OFFSET`、窗口 `DENSE_RANK` 过滤、集合操作及嵌套派生表组合。`oracle_expr_selfcheck` 与 `oracle_structured_query` 在 C++ 中独立计算期望值并嵌入 `CASE WHEN ... THEN 1 ELSE 0 END` 自校验，由执行器核验返回值。
 
@@ -76,7 +85,11 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 
 结果分类为 `match`、`value_mismatch`、`shape_mismatch`、`ivory_error`、`oracle_error` 或 `both_error`，对数值/日期时间/间隔/RAW 做归一化，顶层 `ORDER BY` 按行序比较。`--oracle-cmd` 由调用方提供以避免凭证入库；若包装脚本调用 `docker exec`，需以可访问 `/var/run/docker.sock` 的用户运行（例如 `root` 或 `docker` 组成员）。传入 `--fail-on-mismatch` 时存在不匹配会非零退出。
 
-`--grammar-coverage` 报告注册家族与元数据，以及顶层 `stmt:` 产生式覆盖：PostgreSQL 16 `124/124`、IvorySQL 6.0 PG `125/125`、Oracle `129/129`（仅顶层计数，不代表子产生式或执行全覆盖）。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具，登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个），并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
+`--grammar-coverage` 输出按生成器分列的 grammar-v3 JSON，而不是合并口径：
+- `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行 120，4 个 `syntax_only` 家族）。
+- `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行 125），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
+- `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（67 个，其中 14 个 `oracle_official_*` 新增家族、34 个可用 `--skip-ivory-unsupported` 的共享家族）和 feature 分布，不冒充语法分母。
+合并视图共 205 个家族记录，每个都带 `generators` 归属。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
 
 嵌套子查询由 `query_depth` 控制：标量子查询、EXISTS/IN/ANY/SOME/ALL 子链接、FROM 派生表、LATERAL 与 CTE 递归到配置深度后回退到非子查询分支。
 
@@ -98,8 +111,8 @@ python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.j
 
 ## 目录结构与许可
 
-- [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)：方言生成器继承层次。
-- [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)：语句家族实现与 Oracle 专有家族。
+- [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)、[`oracle_official.hh`](oracle_official.hh)：方言生成器继承层次与生成器选择。
+- [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)、[`oracle_official_grammar.cc`](oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。
 - [`live_pretest.*`](live_pretest.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)。
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。

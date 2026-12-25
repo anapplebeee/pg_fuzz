@@ -15,9 +15,16 @@
 struct sqltype;
 struct op;
 
+enum class generator_kind { pg, ivorysql_oracle, oracle };
+
+const char *generator_kind_name(generator_kind kind);
+bool parse_generator_kind(const std::string &name, generator_kind &out);
+
 struct grammar_generator {
   virtual ~grammar_generator() { }
 
+  virtual generator_kind kind() const { return generator_kind::pg; }
+  virtual bool include_base_families() const { return true; }
   virtual bool oracle_mode() const { return false; }
   virtual bool supports_oracle_family() const { return false; }
   virtual bool supports_ivory_family() const { return false; }
@@ -52,16 +59,9 @@ struct grammar_generator {
 struct pg_generator : grammar_generator {
 };
 
-/// IvorySQL PostgreSQL-compatibility mode: same policy as PostgreSQL, plus
-/// IvorySQL-only top-level grammar families (REPACK and WAIT).
-struct ivory_pg_generator : pg_generator {
-  bool supports_ivory_family() const override { return true; }
-};
-
-/// Shared cast policy used by pg_generator and the derived Oracle generator.
+/// Shared cast policy used by pg_generator and the derived Oracle generators.
 bool dialect_cast_allowed(sqltype *from, sqltype *to, bool oracle);
 
-std::shared_ptr<grammar_generator> make_oracle_grammar_generator();
-std::shared_ptr<grammar_generator> make_ivory_pg_grammar_generator();
+std::shared_ptr<grammar_generator> make_generator(generator_kind kind);
 
 #endif

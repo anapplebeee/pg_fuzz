@@ -29,6 +29,14 @@ class FilterAndParsingTests(unittest.TestCase):
             "select dbms_random.value() from dual"))
         self.assertFalse(od.is_candidate_sql(
             "select dbms_utility.format_call_stack() from dual"))
+        for env_sql in (
+                "select user from dual",
+                "select uid from dual",
+                "select sessiontimezone from dual",
+                "select dbtimezone from dual",
+                "select sys_context('userenv', 'current_schema') from dual"):
+            self.assertFalse(od.is_candidate_sql(env_sql), env_sql)
+        self.assertIn("nls_date_format", od.IVORY_PREAMBLE)
 
     def test_top_level_order_by(self):
         self.assertTrue(od.has_top_level_order_by("select * from q order by 1"))
@@ -108,6 +116,9 @@ class NormalizationTests(unittest.TestCase):
         self.assertTrue(od.cell_equal("+000000001 02:03:04.000000000",
                                       "P1DT2H3M4S"))
         self.assertTrue(od.cell_equal("E4B8ADE69687", "\\xe4b8ade69687"))
+        self.assertTrue(od.cell_equal("<a><b/></a>", "<a>\n  <b/>\n</a>"))
+        self.assertFalse(od.cell_equal("<a><b>1</b></a>",
+                                       "<a><b>2</b></a>"))
         self.assertFalse(od.cell_equal("abc", "ABC"))
         self.assertFalse(od.cell_equal(None, ""))
         self.assertTrue(od.cell_equal(None, None))

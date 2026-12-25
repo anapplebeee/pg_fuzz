@@ -7,6 +7,7 @@
 #include "dialect.hh"
 
 struct ivory_oracle_generator : pg_generator {
+  generator_kind kind() const override { return generator_kind::ivorysql_oracle; }
   bool oracle_mode() const override { return true; }
   bool supports_oracle_family() const override { return true; }
   bool supports_ivory_family() const override { return true; }

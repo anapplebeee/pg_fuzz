@@ -171,7 +171,8 @@ static void load_extra_routine_catalog(pqxx::work &w, const string &query,
                                        map<OID, pg_type*> &oid2type,
                                        vector<routine> &target);
 
-schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
+schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
+                         const std::string &generator_override) : c(conninfo)
 {
   c.set_variable("application_name", "'" PACKAGE "::schema'");
 
@@ -190,9 +191,13 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
     string recovery = r[0][1].as<string>();
     in_recovery = (recovery == "t" || recovery == "true" || recovery == "1");
     if (mode == "oracle")
-      generator = make_oracle_grammar_generator();
-    else if (!mode.empty())
-      generator = make_ivory_pg_grammar_generator();
+      generator = make_generator(generator_kind::ivorysql_oracle);
+  }
+  if (!generator_override.empty()) {
+    generator_kind requested = generator_kind::pg;
+    if (!parse_generator_kind(generator_override, requested))
+      throw runtime_error("unknown generator: " + generator_override);
+    generator = make_generator(requested);
   }
 
   // address the schema change in postgresql 11 that replaced proisagg and proiswindow with prokind

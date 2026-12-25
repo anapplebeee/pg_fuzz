@@ -67,6 +67,7 @@ DEFAULT_FAMILIES = {
     "oracle_keep_dense_rank",
     "oracle_xmlagg_getclobval",
     "oracle_utl_raw_cast_varchar2",
+    "oracle_builtin_function_matrix",
     "oracle_expr_selfcheck",
     "oracle_structured_query",
     "builtin_edge",
@@ -74,7 +75,8 @@ DEFAULT_FAMILIES = {
 
 VOLATILE_RE = re.compile(
     r"(?is)\b(?:sysdate|systimestamp|current_date|current_timestamp|"
-    r"current_time|localtimestamp|localtime|dbms_random|"
+    r"current_time|localtimestamp|localtime|dbms_random|user|uid|"
+    r"sessiontimezone|dbtimezone|sys_context|"
     r"pg_catalog|information_schema)\b|"
     r"\bpg_[a-z0-9_]+\b|"
     r"\bdbms_utility\s*\.\s*format_call_stack\b"
@@ -517,6 +519,7 @@ IVORY_PREAMBLE = (
     "SET TimeZone='UTC'; "
     "SET extra_float_digits=3; "
     "SET bytea_output='hex'; "
+    "SET nls_date_format='YYYY-MM-DD HH24:MI:SS'; "
 )
 
 
@@ -689,9 +692,13 @@ def cell_equal(oracle: Optional[str], ivory: Optional[str]) -> bool:
         b = ivory[2:] if ivory.startswith("\\x") else ivory
         if len(a) % 2 == 0 and len(b) % 2 == 0:
             return a.lower() == b.lower()
-    # XML serializers may differ only in insignificant outer whitespace.
+    # XML serializers may differ only in insignificant whitespace between tags
+    # (e.g. Oracle emits compact XML while IvorySQL pretty-prints).
     if oracle.lstrip().startswith("<") and ivory.lstrip().startswith("<"):
-        return oracle.strip() == ivory.strip()
+        a = re.sub(r">\s+<", "><", oracle.strip())
+        b = re.sub(r">\s+<", "><", ivory.strip())
+        if a == b:
+            return True
     return False
 
 

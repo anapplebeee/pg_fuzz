@@ -48,7 +48,8 @@ struct schema_pqxx : public schema {
   virtual std::string quote_name(const std::string &id) {
     return c.quote_name(id);
   }
-  schema_pqxx(std::string &conninfo, bool no_catalog);
+  schema_pqxx(std::string &conninfo, bool no_catalog,
+              const std::string &generator_override = std::string());
   /// Re-register routines and package members owned by a freshly created
   /// test schema (live pre_test).  Safe to call when the catalog has no
   /// matching objects.

@@ -39,6 +39,10 @@ def main(argv):
     data = json.loads(proc.stdout)
 
     assert data["format"] == "sqlsmith-grammar-coverage-v3", data["format"]
+    semantics = data["coverage_semantics"]
+    assert semantics["kind"] == "static_registry_manifest", semantics
+    assert semantics["runtime_measured"] is False, semantics
+    assert "coverage_report.py" in semantics["explanation"], semantics
     assert data["denominators"]["postgresql16_gram_y_stmt"] == 124
     assert data["denominators"]["ivorysql6_gram_y_stmt"] == 125
     assert data["denominators"]["ivorysql6_oracle_ora_gram_y_stmt"] == 129
@@ -128,6 +132,8 @@ def main(argv):
     assert pg["live_emittable_statement_productions"] == 120
     assert iv["supported_statement_productions"] == 129
     assert iv["live_emittable_statement_productions"] == 125
+    for generator_data in (pg, iv):
+        assert generator_data["runtime_coverage"] == "NOT_MEASURED"
     assert ora["statement_production_coverage"] == \
         "NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR"
     assert ora["official_syntax_additions"] == len(OFFICIAL_FAMILIES)

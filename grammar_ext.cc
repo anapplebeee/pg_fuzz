@@ -3194,12 +3194,18 @@ void dump_grammar_coverage(ostream &out)
     out << "      \"live_emittable_statement_productions\": "
         << count_rules(src, denom_rules, true) << ",\n";
     out << "      \"coverage_scope\": \"top-level statement productions only; "
-           "sub-productions and expressions are NOT_MEASURED\"\n";
+           "sub-productions and expressions are NOT_MEASURED\",\n";
+    out << "      \"runtime_coverage\": \"NOT_MEASURED\"\n";
     out << "    }";
   };
 
   out << "{\n";
   out << "  \"format\": \"sqlsmith-grammar-coverage-v3\",\n";
+  out << "  \"coverage_semantics\": {\n";
+  out << "    \"kind\": \"static_registry_manifest\",\n";
+  out << "    \"runtime_measured\": false,\n";
+  out << "    \"explanation\": \"statement production and family counts only describe registered generator metadata mapped to in-tree grammar rules; they are not measured from generated or executed SQL. Use coverage_report.py with an evidence run directory and a live catalog snapshot to measure execution-backed grammar/function/feature/package/type coverage.\"\n";
+  out << "  },\n";
   out << "  \"scope\": \"per-generator coverage: pg uses PostgreSQL 16 gram.y; "
          "ivorysql_oracle uses IvorySQL 6.0 ora_gram.y/pl_gram.y; oracle uses "
          "Oracle Database 21c official SQL/PLSQL syntax families (no in-tree "

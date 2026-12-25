@@ -15,6 +15,7 @@
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
 | `query_depth.*`、`keyword_manifest.*` | N 层子查询深度控制；三方言内嵌关键字清单。 |
+| `coverage_report.py` | 基于真实 `queries.jsonl` 证据与实时目录快照的执行覆盖率测量（语法、函数、功能、package、类型）。 |
 | `test_*.py`、`test_*.cc` | CLI/契约、语法覆盖、深度、报告/最小化与预创建场景测试。 |
 
 ## 命令行概要
@@ -35,7 +36,7 @@
 - `--require-test-db` + `--allow-database=NAME[,NAME]`：目标库名不像一次性测试库（不含 `fuzz`/`sqlsmith`/`test` 且不以 `pg_fuzz` 开头）且未显式允许时拒绝运行。
 - `--statement-timeout-ms=N`：语句超时（默认 10000ms），超时归类为 `timeout`。
 - `--subquery-depth=N`：最大子查询/子链接/派生表/CTE 嵌套深度（默认 3，硬上限 64）。
-- `--grammar-coverage`：以 JSON 输出注册家族、按生成器分列的语法覆盖（`pg`、`ivorysql_oracle`、`oracle`）、feature/risk/autocommit/safe-only 元数据、feature matrix 与关键字清单。
+- `--grammar-coverage`：以 JSON 输出注册家族、按生成器分列的**静态注册表元数据**（`pg`、`ivorysql_oracle`、`oracle`）、feature/risk/autocommit/safe-only 元数据、feature matrix 与关键字清单；其中 `coverage_semantics.runtime_measured=false`，这些计数不代表执行覆盖率。
 - `--generator=pg|ivorysql_oracle|oracle`：显式选择生成器。不指定时，服务端报告 `ivorysql.compatible_mode=oracle` 则选择 `ivorysql_oracle`，否则选择 `pg`；`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。
 - `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
@@ -85,11 +86,39 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 
 结果分类为 `match`、`value_mismatch`、`shape_mismatch`、`ivory_error`、`oracle_error` 或 `both_error`，对数值/日期时间/间隔/RAW 做归一化，顶层 `ORDER BY` 按行序比较。`--oracle-cmd` 由调用方提供以避免凭证入库；若包装脚本调用 `docker exec`，需以可访问 `/var/run/docker.sock` 的用户运行（例如 `root` 或 `docker` 组成员）。传入 `--fail-on-mismatch` 时存在不匹配会非零退出。
 
-`--grammar-coverage` 输出按生成器分列的 grammar-v3 JSON，而不是合并口径：
+`--grammar-coverage` 输出按生成器分列的 grammar-v3 **静态注册表清单**，而不是执行覆盖率：
 - `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行 120，4 个 `syntax_only` 家族）。
 - `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行 125），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
 - `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（68 个，其中 14 个 `oracle_official_*` 新增家族、35 个可用 `--skip-ivory-unsupported` 的共享家族）和 feature 分布，不冒充语法分母。
 合并视图共 206 个家族记录，每个都带 `generators` 归属。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
+
+### 基于执行证据的覆盖率测量
+
+`coverage_report.py` 使用真实运行证据（`queries.jsonl`）、`--grammar-coverage` 清单与实时目录快照（或离线保存的 `--catalog-snapshot`）计算覆盖率，不再把静态注册数当作覆盖率：
+
+```sh
+python3 coverage_report.py --dialect pg \
+  --queries /path/to/evidence/run-... \
+  --sqlsmith ./build/sqlsmith \
+  --psql psql --target "host=... port=5432 user=... dbname=..." \
+  --catalog-out /tmp/pg_catalog.json --report /tmp/pg_coverage.json
+
+python3 coverage_report.py --dialect ivorysql_oracle \
+  --queries /path/to/evidence/run-... \
+  --sqlsmith ./build/sqlsmith \
+  --psql /path/to/psql --target "host=... port=... user=... dbname=..." \
+  --catalog-out /tmp/ivory_oracle_catalog.json --report /tmp/ivory_oracle_coverage.json
+```
+
+报告（`sqlsmith-coverage-report-v1`）给出五个维度及各自分母、已覆盖项、缺失项和 `accepted_*` 对照档：
+
+- **语法（grammar）**：以实际 `queries.jsonl` 中 `status=ok` 记录的家族映射回 manifest 的 `grammar_rule` 统计顶层产生式（同时给出 live 可执行分母与含 `syntax_only` 的总分母）、语句家族，以及规范化 SQL 上的一组子句/表达式构造探针。
+- **函数（functions）**：分母来自实时 `pg_catalog`（Oracle 模式加 `sys` 扩展）中可 SQL 调用的函数名，排除类型 I/O、cast、operator、聚合 transition 支持函数及 package 内部实现；运行时从去除注释/字符串后的 SQL 调用标识符匹配。
+- **功能（features）**：来自 manifest 的 feature 分组，按实际产生已验证 SQL 的 live 家族统计，并列出每个 feature 的缺失家族。
+- **package（仅 `ivorysql_oracle`；PG 报告 `supported=false`）**：分母来自 `sys.pg_package` 的内置 package 及其 `pkgsrc` 声明的 `FUNCTION`/`PROCEDURE` 成员，运行时匹配 `package.member` 调用，给出逐 package 成员覆盖与缺失成员。
+- **类型（types）**：分母来自实时目录的 base/domain/enum/range/multirange 类型并将 SQL 类型别名归一化到目录表面名；只在类型上下文（`::`、`CAST(... AS type)`、类型字面量、`CREATE`/`ALTER TABLE` 列定义）中识别，不把普通标识符误判为类型。
+
+主口径只统计 `status=ok`（执行成功且适用时通过结果自校验）的记录；`accepted_*` 为次要对照档，额外包含 `expected_error` 与 `result_mismatch`。`--catalog-out` 会保存目录快照（不写入连接密码），可用 `--catalog-snapshot` 离线复现报告。
 
 嵌套子查询由 `query_depth` 控制：标量子查询、EXISTS/IN/ANY/SOME/ALL 子链接、FROM 派生表、LATERAL 与 CTE 递归到配置深度后回退到非子查询分支。
 
@@ -107,7 +136,7 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告及最小化词法与 delta-debugging；`test_live_pretest.cc` 覆盖 package 源解析、类型规范化、确定性夹具计划、schema 覆盖与 CLI 识别；`test_keyword_manifest.py`、`test_query_depth.py`、`test_native_grammar.py` 与 `test_oracle_diff.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据及 Oracle 差分过滤/解析/归一化。
+`test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告及最小化词法与 delta-debugging；`test_live_pretest.cc` 覆盖 package 源解析、类型规范化、确定性夹具计划、schema 覆盖与 CLI 识别；`test_keyword_manifest.py`、`test_query_depth.py`、`test_native_grammar.py`、`test_oracle_diff.py` 与 `test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
 
 ## 目录结构与许可
 

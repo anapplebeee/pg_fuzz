@@ -94,31 +94,41 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 
 ### 基于执行证据的覆盖率测量
 
-`coverage_report.py` 使用真实运行证据（`queries.jsonl`）、`--grammar-coverage` 清单与实时目录快照（或离线保存的 `--catalog-snapshot`）计算覆盖率，不再把静态注册数当作覆盖率：
+`--grammar-coverage` 只是**静态注册表清单**，不代表执行覆盖率。真正的执行覆盖率由 `coverage_report.py` 测量，详细设计见：[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
+
+**输入**
+
+- 一个或多个 `queries.jsonl` 文件或证据运行目录（可重复传 `--queries`）；
+- 来自 `--sqlsmith ./build/sqlsmith --grammar-coverage` 或 `--manifest FILE` 的静态清单；
+- 通过 `--psql` + `--target` 实时采集的目录快照，或通过 `--catalog-snapshot FILE` 离线载入的已保存快照。
 
 ```sh
+# PostgreSQL：实时采集目录并生成报告
 python3 coverage_report.py --dialect pg \
   --queries /path/to/evidence/run-... \
   --sqlsmith ./build/sqlsmith \
   --psql psql --target "host=... port=5432 user=... dbname=..." \
   --catalog-out /tmp/pg_catalog.json --report /tmp/pg_coverage.json
 
+# IvorySQL Oracle：使用已保存的目录快照离线分析
 python3 coverage_report.py --dialect ivorysql_oracle \
   --queries /path/to/evidence/run-... \
-  --sqlsmith ./build/sqlsmith \
-  --psql /path/to/psql --target "host=... port=... user=... dbname=..." \
-  --catalog-out /tmp/ivory_oracle_catalog.json --report /tmp/ivory_oracle_coverage.json
+  --manifest /tmp/grammar_coverage.json \
+  --catalog-snapshot /tmp/ivory_oracle_catalog.json \
+  --report /tmp/ivory_oracle_coverage.json
 ```
 
-报告（`sqlsmith-coverage-report-v1`）给出五个维度及各自分母、已覆盖项、缺失项和 `accepted_*` 对照档：
+**五个测量维度（`sqlsmith-coverage-report-v1`）**
 
-- **语法（grammar）**：以实际 `queries.jsonl` 中 `status=ok` 记录的家族映射回 manifest 的 `grammar_rule` 统计顶层产生式（同时给出 live 可执行分母与含 `syntax_only` 的总分母）、语句家族，以及规范化 SQL 上的一组子句/表达式构造探针。
-- **函数（functions）**：分母来自实时 `pg_catalog`（Oracle 模式加 `sys` 扩展）中可 SQL 调用的函数名，排除类型 I/O、cast、operator、聚合 transition 支持函数及 package 内部实现；运行时从去除注释/字符串后的 SQL 调用标识符匹配。
-- **功能（features）**：来自 manifest 的 feature 分组，按实际产生已验证 SQL 的 live 家族统计，并列出每个 feature 的缺失家族。
-- **package（仅 `ivorysql_oracle`；PG 报告 `supported=false`）**：分母来自 `sys.pg_package` 的内置 package 及其 `pkgsrc` 声明的 `FUNCTION`/`PROCEDURE` 成员，运行时匹配 `package.member` 调用，给出逐 package 成员覆盖与缺失成员。
-- **类型（types）**：分母来自实时目录的 base/domain/enum/range/multirange 类型并将 SQL 类型别名归一化到目录表面名；只在类型上下文（`::`、`CAST(... AS type)`、类型字面量、`CREATE`/`ALTER TABLE` 列定义）中识别，不把普通标识符误判为类型。
+| 维度 | 分母来源 | 运行时证据 |
+| --- | --- | --- |
+| 语法 grammar | manifest 顶层产生式（同时给出总口径与 live 可执行口径）、live 语句家族、规范化 SQL 上的子句/表达式探针 | `status=ok` 记录中的实际 `family` 映射回 `grammar_rule` |
+| 函数 functions | 实时 `pg_catalog`（Oracle 模式加 `sys`）中可 SQL 调用的 distinct 函数名；排除类型 I/O、cast、operator、聚合支持函数与 package 内部实现 | 去除注释/字符串后的 SQL 调用标识符 |
+| 功能 features | manifest 中包含 live 家族的 feature 分组 | 实际产生 `status=ok` 记录的 live 家族所属 feature |
+| package | 仅 `ivorysql_oracle`：实时 `sys.pg_package` 内置 package 与 `pkgsrc` 声明的 `FUNCTION`/`PROCEDURE` 成员（PG 输出 `supported=false`） | `package.member` / `sys.package.member` 调用 |
+| 类型 types | 实时目录 base/domain/enum/range/multirange 类型，并将 SQL 类型别名归一化到目录表面名 | 仅识别类型上下文：`::`、`CAST(... AS type)`、类型字面量、`CREATE`/`ALTER TABLE` 列定义 |
 
-主口径只统计 `status=ok`（执行成功且适用时通过结果自校验）的记录；`accepted_*` 为次要对照档，额外包含 `expected_error` 与 `result_mismatch`。`--catalog-out` 会保存目录快照（不写入连接密码），可用 `--catalog-snapshot` 离线复现报告。
+主口径仅统计 `status=ok`（执行成功且适用时通过结果自校验）的记录；`accepted_*` 为对照档，额外包含 `expected_error` 与 `result_mismatch`。报告包含明确分母、已覆盖集合、缺失清单、按 scope/feature/package 的细分以及 `accepted_*` 对照值。连接密码不会写入目录快照或报告。
 
 嵌套子查询由 `query_depth` 控制：标量子查询、EXISTS/IN/ANY/SOME/ALL 子链接、FROM 派生表、LATERAL 与 CTE 递归到配置深度后回退到非子查询分支。
 
@@ -142,6 +152,6 @@ python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.j
 
 - [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)、[`oracle_official.hh`](oracle_official.hh)：方言生成器继承层次与生成器选择。
 - [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)、[`oracle_official_grammar.cc`](oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。
-- [`live_pretest.*`](live_pretest.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)。
+- [`live_pretest.*`](live_pretest.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)、[`coverage_report.py`](coverage_report.py)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。

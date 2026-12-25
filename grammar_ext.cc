@@ -1303,9 +1303,11 @@ struct create_policy_stmt : prod {
     switch (d6() % 4) {
     case 0: out << " for select to public using (true)"; break;
     case 1: out << " for insert to public with check (true)"; break;
-    case 2: out << " for update to public using (" << col.name
+    case 2: out << " for update to public using ("
+                << s->schema->generator->render_column_name(col.name)
                 << " is not null)"; break;
-    default: out << " for delete to public using (" << col.name
+    default: out << " for delete to public using ("
+                 << s->schema->generator->render_column_name(col.name)
                  << " is not null or true)"; break;
     }
     text = out.str();
@@ -1364,7 +1366,9 @@ struct create_stats_stmt : prod {
     ostringstream out;
     out << "create statistics " << s->stmt_uid("sqlsmith_stats")
         << " (ndistinct, dependencies) on "
-        << tab->columns()[0].name << ", " << tab->columns()[1].name
+        << s->schema->generator->render_column_name(tab->columns()[0].name)
+        << ", "
+        << s->schema->generator->render_column_name(tab->columns()[1].name)
         << " from " << tab->ident();
     text = out.str();
   }
@@ -1422,7 +1426,8 @@ struct reindex_stmt : prod {
     string idx = s->stmt_uid("sqlsmith_idx_re");
     ostringstream out;
     out << "create index " << idx << " on " << tab->ident() << " ("
-        << col->name << "); reindex index " << idx;
+        << s->schema->generator->render_column_name(col->name)
+        << "); reindex index " << idx;
     text = out.str();
   }
   virtual void out(ostream &out) { out << text; }
@@ -1436,7 +1441,7 @@ struct alter_sequence_stmt : prod {
     ostringstream out;
     out << "create sequence " << seq << "; alter sequence " << seq;
     switch (d6() % 3) {
-    case 0: out << " restart with 5"; break;
+    case 0: out << " " << s->schema->generator->sequence_restart_clause(); break;
     case 1: out << " increment by 2"; break;
     default: out << " minvalue 1 maxvalue 500"; break;
     }
@@ -1445,65 +1450,362 @@ struct alter_sequence_stmt : prod {
   virtual void out(ostream &out) { out << text; }
 };
 
-struct oracle_package_stmt : prod {
+
+struct transaction_stmt : prod {
   string text;
-  oracle_package_stmt(prod *p, struct scope *s) : prod(p) {
+  transaction_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = s->stmt_uid("sqlsmith_pkg");
-    ostringstream out;
-    out << "create ";
-    if (d6() > 2)
-      out << "or replace ";
-    out << "package " << name
-        << " as function f return number; end;";
-    text = out.str();
+    string sp = s->stmt_uid("sqlsmith_sp");
+    switch (d6() % 4) {
+    case 0:
+      text = "savepoint " + sp;
+      break;
+    case 1:
+      text = "savepoint " + sp + "; release savepoint " + sp;
+      break;
+    case 2:
+      text = "savepoint " + sp + "; rollback to savepoint " + sp +
+             "; release savepoint " + sp;
+      break;
+    default:
+      text = "set transaction isolation level read committed";
+      break;
+    }
   }
   virtual void out(ostream &out) { out << text; }
 };
 
-struct oracle_package_body_stmt : prod {
-  string text;
-  oracle_package_body_stmt(prod *p, struct scope *s) : prod(p) {
-    scope = s;
-    string name = s->stmt_uid("sqlsmith_pkgb");
-    ostringstream out;
-    out << "create or replace package " << name
-        << " as function f return number; end;"
-        << " create or replace package body " << name
-        << " as function f return number as begin return 1; end; end;";
-    text = out.str();
+struct declare_cursor_stmt : prod {
+  string name;
+  bool with_hold;
+  shared_ptr<query_spec> query;
+  declare_cursor_stmt(prod *p, struct scope *s);
+  virtual void out(ostream &out) {
+    out << "declare " << name << " cursor ";
+    if (with_hold)
+      out << "with hold ";
+    out << "for " << *query;
   }
-  virtual void out(ostream &out) { out << text; }
+  virtual void accept(prod_visitor *v) {
+    v->visit(this);
+    query->accept(v);
+  }
 };
 
-struct alter_package_stmt : prod {
+declare_cursor_stmt::declare_cursor_stmt(prod *p, struct scope *s) : prod(p)
+{
+  scope = s;
+  name = s->stmt_uid("sqlsmith_cur");
+  query = make_shared<query_spec>(this, s);
+  with_hold = d6() > 3;
+}
+
+struct fetch_cursor_stmt : prod {
+  string name;
+  string direction;
+  shared_ptr<query_spec> query;
+  fetch_cursor_stmt(prod *p, struct scope *s);
+  virtual void out(ostream &out) {
+    out << "declare " << name << " cursor for " << *query
+        << "; fetch " << direction << " from " << name
+        << "; close " << name;
+  }
+  virtual void accept(prod_visitor *v) {
+    v->visit(this);
+    query->accept(v);
+  }
+};
+
+fetch_cursor_stmt::fetch_cursor_stmt(prod *p, struct scope *s) : prod(p)
+{
+  scope = s;
+  name = s->stmt_uid("sqlsmith_cur");
+  query = make_shared<query_spec>(this, s);
+  static const char *directions[] = {
+    "next", "first", "forward 1"
+  };
+  direction = directions[d6() % 3];
+}
+
+struct close_portal_stmt : prod {
+  string name;
+  shared_ptr<query_spec> query;
+  close_portal_stmt(prod *p, struct scope *s);
+  virtual void out(ostream &out) {
+    out << "declare " << name << " cursor for " << *query
+        << "; close " << name;
+  }
+  virtual void accept(prod_visitor *v) {
+    v->visit(this);
+    query->accept(v);
+  }
+};
+
+close_portal_stmt::close_portal_stmt(prod *p, struct scope *s) : prod(p)
+{
+  scope = s;
+  name = s->stmt_uid("sqlsmith_cur");
+  query = make_shared<query_spec>(this, s);
+}
+
+struct execute_prepared_stmt : prod {
+  string name;
+  static long seq;
+  long id;
+  shared_ptr<query_spec> query;
+  execute_prepared_stmt(prod *p, struct scope *s);
+  virtual void out(ostream &out) {
+    out << "prepare " << name << " as " << *query
+        << "; execute " << name << "; deallocate " << name;
+  }
+  virtual void accept(prod_visitor *v) {
+    v->visit(this);
+    query->accept(v);
+  }
+};
+
+execute_prepared_stmt::execute_prepared_stmt(prod *p, struct scope *s)
+  : prod(p)
+{
+  scope = s;
+  id = seq++;
+  name = "sqlsmith_prep_" + to_string(id);
+  query = make_shared<query_spec>(this, s);
+}
+
+long execute_prepared_stmt::seq;
+
+struct rename_stmt : prod {
   string text;
-  alter_package_stmt(prod *p, struct scope *s) : prod(p) {
+  rename_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = s->stmt_uid("sqlsmith_pkg_alt");
+    string old_name = s->stmt_uid("sqlsmith_ren");
+    string new_name = s->stmt_uid("sqlsmith_ren2");
     ostringstream out;
-    out << "create package " << name
-        << " as function f return number; end;";
-    if (d6() > 2)
-      out << " alter package " << name << " noneditionable";
+    out << "create table " << old_name << " (a integer, b text);";
+    if (d6() > 3)
+      out << " alter table " << old_name << " rename to " << new_name;
     else
-      out << " alter package " << name << " rename to "
-          << s->stmt_uid("sqlsmith_pkg_ren");
+      out << " alter table " << old_name << " rename column a to a2";
     text = out.str();
   }
   virtual void out(ostream &out) { out << text; }
 };
 
-struct oracle_type_body_stmt : prod {
+struct alter_domain_stmt : prod {
   string text;
-  oracle_type_body_stmt(prod *p, struct scope *s) : prod(p) {
+  alter_domain_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = s->stmt_uid("sqlsmith_objt");
+    string dom = s->stmt_uid("sqlsmith_dom_alt");
+    string ck = s->stmt_uid("sqlsmith_dom_ck");
     ostringstream out;
-    out << "create type " << name << " as object (v integer);"
-        << " create type body " << name
-        << " as member function f return integer is begin return v; end; end;";
+    out << "create domain " << dom
+        << " as integer check (value > -1000000);";
+    switch (d6() % 3) {
+    case 0:
+      out << " alter domain " << dom << " set default 1";
+      break;
+    case 1:
+      out << " alter domain " << dom << " add constraint " << ck
+          << " check (value > -100); alter domain " << dom
+          << " drop constraint " << ck;
+      break;
+    default:
+      out << " alter domain " << dom << " set not null; alter domain "
+          << dom << " drop not null";
+      break;
+    }
     text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_enum_stmt : prod {
+  string text;
+  alter_enum_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string en = s->stmt_uid("sqlsmith_enum_alt");
+    ostringstream out;
+    out << "create type " << en << " as enum ('a', 'b');";
+    if (d6() > 3)
+      out << " alter type " << en << " rename value 'a' to 'aa'";
+    else
+      out << " alter type " << en << " add value 'c'";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_composite_type_stmt : prod {
+  string text;
+  alter_composite_type_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string t = s->stmt_uid("sqlsmith_comp_alt");
+    ostringstream out;
+    out << "create type " << t << " as (a integer); alter type " << t;
+    if (d6() > 3)
+      out << " alter attribute a type bigint";
+    else
+      out << " add attribute b text";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_function_stmt : prod {
+  string text;
+  alter_function_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string fn = s->stmt_uid("sqlsmith_fn_alt");
+    ostringstream out;
+    out << "create function " << fn
+        << "(x integer) returns integer language sql as $$ select x $$;"
+        << " alter function " << fn << "(integer) ";
+    switch (d6() % 3) {
+    case 0:
+      out << "strict";
+      break;
+    case 1:
+      out << "immutable";
+      break;
+    default:
+      out << "cost 100";
+      break;
+    }
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct drop_function_stmt : prod {
+  string text;
+  drop_function_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string fn = s->stmt_uid("sqlsmith_fn_drop");
+    ostringstream out;
+    out << "create function " << fn
+        << "(x integer) returns integer language sql as $$ select x $$;"
+        << " drop function " << fn << "(integer)";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct drop_aggregate_stmt : prod {
+  string text;
+  drop_aggregate_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string sf = s->stmt_uid("sqlsmith_ag_sf");
+    string ag = s->stmt_uid("sqlsmith_ag");
+    ostringstream out;
+    out << "create function " << sf
+        << "(x integer, y integer) returns integer language sql as $$ select x + y $$;"
+        << " create aggregate " << ag
+        << "(integer) (sfunc = " << sf
+        << ", stype = integer, initcond = '0');"
+        << " drop aggregate " << ag << "(integer);"
+        << " drop function " << sf << "(integer, integer)";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct create_rule_stmt : prod {
+  string text;
+  create_rule_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    table *tab = pick_user_base_table(s);
+    string rule = s->stmt_uid("sqlsmith_rule");
+    ostringstream out;
+    out << "create rule " << rule << " as on insert to " << tab->ident()
+        << " do instead nothing";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_policy_stmt : prod {
+  string text;
+  alter_policy_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    table *tab = pick_user_base_table(s);
+    string pol = s->stmt_uid("sqlsmith_pol_alt");
+    ostringstream out;
+    out << "create policy " << pol << " on " << tab->ident()
+        << " for select to public using (true);"
+        << " alter policy " << pol << " on " << tab->ident()
+        << " to public using (true);"
+        << " drop policy " << pol << " on " << tab->ident();
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_statistics_stmt : prod {
+  string text;
+  alter_statistics_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    vector<table *> candidates;
+    for (auto *t : s->schema->base_tables)
+      if (t && t->is_base_table && t->columns().size() >= 2 &&
+          t->schema != "pg_catalog" && t->schema != "information_schema" &&
+          t->schema != "sys")
+        candidates.push_back(t);
+    if (candidates.empty())
+      fail("no table with two columns for ALTER STATISTICS");
+    table *tab = random_pick(candidates);
+    string st = s->stmt_uid("sqlsmith_stats_alt");
+    ostringstream out;
+    out << "create statistics " << st << " (ndistinct) on "
+        << s->schema->generator->render_column_name(tab->columns()[0].name)
+        << ", "
+        << s->schema->generator->render_column_name(tab->columns()[1].name)
+        << " from " << tab->ident()
+        << "; alter statistics " << st << " set statistics 50"
+        << "; drop statistics " << st;
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_owner_stmt : prod {
+  string text;
+  alter_owner_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string obj = s->stmt_uid("sqlsmith_owner");
+    ostringstream out;
+    out << "create table " << obj << " (c integer);"
+        << " alter table " << obj << " owner to current_user";
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_object_schema_stmt : prod {
+  string text;
+  alter_object_schema_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    string s1 = s->stmt_uid("sqlsmith_ns1");
+    string s2 = s->stmt_uid("sqlsmith_ns2");
+    ostringstream out;
+    out << "create schema " << s1 << "; create schema " << s2
+        << "; create table " << s1 << ".t(c integer)"
+        << "; alter table " << s1 << ".t set schema " << s2;
+    text = out.str();
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct alter_default_privileges_stmt : prod {
+  string text;
+  alter_default_privileges_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    if (d6() > 2)
+      text = "alter default privileges in schema public "
+             "grant select on tables to public";
+    else
+      text = "alter default privileges in schema public "
+             "revoke select on tables from public";
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1537,29 +1839,13 @@ bool available_set_routines(struct scope *s)
   return !s->schema->set_routines.empty();
 }
 
-bool available_oracle(struct scope *s)
-{
-  return s->schema && s->schema->generator &&
-         s->schema->generator->supports_oracle_family();
-}
-
-struct statement_family {
-  const char *name;
-  const char *grammar_rule;
-  const char *description;
-  int weight;
-  bool oracle_ok;
-  bool (*available)(struct scope *);
-  shared_ptr<prod> (*make)(struct scope *);
-};
-
 template <typename T>
 shared_ptr<prod> make_select_family(struct scope *s)
 {
   return make_shared<T>((prod *)0, s);
 }
 
-const vector<statement_family> &family_table()
+const vector<statement_family> &base_family_table()
 {
   static const vector<statement_family> families = {
     { "select_query", "SelectStmt",
@@ -1740,31 +2026,31 @@ const vector<statement_family> &family_table()
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<variable_reset_stmt>((prod *)0, s); } },
     { "constraints_set", "ConstraintsSetStmt",
       "SET CONSTRAINTS ALL DEFERRED/IMMEDIATE",
-      1, false, available_always,
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<constraints_set_stmt>((prod *)0, s); } },
     { "create_domain", "CreateDomainStmt",
       "CREATE DOMAIN with CHECK/NOT NULL",
-      1, false, available_always,
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_domain_stmt>((prod *)0, s); } },
     { "create_policy", "CreatePolicyStmt",
       "CREATE POLICY ... ON table FOR SELECT/INSERT/UPDATE/DELETE",
-      1, false, available_base_table,
+      1, true, available_base_table,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_policy_stmt>((prod *)0, s); } },
     { "create_matview", "CreateMatViewStmt",
       "CREATE MATERIALIZED VIEW ... AS SELECT [WITH NO DATA]",
-      1, false, available_always,
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_matview_stmt>((prod *)0, s); } },
     { "refresh_matview", "RefreshMatViewStmt",
       "CREATE MATERIALIZED VIEW then REFRESH MATERIALIZED VIEW",
-      1, false, available_always,
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<refresh_matview_stmt>((prod *)0, s); } },
     { "create_statistics", "CreateStatsStmt",
       "CREATE STATISTICS with ndistinct/dependencies on two columns",
-      1, false, available_base_table,
+      1, true, available_base_table,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_stats_stmt>((prod *)0, s); } },
     { "create_trigger", "CreateTrigStmt",
       "CREATE FUNCTION + CREATE TRIGGER BEFORE INSERT",
-      1, false, available_base_table,
+      1, true, available_base_table,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_trigger_stmt>((prod *)0, s); } },
     { "call", "CallStmt",
       "CREATE PROCEDURE ... CALL procedure()",
@@ -1772,28 +2058,84 @@ const vector<statement_family> &family_table()
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<call_stmt>((prod *)0, s); } },
     { "reindex", "ReindexStmt",
       "CREATE INDEX then REINDEX INDEX",
-      1, false, available_base_table,
+      1, true, available_base_table,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<reindex_stmt>((prod *)0, s); } },
     { "alter_sequence", "AlterSeqStmt",
       "CREATE SEQUENCE then ALTER SEQUENCE restart/increment/minmax",
-      1, false, available_always,
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_sequence_stmt>((prod *)0, s); } },
-    { "oracle_package", "CreatePackageStmt",
-      "Oracle CREATE [OR REPLACE] PACKAGE specification",
-      2, true, available_oracle,
-      [](struct scope *s) -> shared_ptr<prod> { return make_shared<oracle_package_stmt>((prod *)0, s); } },
-    { "oracle_package_body", "CreatePackageBodyStmt",
-      "Oracle CREATE PACKAGE specification + body",
-      2, true, available_oracle,
-      [](struct scope *s) -> shared_ptr<prod> { return make_shared<oracle_package_body_stmt>((prod *)0, s); } },
-    { "oracle_alter_package", "AlterPackageStmt",
-      "Oracle ALTER PACKAGE editionable/rename",
-      1, true, available_oracle,
-      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_package_stmt>((prod *)0, s); } },
-    { "oracle_type_body", "CreateTypeBodyStmt",
-      "Oracle CREATE TYPE AS OBJECT + CREATE TYPE BODY",
-      1, true, available_oracle,
-      [](struct scope *s) -> shared_ptr<prod> { return make_shared<oracle_type_body_stmt>((prod *)0, s); } }
+    { "transaction_savepoint", "TransactionStmt",
+      "SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT and SET TRANSACTION",
+      2, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<transaction_stmt>((prod *)0, s); } },
+    { "declare_cursor", "DeclareCursorStmt",
+      "DECLARE [WITH HOLD] CURSOR FOR SELECT",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<declare_cursor_stmt>((prod *)0, s); } },
+    { "fetch_cursor", "FetchStmt",
+      "DECLARE CURSOR + FETCH NEXT/FIRST/ABSOLUTE/RELATIVE/PRIOR/FORWARD + CLOSE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<fetch_cursor_stmt>((prod *)0, s); } },
+    { "close_portal", "ClosePortalStmt",
+      "DECLARE CURSOR + CLOSE portal",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<close_portal_stmt>((prod *)0, s); } },
+    { "execute_prepared", "ExecuteStmt",
+      "PREPARE AS SELECT + EXECUTE prepared statement + DEALLOCATE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<execute_prepared_stmt>((prod *)0, s); } },
+    { "rename", "RenameStmt",
+      "CREATE TABLE then ALTER TABLE RENAME TO or RENAME COLUMN",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<rename_stmt>((prod *)0, s); } },
+    { "alter_domain", "AlterDomainStmt",
+      "CREATE DOMAIN then ALTER DOMAIN default/constraint/not null",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_domain_stmt>((prod *)0, s); } },
+    { "alter_enum", "AlterEnumStmt",
+      "CREATE TYPE AS ENUM then ALTER TYPE ADD VALUE or RENAME VALUE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_enum_stmt>((prod *)0, s); } },
+    { "alter_composite_type", "AlterCompositeTypeStmt",
+      "CREATE TYPE AS composite then ALTER TYPE ADD/ALTER ATTRIBUTE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_composite_type_stmt>((prod *)0, s); } },
+    { "alter_function", "AlterFunctionStmt",
+      "CREATE FUNCTION then ALTER FUNCTION STRICT/IMMUTABLE/COST",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_function_stmt>((prod *)0, s); } },
+    { "drop_function", "RemoveFuncStmt",
+      "CREATE FUNCTION then DROP FUNCTION",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<drop_function_stmt>((prod *)0, s); } },
+    { "drop_aggregate", "RemoveAggrStmt",
+      "CREATE transition function and AGGREGATE then DROP AGGREGATE/FUNCTION",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<drop_aggregate_stmt>((prod *)0, s); } },
+    { "create_rule", "RuleStmt",
+      "CREATE RULE ... ON INSERT DO INSTEAD NOTHING",
+      1, true, available_base_table,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_rule_stmt>((prod *)0, s); } },
+    { "alter_policy", "AlterPolicyStmt",
+      "CREATE POLICY + ALTER POLICY + DROP POLICY",
+      1, true, available_base_table,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_policy_stmt>((prod *)0, s); } },
+    { "alter_statistics", "AlterStatsStmt",
+      "CREATE STATISTICS + ALTER STATISTICS SET STATISTICS + DROP",
+      1, true, available_base_table,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_statistics_stmt>((prod *)0, s); } },
+    { "alter_owner", "AlterOwnerStmt",
+      "CREATE TABLE + ALTER TABLE OWNER TO CURRENT_USER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_owner_stmt>((prod *)0, s); } },
+    { "alter_object_schema", "AlterObjectSchemaStmt",
+      "CREATE SCHEMA x2 + CREATE TABLE + ALTER TABLE SET SCHEMA",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_object_schema_stmt>((prod *)0, s); } },
+    { "alter_default_privileges", "AlterDefaultPrivilegesStmt",
+      "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT/REVOKE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_default_privileges_stmt>((prod *)0, s); } }
   };
   return families;
 }
@@ -1822,16 +2164,28 @@ shared_ptr<prod> statement_factory(struct scope *s)
 
 shared_ptr<prod> native_statement_factory(struct scope *s)
 {
-  const auto &families = family_table();
   vector<const statement_family *> candidates;
-  for (auto &f : families) {
+  auto consider = [&](const statement_family &f) {
     if (s->schema && s->schema->generator &&
         !s->schema->generator->statement_allowed(f.oracle_ok))
-      continue;
+      return;
     if (f.available && !f.available(s))
-      continue;
+      return;
     candidates.push_back(&f);
+  };
+  for (auto &f : base_family_table())
+    consider(f);
+
+  // Oracle-only families are registered by the derived dialect generator,
+  // never by the base PostgreSQL table.
+  vector<statement_family> oracle_families;
+  if (s->schema && s->schema->generator &&
+      s->schema->generator->supports_oracle_family()) {
+    oracle_families = oracle_statement_families();
+    for (auto &f : oracle_families)
+      consider(f);
   }
+
   if (candidates.empty())
     throw runtime_error("no statement family available for this database");
 
@@ -1862,7 +2216,9 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
 
 void dump_grammar_coverage(ostream &out)
 {
-  const auto &families = family_table();
+  vector<statement_family> families = base_family_table();
+  vector<statement_family> oracle_extra = oracle_statement_families();
+  families.insert(families.end(), oracle_extra.begin(), oracle_extra.end());
 
   set<string> pg_productions(begin(PG_STMT_PRODUCTIONS), end(PG_STMT_PRODUCTIONS));
   set<string> ivory_productions = pg_productions;

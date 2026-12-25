@@ -1,7 +1,9 @@
 #include "dialect.hh"
+#include "ivory_oracle.hh"
 #include "schema.hh"
 
 #include <cstdlib>
+#include <initializer_list>
 
 namespace {
 
@@ -51,21 +53,16 @@ bool can_cast(sqltype *from, sqltype *to, bool oracle)
   return false;
 }
 
-bool is_textual(sqltype *t)
-{
-  if (!t)
-    return false;
-  string n = schema::base_type_name(t->name);
-  return n == "text" || n == "varchar" || n == "bpchar" ||
-         n == "name" || n == "varchar2" || n == "nvarchar2" ||
-         n == "char" || n == "clob";
-}
-
 } // namespace
+
+bool dialect_cast_allowed(sqltype *from, sqltype *to, bool oracle)
+{
+  return can_cast(from, to, oracle);
+}
 
 bool grammar_generator::allow_cast(sqltype *from, sqltype *to) const
 {
-  return can_cast(from, to, false);
+  return dialect_cast_allowed(from, to, false);
 }
 
 std::string grammar_generator::type_load_query() const
@@ -76,67 +73,15 @@ std::string grammar_generator::type_load_query() const
          "from pg_type ";
 }
 
-bool ivory_oracle_generator::allow_cast(sqltype *from, sqltype *to) const
-{
-  return can_cast(from, to, true);
-}
-
-bool ivory_oracle_generator::allow_coalesce(sqltype *type) const
-{
-  if (!type)
-    return true;
-  const auto nm = schema::base_type_name(type->name);
-  return !(nm == "oid8" || nm == "money" || nm.compare(0, 3, "reg") == 0);
-}
-
-bool ivory_oracle_generator::allow_operator(const op &o) const
-{
-  if (o.name != "-")
-    return true;
-  // IvorySQL Oracle supplies text - text via implicit numeric conversion;
-  // arbitrary column text would fail at run time.
-  return !is_textual(o.left) && !is_textual(o.right);
-}
-
-std::string ivory_oracle_generator::render_column_name(const std::string &name) const
-{
-  std::string quoted = "\"";
-  for (char ch : name) {
-    if (ch >= 'a' && ch <= 'z')
-      ch = static_cast<char>(ch - 'a' + 'A');
-    quoted += ch;
-  }
-  quoted += "\"";
-  return quoted;
-}
-
-std::string ivory_oracle_generator::type_load_query() const
-{
-  // Oracle-compatible identifiers are case-folded and reject quoted
-  // lower-case catalog names, so load type names unquoted.
-  return "select case typnamespace when 'pg_catalog'::regnamespace then 'pg_catalog.' || typname "
-         "else (select nspname from pg_namespace where oid = typnamespace) || '.' || typname end, "
-         "oid, typdelim, typrelid, typelem, typarray, typtype "
-         "from pg_type ";
-}
-
-std::string ivory_oracle_generator::routine_filter_sql() const
-{
-  return "and not (pronamespace = (select oid from pg_namespace where nspname = 'sys') "
-         "and (proname ~ '^regexp_' or proname in ('from_tz', 'timezone', "
-         "'ora_dbms_random_string') "
-         "or proname ~ '^(ora_utl_|utl_)')) ";
-}
-
-std::string ivory_oracle_generator::session_setup_sql() const
-{
-  return "set ivorysql.compatible_mode to oracle";
-}
-
 std::shared_ptr<grammar_generator> make_grammar_generator()
 {
   const char *ivory_oracle_env = getenv("SQLSMITH_IVORYSQL_ORACLE");
   if (ivory_oracle_env && *ivory_oracle_env && *ivory_oracle_env != '0')
-    return std::make_shared<ivory_oracle_generator>();
+    return make_oracle_grammar_generator();
   return std::make_shared<pg_generator>();
+}
+
+std::shared_ptr<grammar_generator> make_oracle_grammar_generator()
+{
+  return std::make_shared<ivory_oracle_generator>();
 }

@@ -104,11 +104,20 @@ PostgreSQL system functions, and is not an Oracle Database function index.
 
 The native random generator separates dialects through the policy hierarchy in
 [`dialect.hh`](dialect.hh): `pg_generator` provides the PostgreSQL default behavior and
-`ivory_oracle_generator` inherits from it, overriding only Oracle-compatibility differences.
+`ivory_oracle_generator` is defined in separate [`ivory_oracle.hh`](ivory_oracle.hh)/
+[`ivory_oracle.cc`](ivory_oracle.cc) files, inheriting from it and overriding only
+Oracle-compatibility differences. Oracle-only statement families (package, package body,
+ALTER PACKAGE and type body) live in [`oracle_grammar.cc`](oracle_grammar.cc) and are
+registered only by `ivory_oracle_generator`, not mixed into the PostgreSQL family table.
 `schema` owns a `grammar_generator`; statement-family filtering, column rendering, cast
 rules, COALESCE/operator constraints, MERGE clauses, DDL/procedure syntax, catalog queries
 and session setup are dispatched through virtual methods. Shared AST, expressions and
 statement productions are not duplicated.
+
+`./sqlsmith --grammar-coverage` currently reports 76 registered families and top-level
+`stmt:` production coverage of PostgreSQL 16 `60/124`, IvorySQL 6.0 PG mode `60/125` and
+Oracle mode `64/129`. This is a top-level production count, not sub-production or function
+signature coverage.
 
 Setting `SQLSMITH_IVORYSQL_ORACLE=1` selects `ivory_oracle_generator`, and a connection
 executes `SET ivorysql.compatible_mode TO oracle` in its session; otherwise

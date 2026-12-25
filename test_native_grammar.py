@@ -37,6 +37,12 @@ def main(argv):
         "do", "create_function", "listen", "deallocate", "create_domain",
         "create_policy", "create_matview", "create_statistics", "call",
         "oracle_package", "oracle_package_body", "oracle_alter_package",
+        "oracle_type_body", "transaction_savepoint", "declare_cursor",
+        "fetch_cursor", "close_portal", "execute_prepared", "rename",
+        "alter_domain", "alter_enum", "alter_composite_type",
+        "alter_function", "drop_function", "drop_aggregate", "create_rule",
+        "alter_policy", "alter_statistics", "alter_owner",
+        "alter_object_schema", "alter_default_privileges",
     ):
         assert required in names, required
     assert all(f["weight"] > 0 for f in families)

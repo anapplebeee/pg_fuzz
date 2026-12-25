@@ -119,7 +119,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 
   r = w.exec("select coalesce(current_setting('ivorysql.compatible_mode', true), '')");
   if (!r.empty() && r[0][0].as<string>() == "oracle")
-    generator = std::make_shared<ivory_oracle_generator>();
+    generator = make_oracle_grammar_generator();
 
   // address the schema change in postgresql 11 that replaced proisagg and proiswindow with prokind
   string procedure_is_aggregate = version_num < 110000 ? "proisagg" : "prokind = 'a'";
@@ -332,12 +332,18 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 	     "and pg_get_function_identity_arguments(oid) ~ '(clob|blob|nclob|raw)') "
 	     "and not (proname = 'jsonb_delete' "
 	     "and pg_get_function_identity_arguments(oid) ~ '(integer|int4)') "
-	     "and proname not in ('set_config', 'pg_reload_conf', 'pg_rotate_logfile', "
+	     "and proname not in ('set_config', 'current_setting', 'ts_headline', "
+	     "'to_ascii', 'char', 'pg_database_size', 'pg_reload_conf', 'pg_rotate_logfile', "
 	     "'pg_terminate_backend', 'pg_cancel_backend', 'pg_sleep', "
-	     "'log', 'log10', 'ln', 'sqrt', 'power', 'exp', 'asin', 'acos', "
+	     "'log', 'log10', 'ln', 'sqrt', 'power', 'pow', 'exp', "
+	     "'asin', 'acos', 'asind', 'acosd', 'atanh', 'acosh', "
+	     "'factorial', 'gamma', 'lgamma', "
 	     "'atanh', 'acosh', 'pg_promote', 'pg_create_restore_point') "
 	     "and proname !~ '^pg_(stat_reset|advisory_|replication_origin_|replication_slot_)' "
 	     "and proname !~ '^pg_create_(physical|logical)_replication_slot$' "
+	     "and proname not in ('pg_get_acl', 'pg_read_file', 'pg_read_binary_file', "
+	     "'pg_stat_file') "
+	     "and proname !~ '^pg_ls_' "
 	     "and proname !~ 'wal_replay' "
 	     "and proname !~ '^ri_fkey_' "
 	     "and proname !~ '^(get_byte|set_byte|get_bit|set_bit)$' "
@@ -533,7 +539,7 @@ void dut_libpq::connect(std::string &conninfo)
 	    throw dut::broken(errmsg, "08001");
     }
 
-    command("set statement_timeout to '1s'");
+    command("set statement_timeout to '10s'");
     command("set client_min_messages to 'ERROR';");
     command("set application_name to '" PACKAGE "::dut';");
     auto generator = make_grammar_generator();

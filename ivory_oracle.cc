@@ -1,0 +1,81 @@
+/// @file
+/// @brief IvorySQL Oracle compatibility policy.  Only overrides dialect
+/// differences; statement generation and AST are shared with pg_generator.
+
+#include "ivory_oracle.hh"
+
+#include "schema.hh"
+
+namespace {
+
+bool is_textual(sqltype *t)
+{
+  if (!t)
+    return false;
+  string n = schema::base_type_name(t->name);
+  return n == "text" || n == "varchar" || n == "bpchar" ||
+         n == "name" || n == "varchar2" || n == "nvarchar2" ||
+         n == "char" || n == "clob";
+}
+
+} // namespace
+
+bool ivory_oracle_generator::allow_cast(sqltype *from, sqltype *to) const
+{
+  return dialect_cast_allowed(from, to, true);
+}
+
+bool ivory_oracle_generator::allow_coalesce(sqltype *type) const
+{
+  if (!type)
+    return true;
+  const auto nm = schema::base_type_name(type->name);
+  return !(nm == "oid8" || nm == "money" || nm.compare(0, 3, "reg") == 0);
+}
+
+bool ivory_oracle_generator::allow_operator(const op &o) const
+{
+  if (o.name != "-")
+    return true;
+  // IvorySQL Oracle supplies text - text via implicit numeric conversion;
+  // arbitrary column text would fail at run time.
+  return !is_textual(o.left) && !is_textual(o.right);
+}
+
+std::string ivory_oracle_generator::render_column_name(const std::string &name) const
+{
+  std::string quoted = "\"";
+  for (char ch : name) {
+    if (ch >= 'a' && ch <= 'z')
+      ch = static_cast<char>(ch - 'a' + 'A');
+    quoted += ch;
+  }
+  quoted += "\"";
+  return quoted;
+}
+
+std::string ivory_oracle_generator::type_load_query() const
+{
+  // Oracle-compatible identifiers are case-folded and reject quoted
+  // lower-case catalog names, so load type names unquoted.
+  return "select case typnamespace when 'pg_catalog'::regnamespace then 'pg_catalog.' || typname "
+         "else (select nspname from pg_namespace where oid = typnamespace) || '.' || typname end, "
+         "oid, typdelim, typrelid, typelem, typarray, typtype "
+         "from pg_type ";
+}
+
+std::string ivory_oracle_generator::routine_filter_sql() const
+{
+  return "and not (pronamespace = (select oid from pg_namespace where nspname = 'sys') "
+         "and (proname ~ '^regexp_' or proname in ('from_tz', 'timezone', "
+         "'ora_dbms_random_string', 'to_timestamp_tz', 'to_timestamp', 'to_date', "
+         "'to_number', 'numtoyminterval', 'numtodsinterval', "
+         "'to_yminterval', 'to_dsinterval') "
+         "or proname ~ 'reg(class|proc|procedure|oper|operator|namespace|type|role|database|config|dictionary)$' "
+         "or proname ~ '^(ora_utl_|utl_)')) ";
+}
+
+std::string ivory_oracle_generator::session_setup_sql() const
+{
+  return "set ivorysql.compatible_mode to oracle";
+}

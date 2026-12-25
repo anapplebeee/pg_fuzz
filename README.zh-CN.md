@@ -94,6 +94,8 @@ PostgreSQL 16 可用 `--profile postgres` 走标准 `IS NOT TRUE` 对照。原�
 
 ### 方言生成器分层
 
-原生随机生成器通过 [`dialect.hh`](dialect.hh) 中的策略层级区分方言：`pg_generator` 提供 PostgreSQL 默认行为，`ivory_oracle_generator` 继承自它，只覆盖 Oracle 兼容差异。`schema` 持有 `grammar_generator`，语句家族过滤、列名渲染、类型转换、COALESCE/操作符约束、MERGE 子句、DDL/过程语法以及目录查询和会话设置都通过虚函数分派；共享 AST、表达式和语句生产不复制。
+原生随机生成器通过 [`dialect.hh`](dialect.hh) 中的策略层级区分方言：`pg_generator` 提供 PostgreSQL 默认行为，`ivory_oracle_generator` 定义在独立的 [`ivory_oracle.hh`](ivory_oracle.hh)/[`ivory_oracle.cc`](ivory_oracle.cc) 中并继承自它，只覆盖 Oracle 兼容差异；Oracle 专有语句家族（package、package body、ALTER PACKAGE、type body）放在独立的 [`oracle_grammar.cc`](oracle_grammar.cc) 中，仅由 `ivory_oracle_generator` 注册，不混入 PostgreSQL 家族表。`schema` 持有 `grammar_generator`，语句家族过滤、列名渲染、类型转换、COALESCE/操作符约束、MERGE 子句、DDL/过程语法以及目录查询和会话设置都通过虚函数分派；共享 AST、表达式和语句生产不复制。
+
+`./sqlsmith --grammar-coverage` 当前报告 76 个已注册家族，按顶层 `stmt:` 产生式口径覆盖 PostgreSQL 16 `60/124`、IvorySQL 6.0 PG 模式 `60/125`、Oracle 模式 `64/129`；这是顶层产出式计数，不等于子产生式或函数签名覆盖。
 
 设置 `SQLSMITH_IVORYSQL_ORACLE=1` 时选择 `ivory_oracle_generator`，连接建立后会在会话内执行 `SET ivorysql.compatible_mode TO oracle`；未设置时使用 `pg_generator`。离线 SELECT/过程体管线继续使用其有界的独立 profile 模型，不把离线内存核验当作真库执行覆盖。

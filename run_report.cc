@@ -177,6 +177,15 @@ error_class classify_error(const std::string &sqlstate,
   // disposable superuser test database is environmental, but a syntax error
   // (42601), undefined object (42P01/42703/42883), or unsupported construct
   // (0A000) stays unexpected: it is exactly what the fuzzer is meant to find.
+  // A pre_test fixture view can depend on a generated table column; PostgreSQL
+// rejects ALTER COLUMN TYPE on such columns with 0A000.  That dependency is a
+// known consequence of the fixture schema, not an engine bug.  Other 0A000
+// unsupported constructs remain unexpected.
+  if (state == "0A000" &&
+      msg.find("cannot alter type of a column used by a view or rule") !=
+          std::string::npos)
+    return error_class::expected;
+
   if (state == "55000" &&
       (msg.find("extension") != std::string::npos ||
        msg.find("must be owner") != std::string::npos))

@@ -66,6 +66,10 @@ try {
           "undefined function unexpected");
   require(classify_error("0A000", "feature not supported") == error_class::unexpected,
           "unsupported feature unexpected");
+  require(classify_error("0A000",
+      "cannot alter type of a column used by a view or rule") ==
+              error_class::expected,
+          "view-dependent column type change expected");
   require(classify_error("XX000", "internal error") == error_class::unexpected,
           "internal unexpected");
 

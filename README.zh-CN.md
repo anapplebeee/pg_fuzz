@@ -91,3 +91,9 @@ PostgreSQL 16 可用 `--profile postgres` 走标准 `IS NOT TRUE` 对照。原�
 每库 12 变体 × 4 夹具；均包含针对 TRUE、FALSE、NULL 三种结果的检查。IvorySQL 本机回执另外按注册签名列出
 `sys` 或 `ivorysql_ora` 扩展成员，此语句族实际只覆盖其中的 `sys.lnnvl(boolean)`，其余只盘点、不批量调用。
 该目录不是 Oracle Database 函数全集，也不包含不以函数注册的语法表达式或核心 PostgreSQL 函数。
+
+### 方言生成器分层
+
+原生随机生成器通过 [`dialect.hh`](dialect.hh) 中的策略层级区分方言：`pg_generator` 提供 PostgreSQL 默认行为，`ivory_oracle_generator` 继承自它，只覆盖 Oracle 兼容差异。`schema` 持有 `grammar_generator`，语句家族过滤、列名渲染、类型转换、COALESCE/操作符约束、MERGE 子句、DDL/过程语法以及目录查询和会话设置都通过虚函数分派；共享 AST、表达式和语句生产不复制。
+
+设置 `SQLSMITH_IVORYSQL_ORACLE=1` 时选择 `ivory_oracle_generator`，连接建立后会在会话内执行 `SET ivorysql.compatible_mode TO oracle`；未设置时使用 `pg_generator`。离线 SELECT/过程体管线继续使用其有界的独立 profile 模型，不把离线内存核验当作真库执行覆盖。

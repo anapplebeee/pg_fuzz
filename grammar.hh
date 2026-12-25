@@ -67,6 +67,7 @@ struct join_cond : prod {
 
 struct simple_join_cond : join_cond {
      std::string condition;
+     std::string lhs_column;
      simple_join_cond(prod *p, table_ref &lhs, table_ref &rhs);
      virtual void out(std::ostream &out);
 };
@@ -86,6 +87,7 @@ struct joined_table : table_ref {
   virtual void out(std::ostream &out);  
   joined_table(prod *p);
   std::string type;
+  bool natural = false;
   std::string alias;
   virtual std::string ident() { return alias; }
   shared_ptr<table_ref> lhs;
@@ -96,9 +98,16 @@ struct joined_table : table_ref {
   virtual void accept(prod_visitor *v) {
     lhs->accept(v);
     rhs->accept(v);
-    condition->accept(v);
+    if (condition)
+      condition->accept(v);
     v->visit(this);
   }
+};
+
+struct using_join_cond : join_cond {
+  std::string columns;
+  using_join_cond(prod *p, table_ref &lhs, table_ref &rhs);
+  virtual void out(std::ostream &out) { out << "using (" << columns << ")"; }
 };
 
 struct from_clause : prod {
@@ -113,11 +122,15 @@ struct from_clause : prod {
   }
 };
 
+struct select_list_empty_tag { };
+
 struct select_list : prod {
   std::vector<shared_ptr<value_expr> > value_exprs;
   relation derived_table;
   int columns = 0;
   select_list(prod *p);
+  select_list(prod *p, const std::vector<sqltype*> *target_types);
+  select_list(prod *p, select_list_empty_tag) : prod(p) { }
   virtual void out(std::ostream &out);
   ~select_list() { }
   virtual void accept(prod_visitor *v) {
@@ -127,20 +140,36 @@ struct select_list : prod {
   }
 };
 
+struct sort_item {
+  shared_ptr<value_expr> expr;
+  int ordinal = 0;
+  std::string direction;
+  std::string nulls;
+};
+
 struct query_spec : prod {
   std::string set_quantifier;
   shared_ptr<struct from_clause> from_clause;
   shared_ptr<struct select_list> select_list;
   shared_ptr<bool_expr> search;
+  std::vector<shared_ptr<value_expr> > distinct_on;
+  std::vector<sort_item> order_by;
   std::string limit_clause;
   struct scope myscope;
   virtual void out(std::ostream &out);
-  query_spec(prod *p, struct scope *s, bool lateral = 0);
+  query_spec(prod *p, struct scope *s, bool lateral = 0,
+             const std::vector<sqltype*> *target_types = 0);
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     select_list->accept(v);
     from_clause->accept(v);
-    search->accept(v);
+    for (auto &e : distinct_on)
+      e->accept(v);
+    if (search)
+      search->accept(v);
+    for (auto &o : order_by)
+      if (o.expr)
+        o.expr->accept(v);
   }
 };
 
@@ -157,7 +186,8 @@ struct prepare_stmt : prod {
   virtual void out(std::ostream &out) {
     out << "prepare prep" << id << " as " << q;
   }
-  prepare_stmt(prod *p) : prod(p), q(p, scope) {
+  prepare_stmt(prod *p, struct scope *s) : prod(p), q(p, s) {
+    scope = s;
     id = seq++;
   }
   virtual void accept(prod_visitor *v) {
@@ -169,9 +199,10 @@ struct prepare_stmt : prod {
 struct modifying_stmt : prod {
   table *victim;
   struct scope myscope;
-  modifying_stmt(prod *p, struct scope *s, struct table *victim = 0);
+  modifying_stmt(prod *p, struct scope *s, struct table *victim = 0,
+                 bool avoid_referenced = false);
 //   shared_ptr<modifying_stmt> modifying_stmt::factory(prod *p, struct scope *s);
-  virtual void pick_victim();
+  virtual void pick_victim(bool avoid_referenced = false);
 };
 
 struct delete_stmt : modifying_stmt {
@@ -205,7 +236,12 @@ struct delete_returning : delete_stmt {
 
 struct insert_stmt : modifying_stmt {
   vector<shared_ptr<value_expr> > value_exprs;
-  insert_stmt(prod *p, struct scope *s, table *victim = 0);
+  vector<string> column_names;
+  bool explicit_columns = false;
+  bool allow_returning = true;
+  bool returning = false;
+  insert_stmt(prod *p, struct scope *s, table *victim = 0,
+              bool full_columns = false, bool default_values = false);
   virtual ~insert_stmt() {  }
   virtual void out(std::ostream &out);
   virtual void accept(prod_visitor *v) {
@@ -217,7 +253,7 @@ struct insert_stmt : modifying_stmt {
 struct set_list : prod {
   vector<shared_ptr<value_expr> > value_exprs;
   vector<string> names;
-  set_list(prod *p, table *target);
+  set_list(prod *p, table *target, const vector<string> &avoid = vector<string>());
   virtual ~set_list() {  }
   virtual void out(std::ostream &out);
   virtual void accept(prod_visitor *v) {
@@ -230,16 +266,17 @@ struct upsert_stmt : insert_stmt {
   shared_ptr<struct set_list> set_list;
   string constraint;
   shared_ptr<bool_expr> search;
+  bool conflict_columns = false;
+  vector<string> conflict_cols;
+  bool do_nothing = false;
   upsert_stmt(prod *p, struct scope *s, table *v = 0);
-  virtual void out(std::ostream &out) {
-    insert_stmt::out(out);
-    out << " on conflict on constraint " << constraint << " do update ";
-    out << *set_list << " where " << *search;
-  }
+  virtual void out(std::ostream &out);
   virtual void accept(prod_visitor *v) {
     insert_stmt::accept(v);
-    set_list->accept(v);
-    search->accept(v);
+    if (set_list)
+      set_list->accept(v);
+    if (search)
+      search->accept(v);
   }
   virtual ~upsert_stmt() {  }
 };
@@ -247,17 +284,23 @@ struct upsert_stmt : insert_stmt {
 struct update_stmt : modifying_stmt {
   shared_ptr<bool_expr> search;
   shared_ptr<struct set_list> set_list;
+  shared_ptr<table_ref> from_table;
   update_stmt(prod *p, struct scope *s, table *victim = 0);
   virtual ~update_stmt() {  }
   virtual void out(std::ostream &out);
   virtual void accept(prod_visitor *v) {
     v->visit(this);
-    search->accept(v);
+    if (search)
+      search->accept(v);
+    if (from_table)
+      from_table->accept(v);
   }
 };
 
 struct when_clause : prod {
   bool matched;
+  bool emit_condition;
+  bool avoid_all_on_columns;
   shared_ptr<bool_expr> condition;  
 //   shared_ptr<prod> merge_action;
   when_clause(struct merge_stmt *p);
@@ -304,8 +347,11 @@ struct update_returning : update_stmt {
   }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
-    search->accept(v);
+    if (search)
+      search->accept(v);
     set_list->accept(v);
+    if (from_table)
+      from_table->accept(v);
     select_list->accept(v);
   }
 };
@@ -316,6 +362,8 @@ struct common_table_expression : prod {
   vector<shared_ptr<prod> > with_queries;
   shared_ptr<prod> query;
   vector<shared_ptr<named_relation> > refs;
+  vector<string> materialized;
+  vector<bool> with_column_list;
   struct scope myscope;
   virtual void out(std::ostream &out);
   virtual void accept(prod_visitor *v);

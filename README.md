@@ -99,3 +99,18 @@ inventories registered `sys`/ivorysql_ora extension signatures on the tested ins
 Only `sys.lnnvl(boolean)` in that catalog is exercised by this generated suite. Other entries
 are inventory only; the catalog excludes implicit SQL expressions and non-extension
 PostgreSQL system functions, and is not an Oracle Database function index.
+
+### Dialect generator layering
+
+The native random generator separates dialects through the policy hierarchy in
+[`dialect.hh`](dialect.hh): `pg_generator` provides the PostgreSQL default behavior and
+`ivory_oracle_generator` inherits from it, overriding only Oracle-compatibility differences.
+`schema` owns a `grammar_generator`; statement-family filtering, column rendering, cast
+rules, COALESCE/operator constraints, MERGE clauses, DDL/procedure syntax, catalog queries
+and session setup are dispatched through virtual methods. Shared AST, expressions and
+statement productions are not duplicated.
+
+Setting `SQLSMITH_IVORYSQL_ORACLE=1` selects `ivory_oracle_generator`, and a connection
+executes `SET ivorysql.compatible_mode TO oracle` in its session; otherwise
+`pg_generator` is used. The offline SELECT/procedure pipeline keeps its own bounded profile
+model, and its in-memory checks are not counted as live database execution coverage.

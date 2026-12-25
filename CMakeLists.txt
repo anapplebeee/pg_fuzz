@@ -13,8 +13,10 @@ Option(USE_UPSTREAM_LIBPQXX "Fetch and use libpqxx from Github.")
 # define our executable early, so we can set the properties, based on our dependencies
 add_executable(sqlsmith)
 target_sources(sqlsmith PRIVATE
-        relmodel.cc schema.cc random.cc prod.cc expr.cc grammar.cc log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc
-        offline_select.cc offline_select.hh offline_select_model.cc offline_select_model.hh offline_body.cc offline_body.hh offline_pipeline.cc offline_pipeline.hh)
+        relmodel.cc schema.cc random.cc prod.cc expr.cc grammar.cc grammar_ext.cc
+        grammar_ext.hh grammar_manifest.hh log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc
+        offline_select.cc offline_select.hh offline_select_model.cc offline_select_model.hh offline_body.cc offline_body.hh offline_pipeline.cc offline_pipeline.hh
+        dialect.cc dialect.hh)
 
 target_link_libraries(sqlsmith PostgreSQL::PostgreSQL)
 
@@ -107,7 +109,7 @@ if (BUILD_TESTING)
     # Tests compile the same binding code but do not link the query factory,
     # client adapters, or the SQLsmith main loop.
     add_executable(test_offline_select_model test_offline_select_model.cc
-        offline_select_model.cc relmodel.cc random.cc prod.cc impedance.cc)
+        offline_select_model.cc relmodel.cc random.cc prod.cc impedance.cc dialect.cc)
     get_target_property(SQLSMITH_STD sqlsmith CXX_STANDARD)
     set_target_properties(test_offline_select_model PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
     target_link_libraries(test_offline_select_model PRIVATE PostgreSQL::PostgreSQL)
@@ -136,5 +138,7 @@ if (BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/compat_regression/test_generated_nulls.py" "$<TARGET_FILE:sqlsmith>")
         add_test(NAME offline_breadth_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_breadth.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_native_grammar.py" "$<TARGET_FILE:sqlsmith>")
     endif ()
 endif ()

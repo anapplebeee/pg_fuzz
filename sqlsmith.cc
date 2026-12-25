@@ -17,6 +17,7 @@ using boost::regex_match;
 
 #include "random.hh"
 #include "grammar.hh"
+#include "grammar_ext.hh"
 #include "relmodel.hh"
 #include "schema.hh"
 #include "gitrev.h"
@@ -67,7 +68,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|rng-state|exclude-catalog)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|rng-state|exclude-catalog|grammar-coverage)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -99,11 +100,17 @@ int main(int argc, char *argv[])
       "    --exclude-catalog    don't generate queries using catalog relations" << endl <<
       "    --max-queries=long   terminate after generating this many queries" << endl <<
       "    --rng-state=string    deserialize dumped rng state" << endl <<
+      "    --grammar-coverage   print registered statement families vs gram.y productions and exit" << endl <<
       "    --verbose            emit progress output" << endl <<
       "    --version            print version information and exit" << endl <<
       "    --help               print available command line options and exit" << endl;
     return 0;
   } else if (options.count("version")) {
+    return 0;
+  }
+
+  if (options.count("grammar-coverage")) {
+    dump_grammar_coverage(cout);
     return 0;
   }
 
@@ -225,6 +232,9 @@ int main(int argc, char *argv[])
 	      for (auto l : loggers)
 		l->executed(*gen);
 	    } catch (const dut::failure &e) {
+	      if (getenv("SQLSMITH_PRINT_ERROR_QUERY"))
+		cerr << "\n--- FAILED QUERY ---\n" << s.str()
+		     << "\n--- ERROR: " << e.what() << "\n";
 	      for (auto l : loggers)
 		try {
 		  l->error(*gen, e);

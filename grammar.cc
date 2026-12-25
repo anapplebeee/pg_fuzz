@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cassert>
+#include <set>
 
 #include "random.hh"
 #include "relmodel.hh"
 #include "grammar.hh"
+#include "grammar_ext.hh"
 #include "schema.hh"
 #include "impedance.hh"
 
@@ -20,6 +22,10 @@ shared_ptr<table_ref> table_ref::factory(prod *p) {
       if (d6() > 3)
 	return make_shared<joined_table>(p);
     }
+    if (d6() > 4)
+      return make_table_func_ref(p);
+    if (d6() > 5)
+      return make_values_table_ref(p);
     if (d6() > 3)
       return make_shared<table_or_query_name>(p);
     else
@@ -120,9 +126,10 @@ retry:
   column &c1 = random_pick(left_rel->columns());
 
   for (auto c2 : right_rel->columns()) {
-    if (c1.type == c2.type) {
+    if (c1.type == c2.type && type_supports_ordering(c1.type)) {
       condition +=
 	left_rel->ident() + "." + c1.name + " = " + right_rel->ident() + "." + c2.name + " ";
+      lhs_column = c1.name;
       break;
     }
   }
@@ -139,6 +146,7 @@ expr_join_cond::expr_join_cond(prod *p, table_ref &lhs, table_ref &rhs)
      : join_cond(p, lhs, rhs), joinscope(p->scope)
 {
      scope = &joinscope;
+     joinscope.refs.clear();
      for (auto ref: lhs.refs)
 	  joinscope.refs.push_back(&*ref);
      for (auto ref: rhs.refs)
@@ -150,18 +158,157 @@ void expr_join_cond::out(std::ostream &out) {
      out << *search;
 }
 
+using_join_cond::using_join_cond(prod *p, table_ref &lhs, table_ref &rhs)
+     : join_cond(p, lhs, rhs)
+{
+  vector<string> common;
+  for (auto &lr : lhs.refs) {
+    for (auto &lc : lr->columns()) {
+      for (auto &rr : rhs.refs) {
+        for (auto &rc : rr->columns()) {
+          if (lc.name == rc.name && lc.type == rc.type &&
+              type_supports_ordering(lc.type)) {
+            if (std::find(common.begin(), common.end(), lc.name) == common.end())
+              common.push_back(lc.name);
+          }
+        }
+      }
+    }
+  }
+  if (common.empty())
+    fail("no common column for USING join");
+  for (size_t i = 0; i < common.size() && i < 2; ++i) {
+    if (i) columns += ", ";
+    columns += common[i];
+  }
+}
+
+static bool table_side_unique_names(table_ref &side)
+{
+  std::set<string> seen;
+  for (auto &ref : side.refs)
+    for (auto &c : ref->columns()) {
+      if (!c.type || c.type->pseudo)
+        return false;
+      if (!seen.insert(c.name).second)
+        return false;
+    }
+  return true;
+}
+
+static bool full_join_side_safe(table_ref &side)
+{
+  if (side.refs.empty())
+    return false;
+  for (auto &ref : side.refs) {
+    auto *ar = dynamic_cast<aliased_relation *>(ref.get());
+    if (!ar)
+      return false;
+    auto *tab = dynamic_cast<table *>(ar->rel);
+    if (!tab || !tab->is_base_table || tab->columns().empty())
+      return false;
+  }
+  return true;
+}
+
+static bool can_natural_join(table_ref &lhs, table_ref &rhs)
+{
+  if (!table_side_unique_names(lhs) || !table_side_unique_names(rhs))
+    return false;
+  // PostgreSQL catalogs contain an unmodelled "oid" column (the schema
+  // loader skips it), which makes NATURAL JOIN output column tracking
+  // unreliable. Restrict NATURAL JOIN to user tables and derived relations.
+  auto uses_catalog_table = [](table_ref &side) {
+    for (auto &ref : side.refs) {
+      auto *ar = dynamic_cast<aliased_relation *>(ref.get());
+      if (!ar)
+        continue;
+      auto *tab = dynamic_cast<table *>(ar->rel);
+      if (tab && (tab->schema == "pg_catalog" ||
+                  tab->schema == "information_schema"))
+        return true;
+    }
+    return false;
+  };
+  if (uses_catalog_table(lhs) || uses_catalog_table(rhs))
+    return false;
+  // Common column names must have identical types, otherwise PostgreSQL
+  // cannot find the equality operator for the implicit join condition.
+  for (auto &lref : lhs.refs)
+    for (auto &lc : lref->columns())
+      for (auto &rref : rhs.refs)
+        for (auto &rc : rref->columns())
+          if (lc.name == rc.name &&
+              (lc.type != rc.type || !type_supports_ordering(lc.type)))
+            return false;
+  return true;
+}
+
 joined_table::joined_table(prod *p) : table_ref(p) {
   lhs = table_ref::factory(this);
   rhs = table_ref::factory(this);
 
-  condition = join_cond::factory(this, *lhs, *rhs);
-
-  if (d6()<4) {
+  int style = d6();
+  if (style <= 2) {
     type = "inner";
-  } else if (d6()<4) {
+  } else if (style <= 3) {
     type = "left";
-  } else {
+  } else if (style == 4) {
     type = "right";
+  } else if (style == 5) {
+    type = "full";
+  } else {
+    if (d6() <= 2) {
+      type = "cross";
+    } else if (can_natural_join(*lhs, *rhs)) {
+      type = "inner";
+      natural = true;
+    } else {
+      type = "inner";
+    }
+  }
+
+  if (type == "full" &&
+      !(full_join_side_safe(*lhs) && full_join_side_safe(*rhs)))
+    type = "inner";
+
+  if (type == "cross" || natural) {
+    condition = nullptr;
+  } else if (type == "full") {
+    bool use_using = false;
+    if (d6() > 4 && table_side_unique_names(*lhs) &&
+        table_side_unique_names(*rhs)) {
+      try {
+        condition = make_shared<using_join_cond>(this, *lhs, *rhs);
+        use_using = true;
+      } catch (runtime_error &e) {
+        use_using = false;
+      }
+    }
+    if (!use_using)
+      condition = make_shared<simple_join_cond>(this, *lhs, *rhs);
+  } else {
+    bool use_using = false;
+    if (d6() > 4 && table_side_unique_names(*lhs) &&
+        table_side_unique_names(*rhs)) {
+      try {
+        condition = make_shared<using_join_cond>(this, *lhs, *rhs);
+        use_using = true;
+      } catch (runtime_error &e) {
+        use_using = false;
+      }
+    }
+    if (!use_using) {
+      if (type == "inner")
+        condition = join_cond::factory(this, *lhs, *rhs);
+      else {
+        try {
+          condition = make_shared<simple_join_cond>(this, *lhs, *rhs);
+        } catch (runtime_error &e) {
+          condition = join_cond::factory(this, *lhs, *rhs);
+        }
+      }
+    }
   }
 
   for (auto ref: lhs->refs)
@@ -171,11 +318,31 @@ joined_table::joined_table(prod *p) : table_ref(p) {
 }
 
 void joined_table::out(std::ostream &out) {
-  out << *lhs;
+  auto print_side = [&out](table_ref &side) {
+    if (dynamic_cast<joined_table*>(&side))
+      out << "(" << side << ")";
+    else
+      out << side;
+  };
+  print_side(*lhs);
   indent(out);
-  out << type << " join " << *rhs;
-  indent(out);
-  out << "on (" << *condition << ")";
+  if (type == "cross") {
+    out << "cross join ";
+    print_side(*rhs);
+  } else if (natural) {
+    out << "natural " << type << " join ";
+    print_side(*rhs);
+  } else if (dynamic_cast<using_join_cond*>(condition.get())) {
+    out << type << " join ";
+    print_side(*rhs);
+    indent(out);
+    out << *condition;
+  } else {
+    out << type << " join ";
+    print_side(*rhs);
+    indent(out);
+    out << "on (" << *condition << ")";
+  }
 }
 
 void table_subquery::out(std::ostream &out) {
@@ -202,11 +369,15 @@ from_clause::from_clause(prod *p) : prod(p) {
   for (auto r : reflist.back()->refs)
     scope->refs.push_back(&*r);
 
-  while (d6() > 5) {
-    // add a lateral subquery
+  while (d6() > 4) {
     if (!impedance::matched(typeid(lateral_subquery)))
       break;
-    reflist.push_back(make_shared<lateral_subquery>(this));
+    // add another FROM item (comma separated / implicit cross join)
+    if (d6() > 3) {
+      reflist.push_back(make_shared<lateral_subquery>(this));
+    } else {
+      reflist.push_back(table_ref::factory(this));
+    }
     for (auto r : reflist.back()->refs)
       scope->refs.push_back(&*r);
   }
@@ -225,6 +396,19 @@ select_list::select_list(prod *p) : prod(p)
   } while (d6() > 1);
 }
 
+select_list::select_list(prod *p, const std::vector<sqltype*> *target_types)
+  : prod(p)
+{
+  for (auto t : *target_types) {
+    shared_ptr<value_expr> e = value_expr::factory(this, t);
+    e = ensure_type(this, e, t);
+    value_exprs.push_back(e);
+    ostringstream name;
+    name << "c" << columns++;
+    derived_table.columns().push_back(column(name.str(), t));
+  }
+}
+
 void select_list::out(std::ostream &out)
 {
   int i = 0;
@@ -238,13 +422,38 @@ void select_list::out(std::ostream &out)
 }
 
 void query_spec::out(std::ostream &out) {
-  out << "select " << set_quantifier << " "
-      << *select_list;
+  out << "select " << set_quantifier;
+  if (!distinct_on.empty()) {
+    out << " on (";
+    for (size_t i = 0; i < distinct_on.size(); ++i) {
+      if (i) out << ", ";
+      out << *distinct_on[i];
+    }
+    out << ")";
+  }
+  out << " " << *select_list;
   indent(out);
   out << *from_clause;
-  indent(out);
-  out << "where ";
-  out << *search;
+  if (search) {
+    indent(out);
+    out << "where ";
+    out << *search;
+  }
+  if (!order_by.empty()) {
+    indent(out);
+    out << "order by ";
+    for (size_t i = 0; i < order_by.size(); ++i) {
+      if (i) out << ", ";
+      if (order_by[i].ordinal > 0)
+        out << order_by[i].ordinal;
+      else
+        out << *order_by[i].expr;
+      if (!order_by[i].direction.empty())
+        out << " " << order_by[i].direction;
+      if (!order_by[i].nulls.empty())
+        out << " nulls " << order_by[i].nulls;
+    }
+  }
   if (limit_clause.length()) {
     indent(out);
     out << limit_clause;
@@ -256,11 +465,13 @@ struct for_update_verify : prod_visitor {
     if (dynamic_cast<window_function*>(p))
       throw("window function");
     joined_table* join = dynamic_cast<joined_table*>(p);
-    if (join && join->type != "inner")
+    if (join && (join->type != "inner" || join->natural))
       throw("outer join");
     query_spec* subquery = dynamic_cast<query_spec*>(p);
-    if (subquery)
+    if (subquery) {
       subquery->set_quantifier = "";
+      subquery->distinct_on.clear();
+    }
     table_or_query_name* tab = dynamic_cast<table_or_query_name*>(p);
     if (tab) {
       table *actual_table = dynamic_cast<table*>(tab->t);
@@ -301,6 +512,7 @@ select_for_update::select_for_update(prod *p, struct scope *s, bool lateral)
   }
   lockmode = modes[d6()%(sizeof(modes)/sizeof(*modes))];
   set_quantifier = ""; // disallow distinct
+  distinct_on.clear();
 }
 
 void select_for_update::out(std::ostream &out) {
@@ -311,7 +523,8 @@ void select_for_update::out(std::ostream &out) {
   }
 }
 
-query_spec::query_spec(prod *p, struct scope *s, bool lateral) :
+query_spec::query_spec(prod *p, struct scope *s, bool lateral,
+                       const std::vector<sqltype*> *target_types) :
   prod(p), myscope(s)
 {
   scope = &myscope;
@@ -319,36 +532,131 @@ query_spec::query_spec(prod *p, struct scope *s, bool lateral) :
 
   if (lateral)
     scope->refs = s->refs;
+  else
+    scope->refs.clear();
   
   from_clause = make_shared<struct from_clause>(this);
-  select_list = make_shared<struct select_list>(this);
+  if (target_types)
+    select_list = make_shared<struct select_list>(this, target_types);
+  else
+    select_list = make_shared<struct select_list>(this);
   
-  set_quantifier = (d100() == 1) ? "distinct" : "";
+  set_quantifier = "";
+  if (d6() == 1 && !select_list->value_exprs.empty()) {
+    bool all_orderable = true;
+    for (auto &e : select_list->value_exprs)
+      if (!e->type || !type_supports_ordering(e->type)) {
+        all_orderable = false;
+        break;
+      }
+    if (all_orderable)
+      set_quantifier = "distinct";
+  }
 
-  search = bool_expr::factory(this);
+  // DISTINCT ON is PostgreSQL/IvorySQL-PG syntax, not Oracle syntax.
+  if (set_quantifier == "distinct" &&
+      scope->schema->generator->allow_distinct_on() &&
+      !scope->refs.empty() && d6() > 2) {
+    int n = 1 + (d6() % 2);
+    for (int i = 0; i < n; ++i) {
+      auto c = pick_ordering_column(this);
+      if (c)
+        distinct_on.push_back(c);
+    }
+  }
+
+  if (d6() > 2 && select_list->value_exprs.size()) {
+    if (!distinct_on.empty()) {
+      // PostgreSQL requires DISTINCT ON expressions to match the initial
+      // ORDER BY expressions.
+      if (order_by.empty()) {
+        for (auto &e : distinct_on) {
+          sort_item item;
+          item.expr = e;
+          if (d6() == 1) item.direction = "asc";
+          else if (d6() == 1) item.direction = "desc";
+          if (d6() > 5) item.nulls = (d6() > 3) ? "first" : "last";
+          order_by.push_back(item);
+        }
+      }
+    } else {
+      vector<size_t> orderable;
+      for (size_t i = 0; i < select_list->value_exprs.size(); ++i)
+        if (select_list->value_exprs[i]->type &&
+            type_supports_ordering(select_list->value_exprs[i]->type))
+          orderable.push_back(i);
+      if (!orderable.empty()) {
+        int n = 1 + (d6() % 2);
+        for (int i = 0; i < n; ++i) {
+          sort_item item;
+          item.ordinal = 1 + random_pick(orderable);
+          if (d6() == 1) item.direction = "asc";
+          else if (d6() == 1) item.direction = "desc";
+          if (d6() > 5) item.nulls = (d6() > 3) ? "first" : "last";
+          order_by.push_back(item);
+        }
+      }
+    }
+  }
+
+  if (d6() > 1)
+    search = bool_expr::factory(this);
+  else
+    search = nullptr;
 
   if (d6() > 2) {
     ostringstream cons;
-    cons << "limit " << d100() + d100();
+    int choice = d6();
+    if (choice == 1) {
+      cons << "limit " << d100() + d100();
+    } else if (choice == 2) {
+      cons << "limit " << d100() + d100() << " offset " << (d6() % 10);
+    } else if (choice == 3) {
+      cons << "offset " << (d6() % 10) << " rows";
+    } else if (choice == 4) {
+      cons << "fetch first " << (1 + d6() % 10) << " "
+           << ((d6() > 3) ? "rows" : "row") << " only";
+    } else if (choice == 5) {
+      cons << "offset " << (d6() % 5) << " rows fetch next "
+           << (1 + d6() % 10) << " rows only";
+    } else {
+      bool allow_ties = !order_by.empty() && set_quantifier != "distinct";
+      if (allow_ties)
+        cons << "fetch first " << (1 + d6() % 10) << " rows with ties";
+      else
+        cons << "limit " << d100() + d100();
+    }
     limit_clause = cons.str();
   }
 }
 
 long prepare_stmt::seq;
 
-void modifying_stmt::pick_victim()
+void modifying_stmt::pick_victim(bool avoid_referenced)
 {
-  do {
-      struct named_relation *pick = random_pick(scope->tables);
-      victim = dynamic_cast<struct table*>(pick);
-      retry();
-    } while (! victim
-	   || victim->schema == "pg_catalog"
-	   || !victim->is_base_table
-	   || !victim->columns().size());
+  vector<table *> candidates;
+  for (auto *rel : scope->tables) {
+    auto *tab = dynamic_cast<table *>(rel);
+    if (tab && tab->schema != "pg_catalog" &&
+        tab->schema != "information_schema" && tab->schema != "sys" &&
+        tab->is_base_table && !tab->columns().empty())
+      candidates.push_back(tab);
+  }
+  if (avoid_referenced) {
+    vector<table *> unreferenced;
+    for (auto *tab : candidates)
+      if (!tab->referenced_by_fk)
+        unreferenced.push_back(tab);
+    if (!unreferenced.empty())
+      candidates.swap(unreferenced);
+  }
+  if (candidates.empty())
+    throw runtime_error("no base table available for modifying statement");
+  victim = random_pick(candidates);
 }
 
-modifying_stmt::modifying_stmt(prod *p, struct scope *s, table *victim)
+modifying_stmt::modifying_stmt(prod *p, struct scope *s, table *victim,
+                               bool avoid_referenced)
   : prod(p), myscope(s)
 {
   scope = &myscope;
@@ -358,12 +666,12 @@ modifying_stmt::modifying_stmt(prod *p, struct scope *s, table *victim)
   if (victim)
     this->victim = victim;
   else
-    pick_victim();
+    pick_victim(avoid_referenced);
 }
 
 
 delete_stmt::delete_stmt(prod *p, struct scope *s, table *v)
-  : modifying_stmt(p,s,v) {
+  : modifying_stmt(p, s, v, true) {
   scope->refs.push_back(victim);
   search = bool_expr::factory(this);
 }
@@ -374,16 +682,91 @@ delete_returning::delete_returning(prod *p, struct scope *s, table *victim)
   select_list = make_shared<struct select_list>(this);
 }
 
-insert_stmt::insert_stmt(prod *p, struct scope *s, table *v)
+static bool is_unique_key_column(table *t, const string &col)
+{
+  for (auto &key : t->unique_keys)
+    if (std::find(key.begin(), key.end(), col) != key.end())
+      return true;
+  return false;
+}
+
+static shared_ptr<value_expr> make_key_expr(prod *p, column &col)
+{
+  sqltype *t = col.type;
+  if (!t)
+    return ensure_type(p, value_expr::factory(p, t), t);
+  int n = 1 + d100() * 10000 + d100() * 100 + d100();
+  string s = to_string(n);
+  const string nm = schema::base_type_name(t->name);
+  if (nm == "int2" || nm == "int4" || nm == "int8" ||
+      nm == "numeric" || nm == "float4" || nm == "float8")
+    return make_shared<literal_expr>(p, t, s);
+  if (nm == "text" || nm == "varchar" || nm == "bpchar" || nm == "name")
+    return make_shared<literal_expr>(p, t, "'k" + s + "'");
+  if (nm == "uuid") {
+    string hex = "000000000000";
+    for (int i = 11; i >= 0 && n; --i) {
+      hex[i] = "0123456789abcdef"[n % 16];
+      n /= 16;
+    }
+    return make_shared<literal_expr>(p, t,
+      "'00000000-0000-0000-0000-" + hex + "'");
+  }
+  if (nm == "date")
+    return make_shared<literal_expr>(p, t, "'2020-01-15'");
+  if (nm == "timestamp" || nm == "timestamptz")
+    return make_shared<literal_expr>(p, t, "'2020-01-15 12:34:56'");
+  if (nm == "time")
+    return make_shared<literal_expr>(p, t, "'12:34:56'");
+  if (nm == "bool")
+    return make_shared<literal_expr>(p, t, (n % 2) ? "true" : "false");
+  return ensure_type(p, value_expr::factory(p, t), t);
+}
+
+insert_stmt::insert_stmt(prod *p, struct scope *s, table *v,
+                         bool full_columns, bool default_values)
   : modifying_stmt(p, s, v)
 {
   match();
+  if (default_values)
+    return;
 
-  for (auto col : victim->columns()) {
+  auto &cols = victim->columns();
+  auto needs_value = [&](column &col) {
+    return is_unique_key_column(victim, col.name) ||
+           (col.not_null && !col.has_default);
+  };
+  auto make_value = [&](column &col) -> shared_ptr<value_expr> {
+    if (col.is_foreign_key && !col.not_null)
+      return make_shared<literal_expr>(this, col.type,
+                                       "cast(null as " + col.type->name + ")");
+    if (is_unique_key_column(victim, col.name) ||
+        (col.not_null && !col.has_default))
+      return make_key_expr(this, col);
     auto expr = value_expr::factory(this, col.type);
-    assert(expr->type == col.type);
-    value_exprs.push_back(expr);
+    return ensure_type(this, expr, col.type);
+  };
+  if (full_columns || d6() <= 3) {
+    for (auto &col : cols) {
+      value_exprs.push_back(make_value(col));
+      column_names.push_back(col.name);
+    }
+  } else {
+    for (auto &col : cols) {
+      if (!needs_value(col) && d6() <= 2)
+        continue;
+      value_exprs.push_back(make_value(col));
+      column_names.push_back(col.name);
+    }
+    if (value_exprs.empty()) {
+      auto &col = random_pick(cols);
+      value_exprs.push_back(make_value(col));
+      column_names.push_back(col.name);
+    }
+    explicit_columns = true;
   }
+  if (allow_returning && d6() > 5)
+    returning = true;
 }
 
 void insert_stmt::out(std::ostream &out)
@@ -392,7 +775,18 @@ void insert_stmt::out(std::ostream &out)
 
   if (!value_exprs.size()) {
     out << "default values";
+    if (returning)
+      out << " returning *";
     return;
+  }
+
+  if (explicit_columns) {
+    out << "(";
+    for (size_t i = 0; i < column_names.size(); ++i) {
+      if (i) out << ", ";
+      out << column_names[i];
+    }
+    out << ") ";
   }
 
   out << "values (";
@@ -406,15 +800,33 @@ void insert_stmt::out(std::ostream &out)
       out << ", ";
   }
   out << ")";
+  if (returning)
+    out << " returning *";
 }
 
-set_list::set_list(prod *p, table *target) : prod(p)
+set_list::set_list(prod *p, table *target, const vector<string> &avoid) : prod(p)
 {
+  auto avoided = [&](const string &name) {
+    return std::find(avoid.begin(), avoid.end(), name) != avoid.end();
+  };
+  vector<column *> candidates;
+  for (auto &col : target->columns())
+    if (!avoided(col.name) && !col.is_foreign_key &&
+        !is_unique_key_column(target, col.name))
+      candidates.push_back(&col);
+  if (candidates.empty())
+    for (auto &col : target->columns())
+      if (!avoided(col.name))
+        candidates.push_back(&col);
+  if (candidates.empty())
+    fail("no updatable column available for SET list");
   do {
-    for (auto col : target->columns()) {
+    for (auto colp : candidates) {
       if (d6() < 4)
 	continue;
+      column &col = *colp;
       auto expr = value_expr::factory(this, col.type);
+      expr = ensure_type(this, expr, col.type);
       value_exprs.push_back(expr);
       names.push_back(col.name);
     }
@@ -436,6 +848,15 @@ void set_list::out(std::ostream &out)
 update_stmt::update_stmt(prod *p, struct scope *s, table *v)
   : modifying_stmt(p, s, v) {
   scope->refs.push_back(victim);
+  if (d6() > 3) {
+    try {
+      from_table = table_ref::factory(this);
+      for (auto r : from_table->refs)
+        scope->refs.push_back(&*r);
+    } catch (runtime_error &e) {
+      from_table.reset();
+    }
+  }
   search = bool_expr::factory(this);
   set_list = make_shared<struct set_list>(this, victim);
 }
@@ -443,6 +864,12 @@ update_stmt::update_stmt(prod *p, struct scope *s, table *v)
 void update_stmt::out(std::ostream &out)
 {
   out << "update " << victim->ident() << *set_list;
+  if (from_table) {
+    indent(out);
+    out << "from " << *from_table;
+  }
+  indent(out);
+  out << "where " << *search;
 }
 
 update_returning::update_returning(prod *p, struct scope *s, table *v)
@@ -454,39 +881,50 @@ update_returning::update_returning(prod *p, struct scope *s, table *v)
 
 
 upsert_stmt::upsert_stmt(prod *p, struct scope *s, table *v)
-  : insert_stmt(p,s,v)
+  : insert_stmt(p,s,v,true)
 {
   match();
+  allow_returning = false;
+  returning = false;
 
-  if (!victim->constraints.size())
+  if (victim->constraints.empty() && victim->unique_keys.empty())
     fail("need table w/ constraint for upsert");
-    
+
+  scope->refs.push_back(victim);
   set_list = std::make_shared<struct set_list>(this, victim);
   search = bool_expr::factory(this);
-  constraint = random_pick(victim->constraints);
+  do_nothing = (d6() > 4);
+  if (!victim->unique_keys.empty() && d6() > 3) {
+    conflict_columns = true;
+    conflict_cols = random_pick(victim->unique_keys);
+  } else {
+    if (victim->constraints.empty()) {
+      conflict_columns = true;
+      conflict_cols = random_pick(victim->unique_keys);
+    } else {
+      constraint = random_pick(victim->constraints);
+    }
+  }
 }
 
-shared_ptr<prod> statement_factory(struct scope *s)
+void upsert_stmt::out(std::ostream &out)
 {
-  try {
-    s->new_stmt();
-    if (d42() == 1)
-      return make_shared<merge_stmt>((struct prod *)0, s);
-    if (d42() == 1)
-      return make_shared<insert_stmt>((struct prod *)0, s);
-    else if (d42() == 1)
-      return make_shared<delete_returning>((struct prod *)0, s);
-    else if (d42() == 1) {
-      return make_shared<upsert_stmt>((struct prod *)0, s);
-    } else if (d42() == 1)
-      return make_shared<update_returning>((struct prod *)0, s);
-    else if (d6() > 4)
-      return make_shared<select_for_update>((struct prod *)0, s);
-    else if (d6() > 5)
-      return make_shared<common_table_expression>((struct prod *)0, s);
-    return make_shared<query_spec>((struct prod *)0, s);
-  } catch (runtime_error &e) {
-    return statement_factory(s);
+  insert_stmt::out(out);
+  out << " on conflict ";
+  if (conflict_columns) {
+    out << "(";
+    for (size_t i = 0; i < conflict_cols.size(); ++i) {
+      if (i) out << ", ";
+      out << conflict_cols[i];
+    }
+    out << ")";
+  } else {
+    out << "on constraint " << constraint;
+  }
+  if (do_nothing) {
+    out << " do nothing";
+  } else {
+    out << " do update " << *set_list << " where " << *search;
   }
 }
 
@@ -510,7 +948,14 @@ common_table_expression::common_table_expression(prod *parent, struct scope *s)
     auto aliased_rel = make_shared<aliased_relation>(alias, relation);
     refs.push_back(aliased_rel);
     scope->tables.push_back(&*aliased_rel);
-
+    int style = d6();
+    if (style == 1)
+      materialized.push_back("materialized ");
+    else if (style == 2)
+      materialized.push_back("not materialized ");
+    else
+      materialized.push_back("");
+    with_column_list.push_back(d6() > 3);
   } while (d6() > 2);
 
  retry:
@@ -532,7 +977,21 @@ void common_table_expression::out(std::ostream &out)
   out << "WITH " ;
   for (size_t i = 0; i < with_queries.size(); i++) {
     indent(out);
-    out << refs[i]->ident() << " AS " << "(" << *with_queries[i] << ")";
+    out << refs[i]->ident();
+    auto q = dynamic_pointer_cast<query_spec>(with_queries[i]);
+    if (i < with_column_list.size() && with_column_list[i] && q) {
+      out << "(";
+      auto &cols = q->select_list->derived_table.columns();
+      for (size_t j = 0; j < cols.size(); ++j) {
+        if (j) out << ", ";
+        out << cols[j].name;
+      }
+      out << ")";
+    }
+    out << " AS ";
+    if (i < materialized.size())
+      out << materialized[i];
+    out << "(" << *with_queries[i] << ")";
     if (i+1 != with_queries.size())
       out << ", ";
     indent(out);
@@ -541,11 +1000,50 @@ void common_table_expression::out(std::ostream &out)
   indent(out);
 }
 
+struct merge_single_source : table_ref {
+  table *t;
+  string alias;
+  merge_single_source(prod *p) : table_ref(p) {
+    vector<table *> candidates;
+    for (auto *cand : scope->schema->base_tables) {
+      if (!cand || !cand->is_base_table || cand->columns().empty())
+        continue;
+      if (cand->schema == "pg_catalog" || cand->schema == "information_schema" ||
+          cand->schema == "sys")
+        continue;
+      candidates.push_back(cand);
+    }
+    if (candidates.empty())
+      fail("no source table available for MERGE");
+    t = random_pick(candidates);
+    alias = scope->stmt_uid("src");
+    refs.push_back(make_shared<aliased_relation>(alias, t));
+  }
+  virtual void out(std::ostream &out) override {
+    out << "(select * from " << t->ident() << " limit 1) as " << alias;
+  }
+};
+
 merge_stmt::merge_stmt(prod *p, struct scope *s, table *v)
      : modifying_stmt(p,s,v) {
   match();
+  // Multiple source rows matching the same target can insert identical
+  // constant key values; pick a table without unique keys for MERGE.
+  if (!victim->unique_keys.empty()) {
+    vector<table *> alt;
+    for (auto *rel : scope->tables) {
+      auto *t = dynamic_cast<table *>(rel);
+      if (t && t->schema != "pg_catalog" && t->schema != "information_schema" &&
+          t->schema != "sys" && t->is_base_table && !t->columns().empty() &&
+          t->unique_keys.empty())
+        alt.push_back(t);
+    }
+    if (alt.empty())
+      fail("no table without unique keys available for MERGE");
+    victim = random_pick(alt);
+  }
   target_table_ = make_shared<target_table>(this, victim);
-  data_source = table_ref::factory(this);
+  data_source = make_shared<merge_single_source>(this);
 //   join_condition = join_cond::factory(this, *target_table_, *data_source);
   join_condition = make_shared<simple_join_cond>(this, *target_table_, *data_source);
 
@@ -556,8 +1054,9 @@ merge_stmt::merge_stmt(prod *p, struct scope *s, table *v)
 //     scope->refs.push_back(&*r);
 
   clauselist.push_back(when_clause::factory(this));
-  while (d6()>4)
-    clauselist.push_back(when_clause::factory(this));
+  if (scope->schema->generator->allow_multiple_merge_when())
+    while (d6()>4)
+      clauselist.push_back(when_clause::factory(this));
 }
 
 void merge_stmt::out(std::ostream &out)
@@ -590,13 +1089,17 @@ when_clause::when_clause(merge_stmt *p)
 {
   condition = bool_expr::factory(this);
   matched = d6() > 3;
+  emit_condition = scope->schema->generator->allow_merge_when_condition();
+  avoid_all_on_columns =
+    scope->schema->generator->merge_avoids_all_on_columns();
 }
 
 void when_clause::out(std::ostream &out)
 {
   out << (matched ? "WHEN MATCHED " : "WHEN NOT MATCHED");
   indent(out);
-  out << "AND " << *condition;
+  if (emit_condition)
+    out << "AND " << *condition;
   indent(out);
   out << " THEN ";
   out << (matched ? "DELETE" : "DO NOTHING");
@@ -616,11 +1119,28 @@ when_clause_update::when_clause_update(merge_stmt *p)
   scope = &myscope;
   scope->refs.push_back(&*(p->target_table_->refs[0]));
   
-  set_list = std::make_shared<struct set_list>(this, p->victim);
+  vector<string> avoid_columns;
+  if (auto *sjc = dynamic_cast<simple_join_cond *>(p->join_condition.get())) {
+    if (!sjc->lhs_column.empty())
+      avoid_columns.push_back(sjc->lhs_column);
+    if (avoid_all_on_columns) {
+      // Oracle also rejects updating a target column whose name appears
+      // anywhere in the ON clause text.
+      for (auto &col : p->victim->columns()) {
+        if (sjc->condition.find("." + col.name) != string::npos &&
+            std::find(avoid_columns.begin(), avoid_columns.end(), col.name) ==
+                avoid_columns.end())
+          avoid_columns.push_back(col.name);
+      }
+    }
+  }
+  set_list = std::make_shared<struct set_list>(this, p->victim, avoid_columns);
 }
 
 void when_clause_update::out(std::ostream &out) {
-  out << "WHEN MATCHED AND " << *condition;
+  out << "WHEN MATCHED";
+  if (emit_condition)
+    out << " AND " << *condition;
   indent(out);
   out << " THEN UPDATE " << *set_list;
 }
@@ -643,7 +1163,9 @@ when_clause_insert::when_clause_insert(struct merge_stmt *p)
 }
 
 void when_clause_insert::out(std::ostream &out) {
-  out << "WHEN NOT MATCHED AND " << *condition;
+  out << "WHEN NOT MATCHED";
+  if (emit_condition)
+    out << " AND " << *condition;
   indent(out);
   out << " THEN INSERT VALUES ( ";
 
@@ -676,6 +1198,14 @@ shared_ptr<when_clause> when_clause::factory(struct merge_stmt *p)
     case 4:
       return make_shared<when_clause_update>(p);
     default:
+      if (!p->scope->schema->generator->allow_merge_delete_or_nothing()) {
+        shared_ptr<when_clause> wc;
+        if (d6() > 3)
+          wc = make_shared<when_clause_update>(p);
+        else
+          wc = make_shared<when_clause_insert>(p);
+        return wc;
+      }
       return make_shared<when_clause>(p);
     }
   } catch (runtime_error &e) {

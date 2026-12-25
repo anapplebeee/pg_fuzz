@@ -19,6 +19,7 @@ using std::shared_ptr;
 
 struct sqltype {
   string name;
+  bool pseudo = false;
   static map<string, struct sqltype*> typemap;
   static struct sqltype *get(string s);
   sqltype(string n) : name(n) { }
@@ -37,6 +38,9 @@ struct sqltype {
 struct column {
   string name;
   sqltype *type;
+  bool not_null = false;
+  bool has_default = false;
+  bool is_foreign_key = false;
   column(string name) : name(name) { }
   column(string name, sqltype *t) : name(name), type(t) {
     assert(t);
@@ -67,6 +71,10 @@ struct table : named_relation {
   bool is_insertable;
   bool is_base_table;
   vector<string> constraints;
+  bool referenced_by_fk = false;
+  // Column lists of PRIMARY KEY / UNIQUE constraints (needed for
+  // ON CONFLICT (col, ...) generation).
+  vector<vector<string> > unique_keys;
   table(string name, string schema, bool insertable, bool base_table)
     : named_relation(name),
       schema(schema),

@@ -97,16 +97,29 @@ void dut_pqxx::test(const std::string &stmt)
 }
 
 
+static void load_extra_routine_catalog(pqxx::work &w, const string &query,
+                                       map<OID, pg_type*> &oid2type,
+                                       vector<routine> &target);
+
 schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 {
   c.set_variable("application_name", "'" PACKAGE "::schema'");
 
   pqxx::work w(c);
+  generator = std::make_shared<pg_generator>();
+  auto requested_generator = make_grammar_generator();
+  string session_setup = requested_generator->session_setup_sql();
+  if (!session_setup.empty())
+    w.exec(session_setup);
   pqxx::result r = w.exec("select version()");
   version = r[0][0].as<string>();
 
   r = w.exec("SHOW server_version_num");
   version_num = r[0][0].as<int>();
+
+  r = w.exec("select coalesce(current_setting('ivorysql.compatible_mode', true), '')");
+  if (!r.empty() && r[0][0].as<string>() == "oracle")
+    generator = std::make_shared<ivory_oracle_generator>();
 
   // address the schema change in postgresql 11 that replaced proisagg and proiswindow with prokind
   string procedure_is_aggregate = version_num < 110000 ? "proisagg" : "prokind = 'a'";
@@ -114,10 +127,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 
   cerr << "Loading types...";
 
-  r = w.exec("select case typnamespace when 'pg_catalog'::regnamespace then quote_ident(typname) "
-	     "else format('%I.%I', typnamespace::regnamespace, typname) end, "
-	     "oid, typdelim, typrelid, typelem, typarray, typtype "
-	     "from pg_type ");
+  r = w.exec(generator->type_load_query());
   
   for (auto row = r.begin(); row != r.end(); ++row) {
 #ifdef HAVE_LIBPQXX8
@@ -149,11 +159,11 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
     types.push_back(t);
   }
 
-  booltype = name2type["bool"];
-  inttype = name2type["int4"];
+  booltype = find_type("bool");
+  inttype = find_type("int4");
 
-  internaltype = name2type["internal"];
-  arraytype = name2type["anyarray"];
+  internaltype = find_type("internal");
+  arraytype = find_type("anyarray");
 
   cerr << "done." << endl;
 
@@ -162,7 +172,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 		    "table_schema, "
 	            "is_insertable_into, "
 	            "table_type "
-	     "from information_schema.tables");
+	     "from information_schema.tables "
+	     "where table_name <> 'pg_shmem_allocations_numa'");
 	     
   for (auto row = r.begin(); row != r.end(); ++row) {
 #ifdef HAVE_LIBPQXX8
@@ -196,33 +207,95 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 
   for (auto t = tables.begin(); t != tables.end(); ++t) {
     string q("select attname, "
-	     "atttypid "
+	     "atttypid, coalesce(attnotnull, false), "
+	     "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false) "
 	     "from pg_attribute join pg_class c on( c.oid = attrelid ) "
 	     "join pg_namespace n on n.oid = relnamespace "
 	     "where not attisdropped "
 	     "and attname not in "
-	     "('xmin', 'xmax', 'ctid', 'cmin', 'cmax', 'tableoid', 'oid') ");
+	     "('xmin', 'xmax', 'ctid', 'cmin', 'cmax', 'tableoid', 'oid') "
+	     // Composite columns (or arrays of composites) whose row type has
+	     // pseudo-typed attributes cannot be projected in views or DML.
+	     "and not exists (select 1 from pg_type ct "
+	     "join pg_attribute ca on ca.attrelid = ct.typrelid and not ca.attisdropped "
+	     "join pg_type cat on cat.oid = ca.atttypid "
+	     "where cat.typtype = 'p' and (ct.oid = pg_attribute.atttypid "
+	     "or ct.oid = (select t2.typelem from pg_type t2 where t2.oid = pg_attribute.atttypid))) ");
     q += " and relname = " + w.quote(t->name);
     q += " and nspname = " + w.quote(t->schema);
 
     r = w.exec(q);
     for (auto row : r) {
-      column c(row[0].as<string>(), oid2type[row[1].as<OID>()]);
+      sqltype *coltype = oid2type[row[1].as<OID>()];
+      // PostgreSQL catalog tables expose internal/pseudo-typed columns
+      // (anyarray, anyelement, ...) that cannot appear in ordinary SQL
+      // expressions or set operations. Keep them out of the model.
+      if (!coltype || coltype->pseudo)
+        continue;
+      column c(row[0].as<string>(), coltype);
+      c.not_null = row[2].as<bool>();
+      c.has_default = row[3].as<bool>();
       t->columns().push_back(c);
+    }
+
+    // Mark foreign-key columns so INSERT/UPDATE can avoid generating values
+    // that violate referential integrity (for nullable FK columns use NULL).
+    q = "select distinct a.attname from pg_constraint con "
+        "cross join lateral unnest(con.conkey) as k(attnum) "
+        "join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.attnum "
+        "where con.contype = 'f' and con.conrelid = ("
+        "select oid from pg_class where relname = " + w.quote(t->name) +
+        " and relnamespace = (select oid from pg_namespace where nspname = " +
+        w.quote(t->schema) + "))";
+    for (auto row : w.exec(q)) {
+      string fkcol = row[0].as<string>();
+      for (auto &c : t->columns())
+        if (c.name == fkcol)
+          c.is_foreign_key = true;
     }
 
     q = "select conname from pg_class t "
       "join pg_constraint c on (t.oid = c.conrelid) "
-      "where contype in ('f', 'u', 'p') ";
-    q += " and relnamespace = " " (select oid from pg_namespace where nspname = " + w.quote(t->schema) + ")";
+      "where contype in ('u', 'p') ";
+    q += " and relnamespace = (select oid from pg_namespace where nspname = " + w.quote(t->schema) + ")";
     q += " and relname = " + w.quote(t->name);
-
     for (auto row : w.exec(q)) {
       t->constraints.push_back(row[0].as<string>());
     }
-    
+
+    q = "select c.conname, a.attname from pg_constraint c "
+        "cross join lateral unnest(c.conkey) with ordinality as k(attnum, ord) "
+        "join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum "
+        "where c.contype in ('p', 'u') and c.conrelid = ("
+        "select oid from pg_class where relname = " + w.quote(t->name) +
+        " and relnamespace = (select oid from pg_namespace where nspname = " +
+        w.quote(t->schema) + ")) "
+        "order by c.conname, k.ord";
+    string previous;
+    for (auto row : w.exec(q)) {
+      string name = row[0].as<string>();
+      if (name != previous) {
+        t->unique_keys.push_back({});
+        previous = name;
+      }
+      t->unique_keys.back().push_back(row[1].as<string>());
+    }
   }
-  cerr << "done." << endl;
+
+  string fk_q = "select n.nspname, c.relname from pg_constraint con "
+      "join pg_class c on c.oid = con.confrelid "
+      "join pg_namespace n on n.oid = c.relnamespace "
+      "where con.contype = 'f'";
+  for (auto row : w.exec(fk_q)) {
+    string schema_name = row[0].as<string>();
+    string table_name = row[1].as<string>();
+    for (auto &tab : tables) {
+      if (tab.schema == schema_name && tab.name == table_name) {
+        tab.referenced_by_fk = true;
+        break;
+      }
+    }
+  }
 
   cerr << "Loading operators...";
 
@@ -241,13 +314,42 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
   cerr << "done." << endl;
 
   cerr << "Loading routines...";
-  r = w.exec("select (select nspname from pg_namespace where oid = pronamespace), oid, prorettype, proname "
+  string routines_q = "select (select nspname from pg_namespace where oid = pronamespace), oid, prorettype, proname "
 	     "from pg_proc "
 	     "where prorettype::regtype::text not in ('event_trigger', 'trigger', 'opaque', 'internal') "
+	     "and provariadic = 0 "
 	     "and proname <> 'pg_event_trigger_table_rewrite_reason' "
 	     "and proname <> 'pg_event_trigger_table_rewrite_oid' "
+	     "and proname <> 'lastval' "
+	     "and proname <> 'pg_has_role' "
+	     "and proname <> 'uuid' "
+	     "and proname <> 'amvalidate' "
+	     "and proname <> 'hashchar' "
+	     "and proname !~ '^numeric_(exp|ln|log|sqrt|power)$' "
+	     "and proname !~ '^(acldefault|makeaclitem|aclinsert|aclremove|aclcontains)$' "
+	     "and proname !~ '^(json|jsonb)_array_length$' "
+	     "and not (proname in ('lengthc', 'lengthb') "
+	     "and pg_get_function_identity_arguments(oid) ~ '(clob|blob|nclob|raw)') "
+	     "and not (proname = 'jsonb_delete' "
+	     "and pg_get_function_identity_arguments(oid) ~ '(integer|int4)') "
+	     "and proname not in ('set_config', 'pg_reload_conf', 'pg_rotate_logfile', "
+	     "'pg_terminate_backend', 'pg_cancel_backend', 'pg_sleep', "
+	     "'log', 'log10', 'ln', 'sqrt', 'power', 'exp', 'asin', 'acos', "
+	     "'atanh', 'acosh', 'pg_promote', 'pg_create_restore_point') "
+	     "and proname !~ '^pg_(stat_reset|advisory_|replication_origin_|replication_slot_)' "
+	     "and proname !~ '^pg_create_(physical|logical)_replication_slot$' "
+	     "and proname !~ 'wal_replay' "
 	     "and proname !~ '^ri_fkey_' "
-	     "and not (proretset or " + procedure_is_aggregate + " or " + procedure_is_window + ") ");
+	     "and proname !~ '^(get_byte|set_byte|get_bit|set_bit)$' "
+		     "and proname !~ '^has_.*_privilege$' "
+		     "and proname !~ '^(extract|date_part|date_trunc|timezone)$' "
+		     "and proname !~ '^pg_tablespace_(size|location)$' "
+		     "and proname !~ '^(lo_.*|loread|lowrite)$' "
+		     "and proname !~ '^(int2|int4|int8)$' "
+		     "and proname !~ '^(to_char|to_date|to_timestamp|to_number|to_binary_float|to_binary_double)$' "
+		     "and not (proretset or " + procedure_is_aggregate + " or " + procedure_is_window + ") ";
+  routines_q += generator->routine_filter_sql();
+  r = w.exec(routines_q);
 
   for (auto row : r) {
     routine proc(row[0].as<string>(),
@@ -279,6 +381,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
   r = w.exec("select (select nspname from pg_namespace where oid = pronamespace), oid, prorettype, proname "
 	     "from pg_proc "
 	     "where prorettype::regtype::text not in ('event_trigger', 'trigger', 'opaque', 'internal') "
+	     "and provariadic = 0 "
 	     "and proname not in ('pg_event_trigger_table_rewrite_reason') "
 	     "and proname not in ('percentile_cont', 'dense_rank', 'cume_dist', "
 	     "'rank', 'test_rank', 'percent_rank', 'percentile_disc', 'mode', 'test_percentile_disc') "
@@ -311,12 +414,100 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
     }
   }
   cerr << "done." << endl;
+
+  auto usable = [&](const routine &proc) {
+    if (!proc.restype || proc.restype->pseudo ||
+        proc.restype == internaltype || proc.restype == arraytype)
+      return false;
+    for (auto arg : proc.argtypes)
+      if (!arg || arg->pseudo || arg == internaltype || arg == arraytype)
+        return false;
+    return true;
+  };
+
+  cerr << "Loading window functions...";
+  {
+    string q = "select (select nspname from pg_namespace where oid = p.pronamespace), "
+               "p.oid, p.prorettype, p.proname from pg_proc p "
+               "where p.prorettype::regtype::text not in "
+               "('event_trigger', 'trigger', 'opaque', 'internal') "
+               "and not p.proretset and " + procedure_is_window;
+    load_extra_routine_catalog(w, q, oid2type, window_functions);
+    vector<routine> kept;
+    for (auto &proc : window_functions)
+      if (usable(proc))
+        kept.push_back(proc);
+    window_functions.swap(kept);
+  }
+  cerr << "done." << endl;
+
+  cerr << "Loading set-returning functions...";
+  {
+    string kind_filter = version_num < 110000
+      ? "not p.proisagg and not p.proiswindow"
+      : "p.prokind = 'f'";
+    string q = "select (select nspname from pg_namespace where oid = p.pronamespace), "
+               "p.oid, p.prorettype, p.proname from pg_proc p "
+               "where p.proretset and " + kind_filter + " "
+               "and p.proname in ('generate_series', 'json_object_keys', "
+               "'jsonb_object_keys', 'string_to_table', 'regexp_split_to_table') "
+               "and p.prorettype::regtype::text not in "
+               "('event_trigger', 'trigger', 'opaque', 'internal')";
+    load_extra_routine_catalog(w, q, oid2type, set_routines);
+    vector<routine> kept;
+    for (auto &proc : set_routines)
+      if (usable(proc))
+        kept.push_back(proc);
+    set_routines.swap(kept);
+  }
+  cerr << "done." << endl;
+
+  // Pseudo-type arguments (anyelement, cstring, internal, ...) cannot be
+  // emitted with the simple cast(expr as argtype) syntax used by funcall.
+  // Keep only signatures with concrete argument and result types.
+  {
+    auto keep_usable = [&](vector<routine> &list) {
+      vector<routine> kept;
+      for (auto &proc : list)
+        if (usable(proc))
+          kept.push_back(proc);
+      list.swap(kept);
+    };
+    keep_usable(routines);
+    keep_usable(aggregates);
+  }
+
 #if defined(HAVE_LIBPQXX7) || defined(HAVE_LIBPQXX8)
   c.close();
 #else
   c.disconnect();
 #endif
   generate_indexes();
+}
+
+static void load_extra_routine_catalog(pqxx::work &w, const string &query,
+                                       map<OID, pg_type*> &oid2type,
+                                       vector<routine> &target)
+{
+  pqxx::result r = w.exec(query);
+  for (auto row : r) {
+    routine proc(row[0].as<string>(), row[1].as<string>(),
+                 oid2type[row[2].as<long>()], row[3].as<string>());
+    if (!proc.restype || proc.restype->pseudo)
+      continue;
+    target.push_back(proc);
+  }
+  for (auto &proc : target) {
+    string q("select unnest(proargtypes) from pg_proc where oid = ");
+    q += w.quote(proc.specific_name);
+    pqxx::result args = w.exec(q);
+    for (auto row : args) {
+      sqltype *t = oid2type[row[0].as<OID>()];
+      if (!t)
+        break;
+      proc.argtypes.push_back(t);
+    }
+  }
 }
 
 extern "C" {
@@ -345,6 +536,10 @@ void dut_libpq::connect(std::string &conninfo)
     command("set statement_timeout to '1s'");
     command("set client_min_messages to 'ERROR';");
     command("set application_name to '" PACKAGE "::dut';");
+    auto generator = make_grammar_generator();
+    string session_setup = generator->session_setup_sql();
+    if (!session_setup.empty())
+	command(session_setup);
 
     PQsetNoticeReceiver(conn, dut_libpq_notice_rx, (void *) 0);
 }

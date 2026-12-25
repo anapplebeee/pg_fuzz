@@ -2,11 +2,13 @@
 """Differential value checker: generated Oracle SQL on IvorySQL vs real Oracle.
 
 The checker consumes JSONL records produced by ``sqlsmith --evidence-dir``
-(or plain JSONL records with at least ``sql`` and ``family`` fields), keeps
-single-statement deterministic read-only SELECT/WITH queries, executes them on
-both engines, and compares returned values.  It is intentionally independent
-of SQLsmith's generated CASE self-checks: it compares the values returned by
-Oracle and IvorySQL directly.
+(or plain JSONL records with at least ``sql`` and ``family`` fields).  By
+default it keeps every generated family, including DDL, PL/SQL blocks and
+non-SELECT statements, cleans generated objects on both engines, executes the
+statements on Oracle and IvorySQL, and compares returned values/outcomes.
+``--read-only`` restores the legacy single-statement deterministic SELECT/WITH
+mode.  It is intentionally independent of SQLsmith's generated CASE
+self-checks: it compares the values returned by Oracle and IvorySQL directly.
 
 Oracle is driven through SQL*Plus's CSV markup in one batch session, while
 IvorySQL is driven through psql's CSV mode.  The Oracle connection/container
@@ -248,6 +250,139 @@ def is_candidate_sql(sql: str) -> bool:
     return True
 
 
+NONSELECT_START_RE = re.compile(
+    r"(?is)^\s*(?:create|alter|drop|insert|update|delete|merge|call|truncate|"
+    r"declare|begin|commit|rollback)\b"
+)
+
+
+def is_nonselect_candidate_sql(sql: str) -> bool:
+    """Return True for generated DDL/PLSQL/multi-statement Oracle cases.
+
+    Unlike ``is_candidate_sql`` this does not require a deterministic read-only
+    SELECT: packages, functions, anonymous blocks and DDL chains are exactly
+    the families whose IvorySQL/Oracle behavior must be compared directly.
+    """
+    s = sql.strip()
+    if not s or is_candidate_sql(s):
+        return False
+    if VOLATILE_RE.search(s) and not NONSELECT_START_RE.match(s):
+        return False
+    if NONSELECT_START_RE.match(s):
+        return True
+    # A compound statement starting with SELECT/WITH (e.g. assertion followed
+    # by setup statements) is executable as a batch too.
+    return bool(READONLY_START_RE.match(s)
+                and _has_semicolon_outside_strings(s))
+
+
+PLSQL_START_RE = re.compile(
+    r"(?is)^(?:declare|begin)\b|"
+    r"^create\s+(?:or\s+replace\s+)?"
+    r"(?:function|procedure|package(?:\s+body)?|trigger|type(?:\s+body)?)\b"
+)
+
+
+def is_plsql_start(sql: str) -> bool:
+    return bool(PLSQL_START_RE.match(sql.lstrip()))
+
+
+def _looks_like_plsql_end(sql: str) -> bool:
+    words = re.findall(r"[A-Za-z_][A-Za-z0-9_$#]*", sql)
+    if not words:
+        return False
+    if words[-1].lower() == "end":
+        return True
+    return len(words) >= 2 and words[-2].lower() == "end"
+
+
+def split_oracle_statements(sql: str) -> list[str]:
+    """Split a generated SQL batch at top-level semicolons.
+
+    This mirrors the SQL*Plus splitter validated against Oracle 21c: package
+    specs/bodies, type specs/bodies, anonymous blocks and routines stay whole
+    and are terminated with ``/`` by the Oracle script builder.
+    """
+    top_words = {
+        "select", "with", "create", "alter", "drop", "insert", "update",
+        "delete", "merge", "call", "truncate", "declare", "begin", "commit",
+        "rollback", "set", "grant", "revoke", "explain", "lock",
+    }
+    parts: list[str] = []
+    start = 0
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        c = sql[i]
+        if in_quote:
+            if c == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+        else:
+            if c == "'":
+                in_quote = True
+            elif c == ";":
+                cur = sql[start:i].strip()
+                rest = sql[i + 1:].lstrip()
+                if not cur:
+                    start = i + 1
+                    i += 1
+                    continue
+                do_split = True
+                if is_plsql_start(cur) and rest:
+                    m = re.match(r"([A-Za-z_]+)", rest)
+                    nxt = m.group(1).lower() if m else ""
+                    is_decl_head = cur.lstrip().lower().startswith("declare")
+                    is_type_spec = bool(re.match(
+                        r"^create\s+(?:or\s+replace\s+)?type\s+(?!body\b)",
+                        cur.lstrip().lower()))
+                    if is_decl_head and nxt == "begin":
+                        do_split = False
+                    elif is_type_spec:
+                        do_split = True
+                    elif nxt == "begin":
+                        do_split = False
+                    elif nxt in top_words and _looks_like_plsql_end(cur):
+                        do_split = True
+                    else:
+                        do_split = False
+                if do_split:
+                    parts.append(cur)
+                    start = i + 1
+        i += 1
+    tail = sql[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+ORACLE_CLEANUP_BLOCK = """begin
+for r in (select object_name, object_type from user_objects where object_type in ('TABLE','VIEW','SEQUENCE','PACKAGE','PACKAGE BODY','PROCEDURE','FUNCTION','TYPE','TYPE BODY','SYNONYM')) loop
+  begin execute immediate 'drop ' || case r.object_type when 'PACKAGE BODY' then 'package body' when 'TYPE BODY' then 'type body' else lower(r.object_type) end || ' ' || r.object_name || case r.object_type when 'TYPE' then ' force' else '' end; exception when others then null; end;
+end loop;
+end;"""
+
+IVORY_CLEANUP_SQL = """DO $clean$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT pkgname FROM pg_package WHERE pkgname LIKE 'sqlsmith_%' LOOP
+    EXECUTE format('DROP PACKAGE %I', r.pkgname);
+  END LOOP;
+  FOR r IN SELECT relname, relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND relname LIKE 'sqlsmith_%' LOOP
+    EXECUTE format('DROP %s IF EXISTS %I CASCADE', CASE r.relkind WHEN 'v' THEN 'VIEW' WHEN 'S' THEN 'SEQUENCE' WHEN 'r' THEN 'TABLE' ELSE 'TABLE' END, r.relname);
+  END LOOP;
+  FOR r IN SELECT typname FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=current_schema() AND typname LIKE 'sqlsmith_%' LOOP
+    EXECUTE format('DROP TYPE IF EXISTS %I CASCADE', r.typname);
+  END LOOP;
+  FOR r IN SELECT p.oid::regprocedure::text AS sig FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() AND proname LIKE 'sqlsmith_%' LOOP
+    EXECUTE format('DROP ROUTINE IF EXISTS %s CASCADE', r.sig);
+  END LOOP;
+END $clean$;"""
+
+
 def has_top_level_order_by(sql: str) -> bool:
     """Return True when the outer query has an ORDER BY clause."""
     depth = 0
@@ -344,9 +479,10 @@ def resolve_queries_file(path: str) -> Path:
     return runs[-1]
 
 
-def load_cases(paths: Sequence[str], families: set[str],
+def load_cases(paths: Sequence[str], families: Optional[set[str]],
                max_queries: int, seed: int,
-               include_builtin: bool) -> list[QueryCase]:
+               include_builtin: bool,
+               include_nonselect: bool = False) -> list[QueryCase]:
     raw: list[QueryCase] = []
     seen_sql: set[str] = set()
     for path in paths:
@@ -361,11 +497,15 @@ def load_cases(paths: Sequence[str], families: set[str],
                 except json.JSONDecodeError:
                     continue
                 family = str(rec.get("family", ""))
-                if family not in families:
+                if families is not None and family not in families:
                     continue
                 sql = _strip_trailing_semicolon(str(rec.get("sql", "")))
-                if not sql or sql in seen_sql or not is_candidate_sql(sql):
+                if not sql or sql in seen_sql:
                     continue
+                if not is_candidate_sql(sql):
+                    if not (include_nonselect
+                            and is_nonselect_candidate_sql(sql)):
+                        continue
                 seen_sql.add(sql)
                 raw.append(QueryCase(
                     index=len(raw),
@@ -481,9 +621,23 @@ def build_oracle_script(cases: Sequence[QueryCase]) -> str:
         "alter session set nls_timestamp_tz_format="
         "'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM';",
     ]
+    complex_present = any(not is_candidate_sql(c.sql) for c in cases)
     for case in cases:
         lines.append("prompt " + ORACLE_MARKER.format(case.index))
-        lines.append(_wrap_sql_for_sqlplus(case.sql) + ";")
+        if is_candidate_sql(case.sql):
+            lines.append(_wrap_sql_for_sqlplus(case.sql) + ";")
+            continue
+        # DDL/PLSQL chains are executed as one case in a clean schema so an
+        # error cannot leave objects behind and hide the next family's result.
+        lines.append(ORACLE_CLEANUP_BLOCK + "\n/")
+        for stmt in split_oracle_statements(case.sql):
+            wrapped = _wrap_sql_for_sqlplus(stmt)
+            if is_plsql_start(stmt):
+                lines.append(wrapped + ";\n/")
+            else:
+                lines.append(wrapped + ";")
+    if complex_present:
+        lines.append(ORACLE_CLEANUP_BLOCK + "\n/")
     lines.append("exit")
     return "\n".join(lines) + "\n"
 
@@ -523,9 +677,29 @@ IVORY_PREAMBLE = (
 )
 
 
+def run_ivory_cleanup(psql: str, target: str, timeout: int = 120) -> None:
+    """Drop only sqlsmith_* objects left by DDL/package diff cases."""
+    args = [
+        psql, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1",
+        "-d", target, "-c", IVORY_CLEANUP_SQL,
+    ]
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              timeout=timeout, check=False)
+        if proc.returncode != 0:
+            print("warning: IvorySQL sqlsmith_* cleanup failed: "
+                  + (proc.stderr or "").strip()[:500], file=sys.stderr)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"warning: IvorySQL cleanup failed: {exc}", file=sys.stderr)
+
+
 def run_ivory(cases: Sequence[QueryCase], psql: str, target: str,
               timeout: int = 120) -> list[ExecResult]:
     results: list[ExecResult] = []
+    has_complex = any(not is_candidate_sql(case.sql) for case in cases)
+    if has_complex:
+        run_ivory_cleanup(psql, target, timeout)
     for case in cases:
         script = IVORY_PREAMBLE + case.sql
         args = [
@@ -555,6 +729,8 @@ def run_ivory(cases: Sequence[QueryCase], psql: str, target: str,
             results.append(ExecResult(False, [], f"CSV parse error: {exc}"))
             continue
         results.append(ExecResult(True, rows, ""))
+    if has_complex:
+        run_ivory_cleanup(psql, target, timeout)
     return results
 
 
@@ -803,7 +979,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="sampling seed when --max-queries caps candidates")
     parser.add_argument("--family", default="",
                         help="comma-separated family override (default: all "
-                             "read-only Oracle families)")
+                             "generated Oracle families, including DDL/PLSQL)")
+    parser.add_argument("--read-only", action="store_true",
+                        help="only compare single-statement deterministic "
+                             "read-only SELECT/WITH queries (legacy mode)")
     parser.add_argument("--no-builtin-edge",
                         action="store_true",
                         help="skip curated builtin edge-value cases")
@@ -818,20 +997,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    families = DEFAULT_FAMILIES
+    families: Optional[set[str]] = None
     if args.family:
         families = {x.strip() for x in args.family.split(",") if x.strip()}
     include_builtin = (not args.no_builtin_edge
-                       and "builtin_edge" in families)
+                       and (families is None or "builtin_edge" in families))
     try:
         cases = load_cases(args.queries, families, args.max_queries,
-                           args.seed, include_builtin)
+                           args.seed, include_builtin,
+                           include_nonselect=not args.read_only)
     except (OSError, FileNotFoundError) as exc:
         print(f"error loading queries: {exc}", file=sys.stderr)
         return 2
     if not cases:
-        print("no matching deterministic read-only queries found",
-              file=sys.stderr)
+        print("no matching executable Oracle queries found", file=sys.stderr)
         return 2
 
     oracle_results = run_oracle(cases, args.oracle_cmd, args.timeout)
@@ -854,7 +1033,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "queries": args.queries,
             "max_queries": args.max_queries,
             "seed": args.seed,
-            "families": sorted(families),
+            "families": sorted(families) if families is not None else ["*"],
+            "include_nonselect": not args.read_only,
         },
         "counts": summary["counts"],
         "families": summary["families"],

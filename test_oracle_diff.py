@@ -97,6 +97,59 @@ class FilterAndParsingTests(unittest.TestCase):
         end = wrapped.index("'", start + 1)
         self.assertNotIn("\n", wrapped[start:end])
 
+    def test_nonselect_candidate_and_splitter(self):
+        self.assertTrue(od.is_nonselect_candidate_sql(
+            "create or replace package p as function f return number; end; "
+            "select 1 from dual"))
+        self.assertTrue(od.is_nonselect_candidate_sql(
+            "declare v number; begin v := 1; end; select 1 from dual"))
+        self.assertTrue(od.is_nonselect_candidate_sql(
+            "create table t(a int)"))
+        self.assertTrue(od.is_nonselect_candidate_sql(
+            "select 1 from dual; select 2 from dual"))
+        self.assertFalse(od.is_nonselect_candidate_sql(
+            "select sysdate from dual"))
+        self.assertFalse(od.is_nonselect_candidate_sql(
+            "select 1 from dual"))
+        self.assertTrue(od.is_candidate_sql("select 1 from dual"))
+
+        sql = ("create or replace package p as function f return number; "
+               "end; create or replace package body p as function f return "
+               "number is begin return 1; end; end; select 1 from dual")
+        parts = od.split_oracle_statements(sql)
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(parts[0].startswith("create or replace package p"))
+        self.assertIn("package body p", parts[1])
+        self.assertEqual(parts[2], "select 1 from dual")
+        self.assertTrue(od.is_plsql_start(parts[0]))
+        self.assertTrue(od.is_plsql_start(parts[1]))
+        self.assertFalse(od.is_plsql_start(parts[2]))
+
+        anon = "declare v number; begin v := 1; end; select 1 from dual"
+        parts2 = od.split_oracle_statements(anon)
+        self.assertEqual(len(parts2), 2)
+        self.assertTrue(parts2[0].startswith("declare"))
+        self.assertEqual(parts2[1], "select 1 from dual")
+
+    def test_oracle_script_complex_cleanup_and_slash(self):
+        cases = [
+            od.QueryCase(0, "oracle_pkg", 
+                         "declare v number; begin v := 1; end; "
+                         "select 1 from dual"),
+            od.QueryCase(1, "builtin_edge", "select 1 from dual"),
+        ]
+        script = od.build_oracle_script(cases)
+        self.assertIn("user_objects", script)
+        self.assertIn("declare v number; begin v := 1; end;\n/", script)
+        self.assertIn("@@@SQLSMITH_Q_0@@@", script)
+        self.assertIn("@@@SQLSMITH_Q_1@@@", script)
+        # The simple query does not get a slash terminator.
+        simple_body = script.split("@@@SQLSMITH_Q_1@@@", 1)[1]
+        self.assertIn("select 1 from dual;", simple_body)
+        self.assertNotIn("select 1 from dual;\n/", simple_body)
+        self.assertIn("pg_package", od.IVORY_CLEANUP_SQL)
+        self.assertIn("sqlsmith_%", od.IVORY_CLEANUP_SQL)
+
 
 class NormalizationTests(unittest.TestCase):
     def test_numeric_date_interval_raw(self):
@@ -201,6 +254,16 @@ class LoadingTests(unittest.TestCase):
             cases2 = od.load_cases(
                 [str(p)], od.DEFAULT_FAMILIES, 0, 1, include_builtin=False)
             self.assertEqual(len(cases2), 1)
+            cases3 = od.load_cases(
+                [str(p)], None, 0, 1, include_builtin=False,
+                include_nonselect=True)
+            self.assertEqual(len(cases3), 3)
+            self.assertIn("create table t(a int)",
+                          [c.sql for c in cases3])
+            self.assertIn("select 2 from dual", [c.sql for c in cases3])
+            # Volatile single-statement SELECTs remain excluded from diffing.
+            self.assertNotIn("select sysdate from dual",
+                             [c.sql for c in cases3])
 
     def test_resolve_latest_run_dir(self):
         with tempfile.TemporaryDirectory() as tmp:

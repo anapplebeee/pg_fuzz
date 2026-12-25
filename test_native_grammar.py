@@ -163,13 +163,15 @@ def main(argv):
     ):
         f = family_by_name[name]
         assert "oracle" in f["generators"], name
-        assert "ivorysql_oracle" not in f["generators"], name
+        assert "ivorysql_oracle" in f["generators"], name
         assert f["oracle_skip_ivory_unsupported"] is False, name
     skip_names = {f["name"] for f in families
                   if f.get("oracle_skip_ivory_unsupported")}
     assert len(skip_names) == ora["skip_ivory_unsupported_families"]
     assert skip_names <= gen_names["oracle"]
-    assert skip_names == gen_names["oracle"] & gen_names["ivorysql_oracle"]
+    assert skip_names <= gen_names["ivorysql_oracle"]
+    assert gen_names["oracle"] - gen_names["ivorysql_oracle"] == \
+        set(OFFICIAL_FAMILIES)
 
     productions = data["productions"]
     assert all("generators" in p for p in productions)

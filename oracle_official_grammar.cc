@@ -11,9 +11,15 @@
 
 #include "grammar_ext.hh"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "prod.hh"
@@ -24,173 +30,353 @@ using namespace std;
 
 namespace {
 
+long long official_int64(long long lo, long long hi)
+{
+  std::uniform_int_distribution<long long> dist(lo, hi);
+  return dist(smith::rng);
+}
+
 int official_int(int lo, int hi)
 {
-  std::uniform_int_distribution<int> dist(lo, hi);
-  return dist(smith::rng);
+  return static_cast<int>(official_int64(lo, hi));
 }
 
 string official_pick(const vector<string> &choices)
 {
-  return choices[official_int(0, static_cast<int>(choices.size()) - 1)];
+  return choices[static_cast<size_t>(official_int(0, static_cast<int>(choices.size()) - 1))];
+}
+
+bool official_chance(int num, int den)
+{
+  return official_int(1, den) <= num;
+}
+
+string official_sql_string(const string &s)
+{
+  string out = "'";
+  for (char c : s) {
+    if (c == '\'')
+      out += "''";
+    else if (c == '\n')
+      out += ' ';
+    else
+      out += c;
+  }
+  out += "'";
+  return out;
+}
+
+string official_text(int maxlen)
+{
+  static const char chars[] =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.:/";
+  int n = official_int(1, std::max(1, maxlen));
+  string out;
+  out.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i)
+    out += chars[official_int(0, static_cast<int>(sizeof(chars) - 2))];
+  return out;
+}
+
+string official_bounded_text(int maxlen)
+{
+  static const char chars[] =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+  int n = official_int(1, std::max(1, maxlen));
+  string out;
+  out.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i)
+    out += chars[official_int(0, static_cast<int>(sizeof(chars) - 2))];
+  return out;
+}
+
+long long official_number()
+{
+  switch (official_int(0, 9)) {
+  case 0: return 0;
+  case 1: return 1;
+  case 2: return -1;
+  case 3: return static_cast<long long>(std::numeric_limits<int>::max());
+  case 4: return static_cast<long long>(std::numeric_limits<int>::min());
+  case 5: return official_int64(-999, 999);
+  case 6: return official_int64(-1000000000LL, 1000000000LL);
+  case 7: return official_int64(-1000000000000LL, 1000000000000LL);
+  default: return official_int64(-100000, 100000);
+  }
+}
+
+string official_num_literal()
+{
+  long long v = official_number();
+  if (official_chance(1, 4)) {
+    int scale = official_int(1, 3);
+    long long frac = official_int64(0, 999);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%lld.%03lld", v, frac);
+    string s = buf;
+    while (static_cast<int>(s.size()) > 0 && scale >= 0 && s.back() == '0') {
+      s.pop_back();
+    }
+    if (s.back() == '.')
+      s.pop_back();
+    return s;
+  }
+  return to_string(v);
+}
+
+struct official_row {
+  long long x = 0;
+  long long y = 0;
+  long long z = 0;
+  long long g = 1;
+  string s;
+};
+
+vector<official_row> official_rows(int n)
+{
+  vector<official_row> rows;
+  rows.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    official_row r;
+    if (i > 0 && official_chance(1, 5))
+      r = rows[static_cast<size_t>(official_int(0, static_cast<int>(rows.size()) - 1))];
+    else {
+      r.x = official_number();
+      if (official_chance(1, 4))
+        r.x = official_int64(-20, 20);
+      r.y = official_int64(-1000, 1000);
+      r.z = official_int64(-1000, 1000);
+      r.g = official_int64(1, official_int(1, 4));
+      r.s = official_text(16);
+    }
+    rows.push_back(r);
+  }
+  return rows;
+}
+
+string official_rows_sql(const vector<official_row> &rows, bool with_y = true,
+                         bool with_z = false)
+{
+  ostringstream out;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (i)
+      out << " union all ";
+    out << "select " << rows[i].x << " x, " << rows[i].y << " y";
+    if (with_z)
+      out << ", " << rows[i].z << " z";
+    out << ", " << rows[i].g << " g, " << official_sql_string(rows[i].s)
+        << " s from dual";
+  }
+  (void)with_y;
+  return out.str();
 }
 
 struct official_text_stmt : prod {
   string text;
-  official_text_stmt(prod *p, struct scope *s, const string &sql) : prod(p) {
+  bool checked = false;
+  official_text_stmt(prod *p, struct scope *s, const string &sql,
+                     bool result_checked = false)
+      : prod(p) {
     scope = s;
     text = sql;
+    checked = result_checked;
   }
+  bool result_checked() const override { return checked; }
   virtual void out(ostream &out) { out << text; }
 };
 
 string official_set_operators()
 {
-  int a = official_int(-99, 99);
-  int b = official_int(-99, 99);
-  switch (official_int(0, 6)) {
-  case 0:
-    return "select " + to_string(a) + " x from dual union select " +
-           to_string(b) + " from dual order by 1";
-  case 1:
-    return "select " + to_string(a) + " x from dual union all select " +
-           to_string(b) + " from dual order by 1";
-  case 2:
-    return "select " + to_string(a) + " x from dual intersect select " +
-           to_string(a) + " from dual";
-  case 3:
-    return "select " + to_string(a) + " x from dual intersect all select " +
-           to_string(a) + " from dual";
-  case 4:
-    return "select " + to_string(a) + " x from dual except select " +
-           to_string(b) + " from dual order by 1";
-  case 5:
-    return "select " + to_string(a) + " x from dual minus select " +
-           to_string(b) + " from dual order by 1";
-  default:
-    return "select " + to_string(a) + " x from dual except all select " +
-           to_string(b) + " from dual order by 1";
-  }
+  int m = official_int(2, 4);
+  int k = official_int(2, 4);
+  vector<official_row> a = official_rows(m);
+  vector<official_row> b = official_rows(k);
+  if (official_chance(1, 2))
+    b[0] = a[static_cast<size_t>(official_int(0, m - 1))];
+  if (official_chance(1, 4) && m >= 2)
+    a[static_cast<size_t>(m - 1)] = a[0];
+  string qa =
+      "select x, s from (" + official_rows_sql(a) + ") qa";
+  string qb =
+      "select x, s from (" + official_rows_sql(b) + ") qb";
+  static const char *ops[] = {"union", "union all", "intersect",
+                              "intersect all", "except", "except all",
+                              "minus"};
+  string op = ops[official_int(0, 6)];
+  string order = official_chance(1, 2) ? " order by 1, 2" : "";
+  return qa + " " + op + " " + qb + order;
 }
 
 string official_cte_recursive()
 {
-  int n = official_int(2, 5);
-  switch (official_int(0, 3)) {
+  long long base = official_int64(-1000, 1000);
+  long long step = official_int64(1, 4);
+  int n = official_int(3, 9);
+  long long bound = base + step * n;
+  switch (official_int(0, 4)) {
   case 0:
-    return "with q(x) as (select " + to_string(n) +
-           " from dual) select x from q";
+    return "with q(a, b) as (select " + to_string(base) + " a, " +
+           official_sql_string(official_text(10)) +
+           " b from dual) select a, b from q where a <> " +
+           to_string(bound) + " order by a";
   case 1:
-    return "with q(x) as (select " + to_string(n) +
-           " from dual union all select x + 1 from q where x < " +
-           to_string(n + 2) + ") select x from q order by x";
+    return "with q(a) as (select " + to_string(base) +
+           " from dual union all select a + " + to_string(step) +
+           " from q where a < " + to_string(bound) +
+           ") select a from q order by a";
   case 2:
-    return "with t(n) as (select 1 from dual union all "
-           "select n + 1 from t where n < " + to_string(n) +
-           ") search depth first by n set ord select n, ord from t";
+    return "with t(a) as (select " + to_string(base) +
+           " from dual union all select a + " + to_string(step) +
+           " from t where a < " + to_string(bound) +
+           ") search depth first by a set ord select a, ord from t order by ord";
+  case 3:
+    return "with t(a) as (select " + to_string(base) +
+           " from dual union all select a + " + to_string(step) +
+           " from t where a < " + to_string(bound) +
+           ") search breadth first by a set ord select a, ord from t order by ord";
   default:
-    return "with t(n) as (select 1 from dual union all "
-           "select n + 1 from t where n < " + to_string(n) +
-           ") cycle n set cyc to 'Y' default 'N' select n, cyc from t";
+    return "with t(a) as (select " + to_string(base) +
+           " from dual union all select a + " + to_string(step) +
+           " from t where a < " + to_string(bound) +
+           ") cycle a set cyc to 'Y' default 'N' select a, cyc from t order by a";
   }
 }
 
 string official_hierarchical()
 {
-  int n = official_int(2, 4);
-  switch (official_int(0, 3)) {
-  case 0:
-    return "select level, dummy from dual start with 1 = 1 "
-           "connect by level <= " + to_string(n);
-  case 1:
-    return "select level, connect_by_root dummy, "
-           "connect_by_isleaf from dual start with 1 = 1 "
-           "connect by level <= " + to_string(n);
-  case 2:
-    return "select level, sys_connect_by_path(dummy, '/') from dual "
-           "start with 1 = 1 connect by nocycle level <= " + to_string(n);
-  default:
-    return "select level, dummy from dual start with 1 = 1 "
-           "connect by level <= " + to_string(n) +
-           " order siblings by dummy desc";
-  }
+  int n = official_int(2, 8);
+  vector<string> exprs = {
+      "level lv", "connect_by_root dummy rt", "connect_by_isleaf lf",
+      "sys_connect_by_path(dummy, " +
+          official_sql_string(official_pick({"/", ":", "-", "|"})) + ") path",
+      "level lv, connect_by_root dummy rt",
+      "sys_connect_by_path(to_char(level), " +
+          official_sql_string(official_pick({"/", ".", "->"})) + ") path"};
+  vector<string> tails;
+  tails.push_back("start with 1 = 1 connect by level <= " + to_string(n));
+  tails.push_back("start with 1 = 1 connect by nocycle level <= " +
+                  to_string(n));
+  tails.push_back("start with 1 = 1 connect by prior sys_guid() is not null and level <= " +
+                  to_string(n));
+  if (official_chance(1, 2))
+    tails.push_back("start with 1 = 1 connect by level <= " + to_string(n) +
+                    " order siblings by dummy desc");
+  else
+    tails.push_back("start with 1 = 1 connect by level <= " + to_string(n) +
+                    " order siblings by dummy");
+  return "select " + official_pick(exprs) + " from dual " +
+         official_pick(tails);
 }
 
 string official_grouping_sets()
 {
-  int a = official_int(1, 9);
-  switch (official_int(0, 3)) {
+  int n = official_int(3, 7);
+  vector<official_row> rows = official_rows(n);
+  for (auto &r : rows) {
+    r.x = official_int64(-10, 10);
+    r.y = official_int64(-5, 5);
+    r.z = official_int64(-1000, 1000);
+  }
+  string src = official_rows_sql(rows, true, true);
+  string base = "select x, y, z from (" + src + ") ";
+  string cols = official_pick({"x, y", "x, y, z", "y, x"});
+  switch (official_int(0, 4)) {
   case 0:
-    return "select x, y, sum(z) from (select 1 x, 2 y, " +
-           to_string(a) + " z from dual union all select 1, 2, " +
-           to_string(a + 1) + " from dual) group by rollup(x, y)";
+    return "select x, y, sum(z), count(*) from (" + src +
+           ") group by rollup(" + cols + ") order by 1, 2";
   case 1:
-    return "select x, y, sum(z) from (select 1 x, 2 y, " +
-           to_string(a) + " z from dual union all select 1, 3, " +
-           to_string(a + 1) + " from dual) group by cube(x, y)";
+    return "select x, y, sum(z), count(*) from (" + src +
+           ") group by cube(" + cols + ") order by 1, 2";
   case 2:
-    return "select x, y, sum(z) from (select 1 x, 2 y, " +
-           to_string(a) + " z from dual union all select 1, 3, " +
-           to_string(a + 1) + " from dual) group by grouping sets "
-           "((x), (y), ())";
+    return "select x, y, grouping(x), grouping(y), sum(z) from (" + src +
+           ") group by grouping sets ((x), (y), ()) order by 1, 2";
+  case 3:
+    return "select x, y, grouping(x), grouping_id(x, y), sum(z) from (" +
+           src + ") group by rollup(x, y) order by 1, 2";
   default:
-    return "select x, y, grouping(x), grouping_id(x, y), sum(z) from "
-           "(select 1 x, 2 y, " + to_string(a) + " z from dual) "
-           "group by rollup(x, y)";
+    return "select x, y, grouping_id(x, y), sum(z), count(z) from (" + src +
+           ") group by grouping sets ((x, y), (x), (y), ()) order by 1, 2";
   }
 }
 
 string official_analytic_functions()
 {
-  int a = official_int(1, 20);
-  int b = official_int(21, 40);
-  switch (official_int(0, 2)) {
-  case 0:
-    return "select x, row_number() over (order by x) rn, "
-           "rank() over (order by g) rk, dense_rank() over (order by g) dr, "
-           "ntile(2) over (order by x) nt from (select " + to_string(a) +
-           " x, 1 g from dual union all select " + to_string(b) +
-           " x, 1 g from dual union all select " + to_string(a + 1) +
-           " x, 2 g from dual) q order by x";
-  case 1:
-    return "select x, lag(x) over (order by x) lg, "
-           "lead(x) over (order by x) ld, "
-           "first_value(x) over (order by x) fv, "
-           "last_value(x) over (order by x rows between unbounded preceding "
-           "and unbounded following) lv from (select " + to_string(a) +
-           " x from dual union all select " + to_string(b) +
-           " from dual) q order by x";
-  default:
-    return "select x, sum(x) over (order by x rows between unbounded "
-           "preceding and current row) running_sum, "
-           "ratio_to_report(x) over () rtr from (select " + to_string(a) +
-           " x from dual union all select " + to_string(b) +
-           " from dual) q order by x";
+  int n = official_int(4, 8);
+  vector<official_row> rows = official_rows(n);
+  for (auto &r : rows) {
+    r.x = official_int64(-100, 100000);
+    r.g = official_int64(1, official_int(1, 3));
   }
+  string src = "(" + official_rows_sql(rows) + ")";
+  int nt = official_int(2, 5);
+  int off = official_int(1, 3);
+  long long def = official_int64(-1000, 1000);
+  vector<string> exprs = {
+      "row_number() over (partition by g order by x) rn",
+      "rank() over (partition by g order by x) rk",
+      "dense_rank() over (order by g, x) dr",
+      "ntile(" + to_string(nt) + ") over (order by x, s) nt",
+      "lag(x, " + to_string(off) + ", " + to_string(def) +
+          ") over (partition by g order by x, s) lg",
+      "lead(x, " + to_string(off) + ") over (order by x, s) ld",
+      "first_value(x) over (partition by g order by x, s) fv",
+      "last_value(x) over (partition by g order by x, s rows between "
+      "unbounded preceding and unbounded following) lv",
+      "sum(x) over (partition by g order by x, s rows between unbounded "
+      "preceding and current row) run_sum",
+      "avg(x) over (partition by g) avg_g",
+      "count(*) over (partition by g) cnt_g",
+      "ratio_to_report(x) over (partition by g) rtr",
+      "min(x) over (order by x, s rows between 1 preceding and 1 following) mn",
+      "max(x) over (order by x, s range between unbounded preceding and "
+      "current row) mx"};
+  int picks = official_int(2, 4);
+  vector<string> chosen;
+  for (int i = 0; i < picks; ++i)
+    chosen.push_back(official_pick(exprs));
+  ostringstream sel;
+  sel << "select x, y, g, s";
+  for (size_t i = 0; i < chosen.size(); ++i)
+    sel << ", " << chosen[i];
+  sel << " from " << src << " order by x, y, g, s";
+  return sel.str();
 }
 
 string official_fetch_offset()
 {
-  int a = official_int(1, 9);
-  int b = official_int(10, 19);
-  switch (official_int(0, 4)) {
+  int n = official_int(3, 8);
+  vector<official_row> rows = official_rows(n);
+  for (auto &r : rows) {
+    if (official_chance(1, 2))
+      r.x = official_int64(-5, 5);
+    else
+      r.x = official_number();
+    r.y = official_int64(-100, 100);
+  }
+  string src = "(" + official_rows_sql(rows) + ")";
+  int off = official_int(0, n - 1);
+  int cnt = official_int(1, 3);
+  string fetch_word = cnt == 1 ? "row" : "rows";
+  switch (official_int(0, 5)) {
   case 0:
-    return "select x from (select " + to_string(a) +
-           " x from dual union all select " + to_string(b) +
-           " from dual) order by x offset 0 rows fetch next 1 rows only";
+    return "select x, s from " + src + " order by x, s offset " +
+           to_string(off) + " rows fetch next " + to_string(cnt) + " " +
+           fetch_word + " only";
   case 1:
-    return "select x from (select " + to_string(a) +
-           " x from dual union all select " + to_string(b) +
-           " from dual) order by x offset 1 rows fetch next 1 rows only";
+    return "select x, s from " + src + " order by x, s fetch first " +
+           to_string(cnt) + " " + fetch_word + " only";
   case 2:
-    return "select x from (select " + to_string(a) +
-           " x from dual union all select " + to_string(b) +
-           " from dual) order by x fetch first 1 rows only";
+    return "select x, s from " + src + " order by x, s offset " +
+           to_string(off) + " row fetch next " + to_string(cnt) + " " +
+           fetch_word + " with ties";
   case 3:
-    return "select x from (select " + to_string(a) +
-           " x from dual union all select " + to_string(a) +
-           " from dual union all select " + to_string(b) +
-           " from dual) order by x fetch first 2 rows with ties";
+    return "select x, s from " + src + " order by x, s fetch first " +
+           to_string(official_int(10, 80)) +
+           " percent rows only";
+  case 4:
+    return "select x, s from " + src + " order by x, s offset " +
+           to_string(off) + " rows fetch next " + to_string(cnt) +
+           " percent rows with ties";
   default:
     return "select dummy from dual for update";
   }
@@ -198,145 +384,321 @@ string official_fetch_offset()
 
 string official_json_functions()
 {
-  int a = official_int(1, 99);
-  string tok = "j" + to_string(a);
-  switch (official_int(0, 4)) {
+  long long a = official_number();
+  string tok = official_text(12);
+  string key = official_text(8);
+  switch (official_int(0, 5)) {
   case 0:
-    return "select json_object('a' value " + to_string(a) +
-           ", 'b' value '" + tok + "') from dual";
-  case 1:
-    return "select json_array(" + to_string(a) + ", 2, '" + tok +
-           "') from dual";
+    return "select json_object(" + official_sql_string(key) + " value " +
+           to_string(a) + ", 'b' value " + official_sql_string(tok) +
+           ") from dual";
+  case 1: {
+    string arr = "json_array(" + to_string(a) + ", " +
+                 official_sql_string(tok) + ", " +
+                 to_string(official_int64(-100, 100)) + ")";
+    return "select " + arr + " from dual";
+  }
   case 2:
     return "select json_value(json_object('a' value " + to_string(a) +
            "), '$.a') from dual";
   case 3:
     return "select json_query(json_object('a' value json_array(" +
-           to_string(a) + ", 2)), '$.a') from dual";
+           to_string(a) + ", " + official_sql_string(tok) +
+           ")), '$.a') from dual";
+  case 4:
+    return "select * from json_table(" +
+           official_sql_string("{\"a\":" + to_string(a) + ",\"b\":[" +
+                               to_string(a) + "," +
+                               to_string(a + official_int(1, 9)) + "]}") +
+           ", '$' columns a number path '$.a', b varchar2(30) format json "
+           "path '$.b')";
   default:
-    return "select * from json_table('{\"a\":" + to_string(a) +
-           ",\"b\":[1,2]}', '$' columns a number path '$.a', "
-           "b varchar2(20) format json path '$.b')";
+    return "select json_value(" +
+           official_sql_string("{\"k\":\"" + tok + "\",\"n\":" +
+                               to_string(a) + "}") +
+           ", '$.k') from dual";
   }
 }
 
 string official_xmltable()
 {
-  int a = official_int(1, 99);
-  string xml = "<root><item>" + to_string(a) +
-               "</item><item>" + to_string(a + 1) +
-               "</item></root>";
-  switch (official_int(0, 1)) {
+  int n = official_int(2, 4);
+  ostringstream xml;
+  xml << "<root>";
+  for (int i = 0; i < n; ++i) {
+    xml << "<item id=\"" << official_int(1, 999) << "\">"
+        << official_int(-1000, 100000) << "</item>";
+  }
+  xml << "</root>";
+  string xlit = official_sql_string(xml.str());
+  switch (official_int(0, 2)) {
   case 0:
-    return "select * from xmltable('/root/item' passing xmltype('" + xml +
-           "') columns val number path '.')";
+    return "select * from xmltable('/root/item' passing xmltype(" + xlit +
+           ") columns val number path '.', attr varchar2(20) path '@id')";
+  case 1:
+    return "select xmlquery('/root/item/text()' passing xmltype(" + xlit +
+           ") returning content) from dual";
   default:
-    return "select xmlquery('/root/item/text()' passing xmltype('" + xml +
-           "') returning content) from dual";
+    return "select * from xmltable('/root/item[@id]' passing xmltype(" +
+           xlit + ") columns id number path '@id', val varchar2(30) path '.')";
   }
 }
 
 string official_model_clause()
 {
-  int a = official_int(1, 99);
-  switch (official_int(0, 1)) {
+  long long a = official_int64(-1000, 1000);
+  long long b = official_int64(-1000, 1000);
+  switch (official_int(0, 2)) {
   case 0:
     return "select x from dual model dimension by (1 d) "
-           "measures (cast(1 as number) x) rules (x[1] = " +
+           "measures (cast(0 as number) x) rules (x[1] = " +
            to_string(a) + ")";
+  case 1:
+    return "select x, y from dual model dimension by (1 d) "
+           "measures (cast(0 as number) x, cast(0 as number) y) "
+           "rules (x[1] = " + to_string(a) + ", y[1] = " + to_string(a) +
+           " + " + to_string(b) + ")";
   default:
     return "select x from dual model dimension by (1 d) "
-           "measures (dummy x) rules (x[1] = 'X')";
+           "measures (cast(0 as number) x) rules (x[1] = " +
+           to_string(a) + " * " + to_string(b) + " + " +
+           to_string(official_int64(-100, 100)) + ")";
   }
+}
+
+string official_unique_name(scope *s, const char *prefix)
+{
+  // stmt_uid restarts at 0 for every sqlsmith process; append a random suffix
+  // so repeated runs and differential probes do not collide with objects that
+  // earlier DDL statements left in the schema.
+  return s->stmt_uid(prefix) + "_" + to_string(official_int(100000, 999999));
 }
 
 string official_create_table(scope *s)
 {
-  string name = s->stmt_uid("sqlsmith_ora_tbl");
-  int a = official_int(1, 99);
-  switch (official_int(0, 2)) {
+  string name = official_unique_name(s, "sqlsmith_ora_tbl");
+  long long a = official_number();
+  string col = "c" + to_string(official_int(0, 999));
+  switch (official_int(0, 4)) {
   case 0:
-    return "create table " + name +
-           "(id number primary key, name varchar2(30) default 'x', "
-           "created timestamp default systimestamp, "
-           "constraint chk_" + name + " check (id >= 0))";
-  case 1:
-    return "create table " + name + " as select " + to_string(a) +
-           " id, 'x' name from dual";
+    return "create table " + name + "(id number primary key, " + col +
+           " varchar2(" + to_string(official_int(5, 100)) +
+           ") default " + official_sql_string(official_text(12)) +
+           ", created timestamp default systimestamp, constraint chk_" + name +
+           " check (id >= " + to_string(official_int(-100, 0)) + "))";
+  case 1: {
+    int n = official_int(2, 4);
+    vector<official_row> rows = official_rows(n);
+    return "create table " + name + " as select x id, " +
+           official_sql_string(official_text(10)) + " name, s val from (" +
+           official_rows_sql(rows) + ")";
+  }
+  case 2:
+    return "create global temporary table " + name + "(id number, " + col +
+           " varchar2(" + to_string(official_int(5, 80)) + ")) on commit " +
+           official_pick({"preserve rows", "delete rows"});
+  case 3: {
+    int prec = official_int(5, 19);
+    int scale = official_int(0, std::min(4, prec - 2));
+    long long max_int = 1;
+    for (int i = 0; i < prec - scale && max_int <= 9999; ++i)
+      max_int *= 10;
+    long long lim = std::min(9999LL, max_int - 1);
+    long long lo = official_int64(-lim, 0);
+    long long hi = official_int64(0, lim);
+    long long def = official_int64(lo, hi);
+    return "create table " + name + "(id number(" +
+           to_string(official_int(5, 19)) + ") primary key, " + col +
+           " number(" + to_string(prec) + ", " + to_string(scale) +
+           ") default " + to_string(def) + " check (" + col + " between " +
+           to_string(lo) + " and " + to_string(hi) +
+           "), amt number, created date default date '2024-01-01')";
+  }
   default:
-    return "create global temporary table " + name +
-           "(id number, name varchar2(30)) on commit preserve rows";
+    return "create table " + name + "(id number, " + col +
+           " varchar2(" + to_string(official_int(5, 80)) +
+           ") unique, amt number default " + to_string(a) +
+           ", constraint pk_" + name + " primary key (id))";
   }
 }
 
 string official_create_view(scope *s)
 {
-  string name = s->stmt_uid("sqlsmith_ora_vw");
-  int a = official_int(1, 99);
-  switch (official_int(0, 2)) {
+  string name = official_unique_name(s, "sqlsmith_ora_vw");
+  int n = official_int(2, 4);
+  vector<official_row> rows = official_rows(n);
+  string q = "select x, s from (" + official_rows_sql(rows) + ") order by x";
+  string force = official_pick({"", "force ", "noforce "});
+  string replace = official_pick({"create ", "create or replace "});
+  switch (official_int(0, 3)) {
   case 0:
-    return "create or replace view " + name + " as select " +
-           to_string(a) + " x from dual";
+    return replace + force + "view " + name + " as " + q;
   case 1:
-    return "create or replace view " + name +
-           " (x) as select " + to_string(a) + " from dual with read only";
+    return replace + force + "view " + name + "(vx, vs) as " + q +
+           " with read only";
+  case 2:
+    return replace + "view " + name + " as select x, s from (" +
+           official_rows_sql(rows) + ") where x > " +
+           to_string(official_int64(-100, 100)) + " with check option";
   default:
-    return "create or replace force view " + name +
-           " as select " + to_string(a) + " x from dual";
+    return replace + "force view " + name + " as select " +
+           to_string(official_number()) + " x from dual";
   }
 }
 
 string official_create_sequence(scope *s)
 {
-  string name = s->stmt_uid("sqlsmith_ora_seq");
-  int a = official_int(1, 50);
-  return "create sequence " + name + " start with " + to_string(a) +
-         " increment by 1 cache 2";
+  string name = official_unique_name(s, "sqlsmith_ora_seq");
+  long long start = official_int64(1, 200);
+  long long inc = official_int64(1, 10);
+  long long maxv = start + official_int64(1000, 1000000);
+  long long minv = official_int64(-1000, 0);
+  long long cache = official_int64(2, 20);
+  if (official_chance(1, 5))
+    inc = -inc;
+  if (inc < 0 && start > 1000)
+    start = 200;
+  string opts = " start with " + to_string(start) + " increment by " +
+                to_string(inc) + " minvalue " + to_string(minv) +
+                " maxvalue " + to_string(maxv);
+  if (official_chance(1, 2))
+    opts += " cycle";
+  else
+    opts += " nocycle";
+  if (official_chance(1, 4))
+    opts += " nocache";
+  else
+    opts += " cache " + to_string(cache);
+  if (official_chance(1, 3))
+    opts += " order";
+  return "create sequence " + name + opts;
 }
 
 string official_datatypes()
 {
-  int n = official_int(1, 99);
-  return "declare n1 number := " + to_string(n) +
-         "; n2 number(10,2) := 1.25; bf binary_float := 1.5f; "
-         "bd binary_double := 2.5d; d date := date '2024-01-31'; "
-         "ts timestamp := timestamp '2024-01-31 12:34:56.789'; "
-         "tstz timestamp with time zone := "
-         "timestamp '2024-01-31 12:34:56.789 +08:00'; "
-         "tsltz timestamp with local time zone := "
-         "timestamp '2024-01-31 12:34:56.789'; "
-         "iym interval year to month := interval '1' year; "
-         "ids interval day to second := interval '1 02:03:04' day to second; "
-         "c char(5) := 'a'; v varchar2(20) := 'abc'; "
-         "nc nchar(5) := 'a'; nv nvarchar2(20) := 'abc'; "
-         "r raw(4) := hextoraw('0102'); lr long raw; "
-         "cl clob; bl blob; rid rowid; urid urowid; xt xmltype; "
-         "flag boolean := true; pi pls_integer := 1; si simple_integer := 2; "
-         "intv integer := 3; begin null; end;";
+  long long n1 = official_number();
+  long long whole = official_int64(-99999, 99999);
+  int cents = official_int(0, 99);
+  string n2 = to_string(whole) + (whole < 0 ? "" : "") + "." +
+              (cents < 10 ? "0" : "") + to_string(cents);
+  int yy = official_int(1900, 2099);
+  int mo = official_int(1, 12);
+  int dd = official_int(1, 28);
+  char datebuf[32];
+  std::snprintf(datebuf, sizeof(datebuf), "%04d-%02d-%02d", yy, mo, dd);
+  string date = datebuf;
+  int hh = official_int(0, 23), mi = official_int(0, 59),
+      ss = official_int(0, 59);
+  ostringstream tsbuf;
+  tsbuf << date << " " << (hh < 10 ? "0" : "") << hh << ":"
+        << (mi < 10 ? "0" : "") << mi << ":" << (ss < 10 ? "0" : "") << ss
+        << ".123";
+  string ts = tsbuf.str();
+  string tz = "timestamp '" + ts + " +0" + to_string(official_int(0, 9)) +
+              ":00'";
+  string ym = to_string(official_int(1, 9)) + "-" + to_string(official_int(0, 11));
+  string ds = to_string(official_int(1, 9)) + " " +
+              (hh < 10 ? "0" : "") + to_string(hh) + ":" +
+              (mi < 10 ? "0" : "") + to_string(mi) + ":" +
+              (ss < 10 ? "0" : "") + to_string(ss);
+  string txt = official_text(12);
+  string ctxt = official_bounded_text(5);
+  string ntxt = official_bounded_text(5);
+  string rawhex = "A1B2";
+  long long pi = official_int64(-2000000000LL, 2000000000LL);
+  long long si = official_int64(0, 2000000000LL);
+  long long iv = official_int64(-1000000, 1000000);
+  ostringstream out;
+  out << "declare n1 number := " << n1 << "; n2 number(10,2) := " << n2
+      << "; bf binary_float := cast(1.5 as binary_float); "
+      << "bd binary_double := cast(2.5 as binary_double); "
+      << "d date := date '" << date << "'; ts timestamp := timestamp '"
+      << ts << "'; tstz timestamp with time zone := " << tz << "; "
+      << "tsltz timestamp with local time zone := timestamp '" << ts << "'; "
+      << "iym interval year to month := interval '" << ym
+      << "' year to month; ids interval day to second := interval '" << ds
+      << "' day to second; c char(5) := " << official_sql_string(ctxt)
+      << "; v varchar2(20) := " << official_sql_string(txt) << "; "
+      << "nc nchar(5) := " << official_sql_string(ntxt)
+      << "; nv nvarchar2(20) := " << official_sql_string(ntxt) << "; "
+      << "r raw(4) := hextoraw('" << rawhex
+      << "'); lr long raw; cl clob := to_clob(" << official_sql_string(txt)
+      << "); bl blob := to_blob(hextoraw('" << rawhex << "')); "
+      << "rid rowid; urid urowid; xt xmltype := xmltype('<a>"
+      << official_int(1, 9) << "</a>'); flag boolean := true; "
+      << "pi pls_integer := " << pi << "; si simple_integer := " << si
+      << "; intv integer := " << iv << "; begin select rowid into rid from dual; "
+      << "urid := rid; lr := hextoraw('" << rawhex << "'); "
+      << "if n1 <> " << n1 << " or n2 <> " << n2
+      << " or abs(bf - 1.5) > 0.001 or abs(bd - 2.5) > 0.001"
+      << " or d <> date '" << date << "' or ts <> timestamp '" << ts << "'"
+      << " or trim(c) <> " << official_sql_string(ctxt)
+      << " or v <> " << official_sql_string(txt)
+      << " or trim(nc) <> " << official_sql_string(ntxt)
+      << " or nv <> " << official_sql_string(ntxt)
+      << " or rawtohex(r) <> '" << rawhex << "'"
+      << " or lr is null or cl is null or bl is null"
+      << " or rid is null or urid is null or xt is null"
+      << " or not flag or pi <> " << pi << " or si <> " << si
+      << " or intv <> " << iv
+      << " or iym <> interval '" << ym << "' year to month"
+      << " or ids <> interval '" << ds << "' day to second"
+      << " or tstz is null or tsltz is null then "
+      << "raise_application_error(-20000, 'datatype check'); end if; end; "
+      << "select 1 from dual";
+  return out.str();
 }
 
 string official_merge_dml(scope *s)
 {
-  string t = s->stmt_uid("sqlsmith_ora_mrg");
-  string u = s->stmt_uid("sqlsmith_ora_src");
-  int a = official_int(1, 99);
-  string create_t = "create table " + t +
-      "(id number primary key, v varchar2(10))";
-  string create_u = "create table " + u +
-      "(id number, v varchar2(10))";
-  string insert_u = "insert into " + u + " values (" + to_string(a) +
-      ", ''new'')";
-  string merge = "merge into " + t + " d using " + u +
-      " s on (d.id = s.id) when matched then update set d.v = s.v "
-      "when not matched then insert (d.id, d.v) values (s.id, s.v)";
-  string drop_t = "drop table " + t;
-  string drop_u = "drop table " + u;
-  return "begin execute immediate '" + create_t + "'; execute immediate '" +
-      create_u + "'; execute immediate '" + insert_u + "'; execute immediate '" +
-      merge + "'; execute immediate '" + drop_t + "'; execute immediate '" +
-      drop_u + "'; exception when others then begin execute immediate '" +
-      drop_u + "'; exception when others then null; end; begin execute "
-      "immediate '" + drop_t + "'; exception when others then null; end; end;";
+  string t = official_unique_name(s, "sqlsmith_ora_mrg");
+  string u = official_unique_name(s, "sqlsmith_ora_src");
+  long long add = official_int64(-100, 100);
+  long long t1 = official_number();
+  long long t2 = official_number();
+  long long t3 = official_number();
+  long long s1 = official_number();
+  long long s2 = official_number();
+  long long s3 = official_number();
+  long long s4 = official_number();
+  long long expected_sum = (s1 + add) + t2 + (s2 + add) + (s3 + add);
+  // Target initially has ids 1 and 3.  Source contains 1 (update), 2 (insert)
+  // and 4 (insert).  id 3 remains untouched.
+  ostringstream out;
+  out << "declare cnt number; sm number; begin "
+      << "execute immediate 'create table " << t
+      << " (id number primary key, v number)'; "
+      << "execute immediate 'create table " << u
+      << " (id number, v number)'; "
+      << "execute immediate 'insert into " << t << " values (1," << t1
+      << ")'; "
+      << "execute immediate 'insert into " << t << " values (3," << t2
+      << ")'; "
+      << "execute immediate 'insert into " << u << " values (1," << s1
+      << ")'; "
+      << "execute immediate 'insert into " << u << " values (2," << s2
+      << ")'; "
+      << "execute immediate 'insert into " << u << " values (4," << s3
+      << ")'; "
+      << "execute immediate 'merge into " << t << " d using " << u
+      << " s on (d.id = s.id) when matched then update set d.v = s.v + "
+      << add << " when not matched then insert (d.id, d.v) values (s.id, s.v + "
+      << add << ")'; "
+      << "execute immediate 'select count(*), nvl(sum(v),0) from " << t
+      << "' into cnt, sm; "
+      << "if cnt <> 4 or sm <> " << expected_sum
+      << " then raise_application_error(-20001, 'merge mismatch'); end if; "
+      << "execute immediate 'drop table " << t << "'; "
+      << "execute immediate 'drop table " << u << "'; "
+      << "exception when others then "
+      << "begin execute immediate 'drop table " << u
+      << "'; exception when others then null; end; "
+      << "begin execute immediate 'drop table " << t
+      << "'; exception when others then null; end; raise; end; "
+      << "select 1 from dual";
+  (void)t3;
+  (void)s4;
+  return out.str();
 }
 
 } // namespace
@@ -435,14 +797,14 @@ vector<statement_family> oracle_official_statement_families()
       1, true, [](struct scope *) { return true; },
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<official_text_stmt>((prod *)0, s,
-                                               official_datatypes());
+                                               official_datatypes(), true);
       } },
     { "oracle_official_merge_dml", "DoStmt",
       "Oracle MERGE INTO ... USING ... WHEN MATCHED/NOT MATCHED",
       2, true, [](struct scope *) { return true; },
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<official_text_stmt>((prod *)0, s,
-                                               official_merge_dml(s));
+                                               official_merge_dml(s), true);
       } }
   };
   families.insert(families.end(), extra.begin(), extra.end());

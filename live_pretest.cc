@@ -62,6 +62,21 @@ std::string oracle_package_ddl(const std::string &schema,
            << m.restype << " is begin return x; end;";
     }
   }
+  // Fixed deterministic helpers make package calls value-checkable instead of
+  // only exercising empty "begin null; end;" procedure bodies.
+  spec << " gv integer := 7;"
+          " function f_add(x integer, y integer) return integer;"
+          " function f_mul(x integer, y integer) return integer;"
+          " function f_state_get return integer;"
+          " procedure p_state_set(i integer);";
+  body << " function f_add(x integer, y integer) return integer"
+          " is begin return x + y; end;"
+          " function f_mul(x integer, y integer) return integer"
+          " is begin return x * y; end;"
+          " function f_state_get return integer"
+          " is begin return gv; end;"
+          " procedure p_state_set(i integer)"
+          " is begin gv := i; end;";
   spec << " end;";
   body << " end;";
   return spec.str() + " " + body.str();

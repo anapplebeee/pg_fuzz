@@ -48,6 +48,18 @@ try {
   // Error classification
   require(classify_error("22012", "division by zero") == error_class::expected,
           "22 class expected");
+  require(classify_error("22012", "division by zero", true) ==
+              error_class::unexpected,
+          "strict class 22 unexpected");
+  require(classify_error("22023", "invalid hexadecimal data") ==
+              error_class::expected,
+          "default 22023 expected");
+  require(classify_error("22023", "invalid hexadecimal data", true) ==
+              error_class::unexpected,
+          "strict 22023 unexpected");
+  require(classify_error("23505", "duplicate key value violates unique constraint", true) ==
+              error_class::expected,
+          "strict 23 stays expected");
   require(classify_error("23505", "duplicate key value violates unique constraint") == error_class::expected,
           "23 class expected");
   require(classify_error("57014", "canceling statement due to statement timeout") == error_class::timeout,

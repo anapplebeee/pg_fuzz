@@ -26,7 +26,8 @@ enum class error_class {
 
 const char *class_name(error_class kind);
 error_class classify_error(const std::string &sqlstate,
-                           const std::string &message);
+                           const std::string &message,
+                           bool strict_data_exceptions = false);
 
 /// Stable fingerprint for deduplicating equivalent database errors.
 std::string error_fingerprint(const std::string &sqlstate,

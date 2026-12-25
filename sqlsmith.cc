@@ -628,8 +628,11 @@ int main(int argc, char *argv[])
           if (result.timeout) {
             rec.status = "timeout";
           } else {
+            const bool strict_oracle_data_errors =
+                rec.family.rfind("oracle_", 0) == 0;
             run_report::error_class cls =
-                run_report::classify_error(result.sqlstate, result.message);
+                run_report::classify_error(result.sqlstate, result.message,
+                                           strict_oracle_data_errors);
             switch (cls) {
             case run_report::error_class::expected:
               rec.status = "expected_error";

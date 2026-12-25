@@ -151,7 +151,8 @@ const char *class_name(error_class kind)
 }
 
 error_class classify_error(const std::string &sqlstate,
-                           const std::string &message)
+                           const std::string &message,
+                           bool strict_data_exceptions)
 {
   std::string state = sqlstate;
   std::string msg = lower(message);
@@ -162,7 +163,15 @@ error_class classify_error(const std::string &sqlstate,
 
   if (state.size() >= 2) {
     std::string cls = state.substr(0, 2);
-    if (cls == "22") return error_class::expected;      // data exception
+    if (cls == "22") {
+      // Oracle-compatible generators emit valid, type-checked expressions.
+      // A SQLSTATE class 22 error there is a semantic defect (e.g. odd-length
+      // HEXTORAW or invalid format model accepted by Oracle), not random
+      // DML noise; never silently downgrade it to expected_error.
+      if (strict_data_exceptions)
+        return error_class::unexpected;
+      return error_class::expected;                     // data exception
+    }
     if (cls == "23") return error_class::expected;      // integrity constraint
     if (cls == "54") return error_class::expected;      // program/resource limit
     if (cls == "42" && state == "42501") return error_class::environmental;

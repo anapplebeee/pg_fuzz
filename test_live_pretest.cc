@@ -157,6 +157,20 @@ try {
           "package text-argument procedure member");
   require(contains(pkg->ddl, "procedure p_txt(i varchar2) is begin null; end;"),
           "package text-argument procedure body");
+  require(contains(pkg->ddl, "function f_add(x integer, y integer) return integer;"),
+          "package multi-argument function member");
+  require(contains(pkg->ddl, "function f_add(x integer, y integer) return integer is begin return x + y; end;"),
+          "package multi-argument function body");
+  require(contains(pkg->ddl, "function f_mul(x integer, y integer) return integer;"),
+          "package multiply function member");
+  require(contains(pkg->ddl, "gv integer := 7;"),
+          "package state variable fixture");
+  require(contains(pkg->ddl, "function f_state_get return integer;"),
+          "package state getter member");
+  require(contains(pkg->ddl, "procedure p_state_set(i integer);"),
+          "package state setter member");
+  require(contains(pkg->ddl, "procedure p_state_set(i integer) is begin gv := i; end;"),
+          "package state setter body");
   std::string pkg_ddl = pkg->ddl;
 
   auto ora_drops = live_pretest::cleanup_sql(ora);

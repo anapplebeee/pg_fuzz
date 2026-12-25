@@ -68,14 +68,14 @@ IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.por
 
 三个生成器明确分离：
 - `pg`：只生成 PostgreSQL 基础语句家族。
-- `ivorysql_oracle`：生成基础 Oracle 兼容家族 + IvorySQL 6.0 接受的共享 Oracle 家族 + `ora_gram.y` 中的 `REPACK`/`WAIT`；经实机确认被 IvorySQL `ora_gram.y`/`pl_gram.y` 拒绝的家族（如 `CREATE SYNONYM`、`INSERT ALL`、集合类型/`BULK COLLECT`/`FORALL`、`EXECUTE IMMEDIATE`、`GOTO`、`MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`）不会由此生成器发出。
-- `oracle`：生成完整官方语法家族表（共享 + 官方专属）；配合 `--skip-ivory-unsupported` 时过滤到 IvorySQL 同样支持的 34 个共享家族，用于 IvorySQL 与真实 Oracle 行为差分。
+- `ivorysql_oracle`：生成基础 Oracle 兼容家族 + 全部共享 Oracle 家族 + `ora_gram.y` 中的 `REPACK`/`WAIT`；不再静默过滤 IvorySQL 暂不支持的家族（如 `CREATE SYNONYM`、`INSERT ALL`、集合类型/`BULK COLLECT`/`FORALL`、`EXECUTE IMMEDIATE`、`GOTO`、`MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`），而是把真实兼容缺口暴露为错误/结果差分证据。
+- `oracle`：生成完整官方语法家族表（共享 + 官方专属）；配合 `--skip-ivory-unsupported` 时过滤到 IvorySQL 同样支持的 35 个共享家族，用于 IvorySQL 与真实 Oracle 行为差分。
 
 共享 Oracle 家族覆盖 package 规范/包体（含重载、包变量、初始化块、包内 RECORD、成员过程）、`ALTER PACKAGE`、对象类型体、package 调用、匿名块/PL/iSQL 控制流/游标/异常/记录/`%TYPE`/`%ROWTYPE`、独立函数与过程、`(+)` 外连接、12 个内置 package 的安全 API 矩阵（`DBMS_LOCK`、`DBMS_OUTPUT`、`DBMS_RANDOM`、`DBMS_SCHEDULER`、`DBMS_SESSION`、`DBMS_TRANSACTION`、`DBMS_UTILITY`、`UTL_ENCODE`、`UTL_FILE`、`UTL_MATCH`、`UTL_RAW`、`UTL_URL`）、Oracle 内置函数/类型矩阵以及高风险路径家族。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的声明，使已加载 package 可被调用。显式使用 `--generator=oracle` 且不加跳过参数在 IvorySQL 上运行时，不支持的语法会以分类错误/证据形式暴露。
 
-Oracle 生成器内置边缘输入与结构多样性：数值字面量覆盖 0、正负值、int32/int64 边界、高精度和科学计数法；字符串覆盖空串/空格/引号/`%_`/中文/emoji/长串；日期/时间戳边界值覆盖 0001 到 9999 年及闰日。`oracle_select` 与 `oracle_vary_select` 将 `from dual` 查询变化为派生表、CTE、`ROWNUM` 过滤和 `UNION ALL`；`oracle_structured_query` 将随机 CTE 行集与 1–4 层谓词、`IN`/`EXISTS` 子查询、`DISTINCT`、排序/`FETCH`/`OFFSET`、窗口 `DENSE_RANK` 过滤、集合操作及嵌套派生表组合。`oracle_expr_selfcheck` 与 `oracle_structured_query` 在 C++ 中独立计算期望值并嵌入 `CASE WHEN ... THEN 1 ELSE 0 END` 自校验，由执行器核验返回值。
+Oracle 生成器按类型连续随机生成参数并按语法递归组合表达式/查询/结构，而非固定模板或固定范围：数值/字符串/日期/时间戳/RAW 参数按类型随机取值并覆盖边界值、失败输入和组合场景（0、正负值、int32/int64 边界、高精度/科学计数法、空串/空格/引号/`%_`/中文/emoji/长串、0001–9999 年及闰日等）。`oracle_select` 与 `oracle_vary_select` 将 `from dual` 查询变化为派生表、CTE、`ROWNUM` 过滤和 `UNION ALL`；`oracle_structured_query` 将随机 CTE 行集与 1–4 层谓词、`IN`/`EXISTS` 子查询、`DISTINCT`、排序/`FETCH`/`OFFSET`、窗口 `DENSE_RANK` 过滤、集合操作及嵌套派生表组合。函数/package/语法家族都带结果校验：`oracle_expr_selfcheck`、`oracle_structured_query` 及各家族在 C++ 中独立计算期望值并嵌入 `CASE WHEN ... THEN 1 ELSE 0 END` 自校验，由执行器核验返回值，而不是只判断是否抛非预期错误。
 
-`oracle_diff.py` 通过 SQL*Plus CSV 批量输出将确定性只读 Oracle 生成查询（以及 18 条内置边界值用例）在真实 Oracle 上执行，并通过 `psql` 对比 IvorySQL 返回值：
+`oracle_diff.py` 默认加载全部生成家族，支持在真实 Oracle 与 IvorySQL 上对比确定性只读查询以及 DDL、PL/SQL、非 SELECT 多语句（双端清理生成对象），并包含 18 条内置边界值用例；`--read-only` 保留原来的只读 SELECT/WITH 模式，`--family` 可按家族过滤：
 
 ```sh
 python3 oracle_diff.py --queries <evidence-run-dir> \
@@ -88,8 +88,8 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 `--grammar-coverage` 输出按生成器分列的 grammar-v3 JSON，而不是合并口径：
 - `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行 120，4 个 `syntax_only` 家族）。
 - `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行 125），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
-- `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（67 个，其中 14 个 `oracle_official_*` 新增家族、34 个可用 `--skip-ivory-unsupported` 的共享家族）和 feature 分布，不冒充语法分母。
-合并视图共 205 个家族记录，每个都带 `generators` 归属。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
+- `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（68 个，其中 14 个 `oracle_official_*` 新增家族、35 个可用 `--skip-ivory-unsupported` 的共享家族）和 feature 分布，不冒充语法分母。
+合并视图共 206 个家族记录，每个都带 `generators` 归属。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
 
 嵌套子查询由 `query_depth` 控制：标量子查询、EXISTS/IN/ANY/SOME/ALL 子链接、FROM 派生表、LATERAL 与 CTE 递归到配置深度后回退到非子查询分支。
 

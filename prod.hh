@@ -39,6 +39,12 @@ struct prod {
   /// Visitor pattern for walking the AST.  Make sure you visit all
   /// child production when deriving classes.
   virtual void accept(prod_visitor *v) { v->visit(this); }
+  /// Optional result oracle.  When true, the emitted SQL must return exactly
+  /// one row and one integer column equal to 1 when the engine's computed
+  /// result matches the generator's independent expectation, and 0 (or NULL)
+  /// otherwise.  The runner validates the returned value, not just whether
+  /// the statement raised an error.
+  virtual bool result_checked() const { return false; }
   /// Report a "failed to generate" error.
   virtual void fail(const char *reason);
   /// Increase the retry count and throw an exception when retry_limit

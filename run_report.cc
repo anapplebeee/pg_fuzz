@@ -254,6 +254,7 @@ void reporter::begin(const run_config &config)
   records_ = executed_ = ok_ = expected_errors_ = environmental_errors_ = 0;
   unexpected_errors_ = timeouts_ = skipped_ = broken_connections_ = 0;
   generation_failures_ = total_rows_ = rows_known_ = 0;
+  result_checked_ = result_mismatches_ = 0;
   total_elapsed_ms_ = 0;
   families_.clear();
   errors_.clear();
@@ -312,6 +313,12 @@ void reporter::query(const query_record &record)
                  << ", \"elapsed_ms\": " << std::fixed << std::setprecision(3)
                  << record.elapsed_ms
                  << ", \"executed\": " << (record.executed ? "true" : "false")
+                 << ", \"result_checked\": "
+                 << (record.result_checked ? "true" : "false")
+                 << ", \"result_digest\": "
+                 << json_escape(record.result_digest)
+                 << ", \"result_preview\": "
+                 << json_escape(record.result_preview)
                  << ", \"sql\": " << json_escape(record.sql) << "}\n";
     queries_out_.flush();
   }
@@ -328,6 +335,10 @@ void reporter::query(const query_record &record)
   total_elapsed_ms_ += record.elapsed_ms;
   sql_seen_[record.sql] = true;
 
+  if (record.result_checked) {
+    ++result_checked_;
+    ++fc.result_checked;
+  }
   if (record.status == "ok") {
     ++ok_;
     ++fc.ok;
@@ -343,6 +354,11 @@ void reporter::query(const query_record &record)
   } else if (record.status == "skipped") {
     ++skipped_;
     ++fc.skipped;
+  } else if (record.status == "result_mismatch") {
+    ++unexpected_errors_;
+    ++result_mismatches_;
+    ++fc.unexpected_errors;
+    ++fc.result_mismatches;
   } else {
     ++unexpected_errors_;
     ++fc.unexpected_errors;
@@ -356,9 +372,10 @@ void reporter::query(const query_record &record)
       g.sqlstate = record.sqlstate;
       g.normalized_message = normalize_message(record.message);
       g.classification = record.status == "timeout" ? "timeout"
+          : (record.status == "result_mismatch" ? "result_mismatch"
           : (record.status == "unexpected_error" ? "unexpected"
              : (record.status == "environmental_error" ? "environmental"
-                : "expected"));
+                : "expected")));
       g.example_family = record.family;
       g.example_sql = record.sql;
       g.example_elapsed_ms = record.elapsed_ms;
@@ -430,6 +447,8 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << ", \"skipped\": " << skipped_
       << ", \"broken_connections\": " << broken_connections_
       << ", \"generation_failures\": " << generation_failures_
+      << ", \"result_checked\": " << result_checked_
+      << ", \"result_mismatches\": " << result_mismatches_
       << ", \"unique_sql\": " << sql_seen_.size()
       << ", \"unique_errors\": " << errors_.size()
       << ", \"avg_elapsed_ms\": "
@@ -450,6 +469,8 @@ std::string reporter::summary_json(const std::string &extra_members) const
         << ", \"environmental_errors\": " << f.environmental_errors
         << ", \"unexpected_errors\": " << f.unexpected_errors
         << ", \"timeouts\": " << f.timeouts
+        << ", \"result_checked\": " << f.result_checked
+        << ", \"result_mismatches\": " << f.result_mismatches
         << ", \"skipped\": " << f.skipped << "}"
         << (++fi == families_.size() ? "\n" : ",\n");
   }

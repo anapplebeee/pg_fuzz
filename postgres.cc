@@ -2,7 +2,10 @@
 #include "config.h"
 #include "package_meta.hh"
 #include <cctype>
+#include <cstdint>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 #ifndef HAVE_BOOST_REGEX
 #include <regex>
@@ -17,6 +20,71 @@ using namespace std;
 
 static regex e_timeout("ERROR:  canceling statement due to statement timeout(\n|.)*");
 static regex e_syntax("ERROR:  syntax error at or near(\n|.)*");
+
+namespace {
+
+std::string fnv_hex(const std::string &bytes)
+{
+  std::uint64_t h = 1469598103934665603ULL;
+  for (unsigned char c : bytes) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  std::ostringstream out;
+  out << std::hex << std::setfill('0') << std::setw(16) << h;
+  return out.str();
+}
+
+std::string truncate_text(const std::string &text, size_t limit = 512)
+{
+  if (text.size() <= limit)
+    return text;
+  return text.substr(0, limit) + "...";
+}
+
+/// Capture a deterministic, boundary-sensitive digest of all returned cells
+/// plus the first row/scalar for diagnostics.  The digest encodes nulls and
+/// length-prefixes each value so "a|b" and "a","b" cannot collide.
+void capture_result(PGresult *res, dut_exec_result &out)
+{
+  int nrows = PQntuples(res);
+  int ncols = PQnfields(res);
+  out.has_result_set = true;
+  out.columns = ncols;
+  out.rows = nrows;
+  std::ostringstream canonical;
+  canonical << "R" << nrows << "C" << ncols << ";";
+  std::ostringstream first;
+  for (int r = 0; r < nrows; ++r) {
+    for (int c = 0; c < ncols; ++c) {
+      bool is_null = PQgetisnull(res, r, c) != 0;
+      std::string value = is_null ? "" : std::string(PQgetvalue(res, r, c),
+                                                      PQgetlength(res, r, c));
+      if (is_null) {
+        canonical << "N;";
+      } else {
+        canonical << "V" << value.size() << ":" << value << ";";
+      }
+      if (r == 0) {
+        if (c)
+          first << "|";
+        first << (is_null ? "NULL" : value);
+      }
+      if (r == 0 && c == 0) {
+        out.scalar_is_null = is_null;
+        out.scalar_value = is_null ? "" : value;
+      }
+    }
+  }
+  if (nrows == 0 || ncols == 0) {
+    out.scalar_is_null = true;
+    out.scalar_value.clear();
+  }
+  out.first_row = truncate_text(first.str());
+  out.digest = fnv_hex(canonical.str());
+}
+
+} // namespace
 
 bool pg_type::consistent(sqltype *rvalue)
 {
@@ -799,7 +867,8 @@ void dut_libpq::set_statement_timeout_ms(long ms)
     command("set statement_timeout to '" + std::to_string(ms) + "ms'");
 }
 
-void dut_libpq::command(const std::string &stmt, long *rows)
+void dut_libpq::command(const std::string &stmt, long *rows,
+                        dut_exec_result *capture)
 {
     if (!conn)
 	connect(conninfo_);
@@ -896,11 +965,14 @@ void dut_libpq::command(const std::string &stmt, long *rows)
     case PGRES_TUPLES_OK:
     case PGRES_SINGLE_TUPLE:
     case PGRES_COMMAND_OK:
-	if (rows) {
-	    if (PQresultStatus(res) == PGRES_TUPLES_OK ||
-		PQresultStatus(res) == PGRES_SINGLE_TUPLE) {
+	if (PQresultStatus(res) == PGRES_TUPLES_OK ||
+	    PQresultStatus(res) == PGRES_SINGLE_TUPLE) {
+	    if (capture)
+		capture_result(res, *capture);
+	    if (rows)
 		*rows = PQntuples(res);
-	    } else {
+	} else {
+	    if (rows) {
 		const char *tuples = PQcmdTuples(res);
 		*rows = (tuples && *tuples) ? strtol(tuples, 0, 10) : 0;
 	    }
@@ -937,17 +1009,17 @@ dut_exec_result dut_libpq::execute(const std::string &stmt,
 		size_t sep = stmt.find("; drop database ");
 		if (sep != std::string::npos) {
 		    command(stmt.substr(0, sep));
-		    command(stmt.substr(sep + 2));
+		    command(stmt.substr(sep + 2), &out.rows, &out);
 		} else {
-		    command(stmt, &out.rows);
+		    command(stmt, &out.rows, &out);
 		}
 	    } else {
-		command(stmt, &out.rows);
+		command(stmt, &out.rows, &out);
 	    }
 	} else {
 	    command("ROLLBACK;");
 	    command("BEGIN;");
-	    command(stmt, &out.rows);
+	    command(stmt, &out.rows, &out);
 	    command("ROLLBACK;");
 	}
     } catch (const dut::failure &e) {

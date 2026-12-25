@@ -145,16 +145,43 @@ try {
   skipped.status = "skipped";
   skipped.executed = false;
   rep.query(skipped);
+  query_record checked_ok;
+  checked_ok.index = 6;
+  checked_ok.family = "select_query";
+  checked_ok.sql = "select 1 from dual";
+  checked_ok.status = "ok";
+  checked_ok.rows = 1;
+  checked_ok.result_checked = true;
+  checked_ok.result_digest = "0123456789abcdef";
+  checked_ok.result_preview = "1";
+  rep.query(checked_ok);
+  query_record mismatch;
+  mismatch.index = 7;
+  mismatch.family = "oracle_expr_selfcheck";
+  mismatch.sql = "select 0 from dual";
+  mismatch.status = "result_mismatch";
+  mismatch.rows = 1;
+  mismatch.result_checked = true;
+  mismatch.result_digest = "fedcba9876543210";
+  mismatch.result_preview = "0";
+  mismatch.message = "self-check expected one row with value 1, got rows=1 first_row=[0]";
+  rep.query(mismatch);
   rep.verify_case("expr_arithmetic", true, "passed");
   rep.verify_case("subquery_depth", false, "mismatch");
   std::string summary = rep.finish("\"post_test\": {\"cleanup_ok\": true}");
-  require(rep.generated() == 5, "reporter generated count");
-  require(rep.count("ok") == 1, "reporter ok count");
-  require(rep.unexpected() == 2, "reporter unexpected count");
-  require(rep.unique_errors() == 2, "reporter unique error dedup");
+  require(rep.generated() == 7, "reporter generated count");
+  require(rep.count("ok") == 2, "reporter ok count");
+  require(rep.unexpected() == 3, "reporter unexpected count");
+  require(rep.unique_errors() == 3, "reporter unique error dedup");
+  require(rep.result_checked() == 2, "reporter result checked count");
+  require(rep.result_mismatches() == 1, "reporter result mismatch count");
   require(rep.exit_code() == 1, "fail-on-unexpected exit code");
-  require(contains(summary, "\"unexpected_errors\": 2"), "summary unexpected");
-  require(contains(summary, "\"unique_errors\": 2"), "summary unique errors");
+  require(contains(summary, "\"unexpected_errors\": 3"), "summary unexpected");
+  require(contains(summary, "\"unique_errors\": 3"), "summary unique errors");
+  require(contains(summary, "\"result_checked\": 2"), "summary result checked");
+  require(contains(summary, "\"result_mismatches\": 1"), "summary result mismatches");
+  require(contains(summary, "\"classification\": \"result_mismatch\""),
+          "result mismatch classification");
   require(contains(summary, "\"passed\": 1"), "verification summary");
   require(contains(summary, "post_test"), "extra members preserved");
   require(!contains(summary, "secret"), "target redacted in summary");
@@ -171,9 +198,15 @@ try {
   for (char c : qlines)
     if (c == '\n')
       ++newlines;
-  require(newlines == 5, "queries.jsonl has one line per record including skipped");
+  require(newlines == 7, "queries.jsonl has one line per record including skipped");
   require(contains(qlines, "\"executed\": false"),
           "skipped record retained in queries.jsonl");
+  require(contains(qlines, "\"result_checked\": true"),
+          "result_checked serialized in queries.jsonl");
+  require(contains(qlines, "\"result_digest\": \"0123456789abcdef\""),
+          "result digest serialized in queries.jsonl");
+  require(contains(qlines, "\"result_preview\": \"0\""),
+          "result preview serialized in queries.jsonl");
 
   // Minimizer tokenizer and delta debugging
   std::vector<std::string> toks = sql_minimizer::tokenize(

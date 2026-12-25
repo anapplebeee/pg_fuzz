@@ -43,6 +43,9 @@ struct query_record {
   long rows = -1;
   double elapsed_ms = 0;
   bool executed = true;
+  bool result_checked = false;
+  std::string result_digest;
+  std::string result_preview;
 };
 
 struct error_group {
@@ -64,6 +67,8 @@ struct family_count {
   long unexpected_errors = 0;
   long timeouts = 0;
   long skipped = 0;
+  long result_checked = 0;
+  long result_mismatches = 0;
 };
 
 struct run_config {
@@ -110,6 +115,8 @@ public:
   long count(const std::string &status) const;
   long generated() const { return records_; }
   long unexpected() const { return unexpected_errors_; }
+  long result_checked() const { return result_checked_; }
+  long result_mismatches() const { return result_mismatches_; }
   void note_broken_connection() { ++broken_connections_; }
   void note_generation_failure() { ++generation_failures_; }
   long unique_sql() const { return sql_seen_.size(); }
@@ -151,6 +158,8 @@ private:
   long skipped_ = 0;
   long broken_connections_ = 0;
   long generation_failures_ = 0;
+  long result_checked_ = 0;
+  long result_mismatches_ = 0;
   long total_rows_ = 0;
   long rows_known_ = 0;
   double total_elapsed_ms_ = 0;

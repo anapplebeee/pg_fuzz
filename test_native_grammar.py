@@ -4,6 +4,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 
 def main(argv):
@@ -49,7 +50,16 @@ def main(argv):
         "oracle_pct_type",
         "oracle_record_type", "oracle_exception_block",
         "oracle_plsql_control", "oracle_outer_join",
-        "oracle_package_state",
+        "oracle_package_state", "oracle_expr_selfcheck",
+        "oracle_structured_query", "oracle_connect_by", "oracle_minus",
+        "oracle_create_synonym", "oracle_insert_all", "oracle_bulk_collect",
+        "oracle_forall", "oracle_varray", "oracle_nested_table",
+        "oracle_execute_immediate", "oracle_goto", "oracle_autonomous_tx",
+        "oracle_raise_exception_using", "oracle_predefined_exceptions",
+        "oracle_raise_application_error", "oracle_object_constructor",
+        "oracle_dbms_transaction_savepoint", "oracle_pivot",
+        "oracle_keep_dense_rank", "oracle_xmlagg_getclobval",
+        "oracle_utl_raw_cast_varchar2",
         "transaction_savepoint", "declare_cursor",
         "fetch_cursor", "close_portal", "execute_prepared", "rename",
         "alter_domain", "alter_enum", "alter_composite_type",
@@ -169,6 +179,30 @@ def main(argv):
         delta = expected_deltas[name]
         assert (expected_keywords[before][0] + delta["added"] - delta["removed"]
                 == expected_keywords[after][0]), name
+
+    # Regression: Oracle SQL built-ins such as TO_CHAR/REGEXP_SUBSTR cannot be
+    # schema-qualified with SYS, while SYS packages (UTL_RAW/UTL_MATCH/UTL_ENCODE)
+    # can. Timezone conversions must avoid timestamp year 9999 overflow.
+    oracle_src = Path(__file__).with_name("oracle_grammar.cc").read_text(
+        encoding="utf-8")
+    sys_start = oracle_src.index("struct oracle_sys_function_matrix_stmt")
+    sys_end = oracle_src.index("struct oracle_func_sys_extra_stmt", sys_start)
+    sys_block = oracle_src[sys_start:sys_end]
+    for banned in ("sys.to_char", "sys.to_number", "sys.to_date",
+                   "sys.to_timestamp", "sys.trunc", "sys.next_day",
+                   "sys.new_time", "sys.from_tz", "sys.regexp_",
+                   "sys.to_yminterval", "sys.numtoyminterval",
+                   "sys.to_dsinterval", "sys.numtodsinterval"):
+        assert banned not in sys_block, banned
+    for required in ("sys.utl_raw", "sys.utl_match", "sys.utl_encode"):
+        assert required in sys_block, required
+    dt_start = oracle_src.index("struct oracle_func_datetime_tz_stmt")
+    dt_end = oracle_src.index("struct oracle_func_regexp_conditional_stmt",
+                              dt_start)
+    dt_block = oracle_src[dt_start:dt_end]
+    assert "new_time(timestamp '\" + sfts" in dt_block
+    assert "from_tz(timestamp '\" + sfts" in dt_block
+    assert "sys_extract_utc(to_timestamp_tz('\" + sfts" in dt_block
 
     print("native grammar coverage OK: families=%d live=%d pg=%d/%d (live %d) ivory=%d/%d (live %d) oracle=%d/%d (live %d) keywords=%d/%d/%d (coverage NOT_MEASURED)" % (
         len(families),

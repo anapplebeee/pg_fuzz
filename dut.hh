@@ -61,6 +61,16 @@ struct dut_exec_result {
   std::string message;
   long rows = -1;
   double elapsed_ms = 0;
+  /// Result-value capture for value verification (libpq driver).  digest is
+  /// an order- and boundary-sensitive 64-bit hash of every returned cell;
+  /// scalar_value/first_row keep enough text to diagnose self-check mismatches
+  /// and differential comparison without retaining unbounded result sets.
+  bool has_result_set = false;
+  long columns = -1;
+  bool scalar_is_null = true;
+  std::string scalar_value;
+  std::string first_row;
+  std::string digest;
 };
 
 struct dut_base {

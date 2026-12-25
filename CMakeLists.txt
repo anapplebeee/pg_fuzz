@@ -128,5 +128,7 @@ if (BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/test_query_depth.py" "$<TARGET_FILE:sqlsmith>")
         add_test(NAME live_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_live_cli.py" "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME oracle_diff_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_oracle_diff.py")
     endif ()
 endif ()

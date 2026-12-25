@@ -310,6 +310,54 @@ void test_table_lifecycle(connection &db, std::uint64_t seed, report &rep)
   db.exec("drop table if exists " + table + " cascade", &err, &state);
 }
 
+void test_oracle_result_cases(connection &db, report &rep)
+{
+  expect_scalar(db, "oracle_result_nvl_edge",
+                "select nvl(cast(null as integer), -2147483648) from dual",
+                "-2147483648", rep);
+  expect_scalar(db, "oracle_result_decode_null",
+                "select decode(null, 0, 'a', 'z') from dual", "z", rep);
+  expect_row(db, "oracle_result_add_months_month_end",
+             "select to_char(add_months(date '2024-02-29', 1), 'YYYY-MM-DD'),"
+             " to_char(add_months(date '2024-01-31', 1), 'YYYY-MM-DD')"
+             " from dual",
+             {"2024-03-31", "2024-02-29"}, rep);
+  expect_row(db, "oracle_result_regexp",
+             "select regexp_replace('abc123', '[0-9]', 'X'),"
+             " regexp_count('abc123', '[0-9]'),"
+             " regexp_substr('mail42', '[0-9]+'),"
+             " regexp_instr('mail42', '[0-9]+') from dual",
+             {"abcXXX", "3", "42", "5"}, rep);
+  expect_scalar(db, "oracle_result_raw_utf8_length",
+                "select length(utl_raw.cast_to_raw('中文测试')) from dual",
+                "12", rep);
+  expect_scalar(db, "oracle_result_url_escape_default",
+                "select utl_url.escape('http://x y/z?a=b&c=d') from dual",
+                "http://x%20y/z?a=b&c=d", rep);
+  expect_scalar(db, "oracle_result_edit_distance_utf8",
+                "select utl_match.edit_distance('中文测试', 'abc') from dual",
+                "12", rep);
+  expect_row(db, "oracle_result_byte_functions",
+             "select instrb('中文abc', 'a'), substrb('中文abc', 7, 3)"
+             " from dual",
+             {"7", "abc"}, rep);
+  expect_scalar(db, "oracle_result_yminterval",
+                "select to_yminterval('1-2') from dual",
+                "+000000001-02", rep);
+  expect_scalar(db, "oracle_result_structured_selfcheck",
+                "with q(x, y, s, g) as ("
+                "select -2147483648, 7, 'alpha', 1 from dual union all "
+                "select 2147483647, -42, 'beta', 2 from dual union all "
+                "select 0, 7, 'alpha', 1 from dual), "
+                "p as (select x, y, s, g from q where x >= 0) "
+                "select case when (select count(*) from p) = 2 and "
+                "(select min(x) from p) = 0 and "
+                "(select listagg(s, ',') within group "
+                "(order by s, x, y, g) from p) = 'alpha,beta' "
+                "then 1 else 0 end from dual",
+                "1", rep);
+}
+
 void test_error_semantics_case(connection &db, bool oracle, report &rep)
 {
   std::string err, state;
@@ -398,6 +446,8 @@ report run(const std::string &conninfo, std::uint64_t seed, bool oracle_mode,
   test_subquery_cases(db, seed, oracle_mode, rep);
   test_table_lifecycle(db, seed, rep);
   test_error_semantics_case(db, oracle_mode, rep);
+  if (oracle_mode)
+    test_oracle_result_cases(db, rep);
   test_pre_test_calls(db, pretest, oracle_mode, rep);
   return rep;
 }

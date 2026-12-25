@@ -71,7 +71,8 @@ struct dut_libpq : dut_base {
      virtual void test(const std::string &stmt);
      virtual dut_exec_result execute(const std::string &stmt,
                                      bool autocommit_hint = false);
-     void command(const std::string &stmt, long *rows = 0);
+     void command(const std::string &stmt, long *rows = 0,
+                  dut_exec_result *capture = 0);
      void connect(std::string &conninfo);
      void set_statement_timeout_ms(long ms);
      dut_libpq(std::string conninfo);

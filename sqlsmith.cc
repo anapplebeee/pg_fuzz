@@ -508,6 +508,7 @@ int main(int argc, char *argv[])
           rec.sql = sql.str();
           rec.status = "skipped";
           rec.executed = false;
+          rec.result_checked = gen->result_checked();
           reporter.query(rec);
 
           if (max_queries >= 0 && queries_generated >= max_queries) {
@@ -561,11 +562,38 @@ int main(int argc, char *argv[])
         rec.elapsed_ms = result.elapsed_ms;
         rec.sqlstate = result.sqlstate;
         rec.message = result.message;
+        rec.result_checked = gen->result_checked();
+        rec.result_digest = result.digest;
+        rec.result_preview = result.first_row;
 
         if (result.ok) {
-          rec.status = "ok";
-          for (auto l : loggers)
-            l->executed(*gen);
+          if (rec.result_checked &&
+              (result.rows != 1 || result.scalar_is_null ||
+               result.scalar_value != "1")) {
+            rec.status = "result_mismatch";
+            std::ostringstream detail;
+            detail << "self-check expected one row with value 1, got rows="
+                   << result.rows << " first_row=[" << result.first_row
+                   << "]";
+            rec.message = detail.str();
+            if (getenv("SQLSMITH_PRINT_ERROR_QUERY") ||
+                options.count("verbose")) {
+              cerr << "\n--- RESULT MISMATCH ---\n" << sql_text
+                   << "\n--- " << rec.message << "\n";
+            }
+            dut::failure failure_to_log(rec.message, "RESULT_MISMATCH");
+            for (auto l : loggers)
+              try {
+                l->error(*gen, failure_to_log);
+              } catch (runtime_error &e) {
+                cerr << endl << "log failed: " << typeid(*l).name() << ": "
+                     << e.what() << endl;
+              }
+          } else {
+            rec.status = "ok";
+            for (auto l : loggers)
+              l->executed(*gen);
+          }
         } else {
           if (result.broken)
             reporter.note_broken_connection();

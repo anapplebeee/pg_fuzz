@@ -2,7 +2,6 @@
 #include "ivory_oracle.hh"
 #include "schema.hh"
 
-#include <cstdlib>
 #include <initializer_list>
 
 namespace {
@@ -71,14 +70,6 @@ std::string grammar_generator::type_load_query() const
          "else format('%I.%I', typnamespace::regnamespace, typname) end, "
          "oid, typdelim, typrelid, typelem, typarray, typtype "
          "from pg_type ";
-}
-
-std::shared_ptr<grammar_generator> make_grammar_generator()
-{
-  const char *ivory_oracle_env = getenv("SQLSMITH_IVORYSQL_ORACLE");
-  if (ivory_oracle_env && *ivory_oracle_env && *ivory_oracle_env != '0')
-    return make_oracle_grammar_generator();
-  return std::make_shared<pg_generator>();
 }
 
 std::shared_ptr<grammar_generator> make_oracle_grammar_generator()

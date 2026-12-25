@@ -30,7 +30,6 @@ struct ivory_oracle_generator : pg_generator {
 
   std::string type_load_query() const override;
   std::string routine_filter_sql() const override;
-  std::string session_setup_sql() const override;
   std::string sequence_restart_clause() const override {
     return "restart start with 5";
   }

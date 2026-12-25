@@ -43,6 +43,15 @@ def main(argv):
         "alter_function", "drop_function", "drop_aggregate", "create_rule",
         "alter_policy", "alter_statistics", "alter_owner",
         "alter_object_schema", "alter_default_privileges",
+        "create_role", "create_user", "create_group", "alter_role",
+        "alter_role_set", "alter_group", "drop_role", "grant_role",
+        "revoke_role", "reassign_owned", "alter_collation", "create_cast",
+        "drop_cast", "create_opfamily", "alter_opfamily", "drop_opfamily",
+        "create_opclass", "drop_opclass", "alter_operator", "remove_oper",
+        "create_plang", "create_event_trig", "alter_event_trig",
+        "create_publication", "alter_publication", "create_am",
+        "alter_object_depends", "alter_tsdictionary", "alter_tsconfiguration",
+        "create_conversion",
     ):
         assert required in names, required
     assert all(f["weight"] > 0 for f in families)

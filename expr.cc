@@ -560,9 +560,9 @@ void atomic_subselect::out(std::ostream &out)
   out << "(select ";
 
   if (agg)
-    out << agg->ident() << "(" << col->name << ")";
+    out << agg->ident() << "(" << column_reference_name(this, col->name) << ")";
   else
-    out << col->name;
+    out << column_reference_name(this, col->name);
   
   out << " from " << tab->ident();
 

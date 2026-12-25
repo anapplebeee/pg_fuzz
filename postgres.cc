@@ -107,10 +107,6 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 
   pqxx::work w(c);
   generator = std::make_shared<pg_generator>();
-  auto requested_generator = make_grammar_generator();
-  string session_setup = requested_generator->session_setup_sql();
-  if (!session_setup.empty())
-    w.exec(session_setup);
   pqxx::result r = w.exec("select version()");
   version = r[0][0].as<string>();
 
@@ -335,6 +331,15 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 	     "and proname not in ('set_config', 'current_setting', 'ts_headline', "
 	     "'to_ascii', 'char', 'pg_database_size', 'pg_reload_conf', 'pg_rotate_logfile', "
 	     "'pg_terminate_backend', 'pg_cancel_backend', 'pg_sleep', "
+	     "'pg_backup_start', 'pg_backup_stop', 'pg_start_backup', 'pg_stop_backup', "
+	     "'pg_switch_wal', 'pg_switch_xlog', 'pg_current_logfile', "
+	     "'pg_get_package_head', 'pg_get_subprocs_in_package', 'pg_package_is_visible', "
+	     "'pg_database_collation_actual_version', "
+	     "'encode', 'decode', 'convert_from', 'convert_to', 'like_escape', "
+	     "'parse_ident', 'json_to_tsvector', 'jsonb_to_tsvector', "
+	     "'to_tsquery', 'plainto_tsquery', 'phraseto_tsquery', 'websearch_to_tsquery', "
+	     "'regexp_match', 'regexp_matches', 'regexp_replace', "
+	     "'regexp_split_to_array', 'regexp_split_to_table', 'interval_div', "
 	     "'log', 'log10', 'ln', 'sqrt', 'power', 'pow', 'exp', "
 	     "'asin', 'acos', 'asind', 'acosd', 'atanh', 'acosh', "
 	     "'factorial', 'gamma', 'lgamma', "
@@ -343,6 +348,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog) : c(conninfo)
 	     "and proname !~ '^pg_create_(physical|logical)_replication_slot$' "
 	     "and proname not in ('pg_get_acl', 'pg_read_file', 'pg_read_binary_file', "
 	     "'pg_stat_file') "
+	     "and not (proname = 'random' and pg_get_function_identity_arguments(oid) <> '') "
 	     "and proname !~ '^pg_ls_' "
 	     "and proname !~ 'wal_replay' "
 	     "and proname !~ '^ri_fkey_' "
@@ -542,10 +548,6 @@ void dut_libpq::connect(std::string &conninfo)
     command("set statement_timeout to '10s'");
     command("set client_min_messages to 'ERROR';");
     command("set application_name to '" PACKAGE "::dut';");
-    auto generator = make_grammar_generator();
-    string session_setup = generator->session_setup_sql();
-    if (!session_setup.empty())
-	command(session_setup);
 
     PQsetNoticeReceiver(conn, dut_libpq_notice_rx, (void *) 0);
 }

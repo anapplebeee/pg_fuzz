@@ -70,12 +70,10 @@ std::string ivory_oracle_generator::routine_filter_sql() const
          "and (proname ~ '^regexp_' or proname in ('from_tz', 'timezone', "
          "'ora_dbms_random_string', 'to_timestamp_tz', 'to_timestamp', 'to_date', "
          "'to_number', 'numtoyminterval', 'numtodsinterval', "
-         "'to_yminterval', 'to_dsinterval') "
+         "'to_yminterval', 'to_dsinterval', 'next_day', 'new_time', 'trunc', "
+         "'dbms_lock_request', 'ora_dbms_scheduler_evaluate_calendar_string', "
+         "'number_int2', 'yminterval') "
          "or proname ~ 'reg(class|proc|procedure|oper|operator|namespace|type|role|database|config|dictionary)$' "
          "or proname ~ '^(ora_utl_|utl_)')) ";
 }
 
-std::string ivory_oracle_generator::session_setup_sql() const
-{
-  return "set ivorysql.compatible_mode to oracle";
-}

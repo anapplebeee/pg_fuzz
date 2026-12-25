@@ -110,16 +110,21 @@ Oracle-compatibility differences. Oracle-only statement families (package, packa
 ALTER PACKAGE and type body) live in [`oracle_grammar.cc`](oracle_grammar.cc) and are
 registered only by `ivory_oracle_generator`, not mixed into the PostgreSQL family table.
 `schema` owns a `grammar_generator`; statement-family filtering, column rendering, cast
-rules, COALESCE/operator constraints, MERGE clauses, DDL/procedure syntax, catalog queries
-and session setup are dispatched through virtual methods. Shared AST, expressions and
+rules, COALESCE/operator constraints, MERGE clauses, DDL/procedure syntax and catalog
+queries are dispatched through virtual methods. Shared AST, expressions and
 statement productions are not duplicated.
 
-`./sqlsmith --grammar-coverage` currently reports 76 registered families and top-level
-`stmt:` production coverage of PostgreSQL 16 `60/124`, IvorySQL 6.0 PG mode `60/125` and
-Oracle mode `64/129`. This is a top-level production count, not sub-production or function
-signature coverage.
+`./sqlsmith --grammar-coverage` currently reports 106 registered families and top-level
+`stmt:` production coverage of PostgreSQL 16 `90/124`, IvorySQL 6.0 PG mode `90/125` and
+Oracle mode `94/129`. This is a top-level production count, not sub-production or function
+signature coverage. Some DCL/administration families (roles, procedural languages, access
+methods and event triggers) expect a disposable test database and a connection user with
+CREATEROLE/superuser privileges; each generated statement is executed in a transaction and
+rolled back.
 
-Setting `SQLSMITH_IVORYSQL_ORACLE=1` selects `ivory_oracle_generator`, and a connection
-executes `SET ivorysql.compatible_mode TO oracle` in its session; otherwise
-`pg_generator` is used. The offline SELECT/procedure pipeline keeps its own bounded profile
-model, and its in-memory checks are not counted as live database execution coverage.
+To test IvorySQL Oracle mode, connect to the independent Oracle-mode port configured by
+`ivorysql.port` in the data directory's `ivorysql.conf` (for example, port 55435). The
+generator detects `ivorysql.compatible_mode = oracle` on the connection and selects
+`ivory_oracle_generator`; no session-level `SET ivorysql.compatible_mode` is issued. The
+offline SELECT/procedure pipeline keeps its own bounded profile model, and its in-memory
+checks are not counted as live database execution coverage.

@@ -43,7 +43,6 @@ struct grammar_generator {
 
   virtual std::string type_load_query() const;
   virtual std::string routine_filter_sql() const { return ""; }
-  virtual std::string session_setup_sql() const { return ""; }
   virtual std::string sequence_restart_clause() const {
     return "restart with 5";
   }
@@ -55,7 +54,6 @@ struct pg_generator : grammar_generator {
 /// Shared cast policy used by pg_generator and the derived Oracle generator.
 bool dialect_cast_allowed(sqltype *from, sqltype *to, bool oracle);
 
-std::shared_ptr<grammar_generator> make_grammar_generator();
 std::shared_ptr<grammar_generator> make_oracle_grammar_generator();
 
 #endif

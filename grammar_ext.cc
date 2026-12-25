@@ -1810,6 +1810,19 @@ struct alter_default_privileges_stmt : prod {
   virtual void out(ostream &out) { out << text; }
 };
 
+struct text_stmt : prod {
+  string text;
+  text_stmt(prod *p, struct scope *s, const string &t) : prod(p), text(t) {
+    scope = s;
+  }
+  virtual void out(ostream &out) { out << text; }
+};
+
+shared_ptr<prod> make_text_stmt(struct scope *s, const string &text)
+{
+  return make_shared<text_stmt>((prod *)0, s, text);
+}
+
 /* ------------------------------------------------------------------ */
 /* Family registry                                                     */
 /* ------------------------------------------------------------------ */
@@ -2135,7 +2148,310 @@ const vector<statement_family> &base_family_table()
     { "alter_default_privileges", "AlterDefaultPrivilegesStmt",
       "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT/REVOKE",
       1, true, available_always,
-      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_default_privileges_stmt>((prod *)0, s); } }
+      [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_default_privileges_stmt>((prod *)0, s); } },
+    { "create_role", "CreateRoleStmt",
+      "CREATE ROLE ... NOLOGIN (transactional, rolled back)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_role");
+        return make_text_stmt(s, "create role " + r + " nologin");
+      } },
+    { "create_user", "CreateUserStmt",
+      "CREATE USER (transactional, rolled back)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_user");
+        return make_text_stmt(s, "create user " + r);
+      } },
+    { "create_group", "CreateGroupStmt",
+      "CREATE GROUP (transactional, rolled back)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_grp");
+        return make_text_stmt(s, "create group " + r);
+      } },
+    { "alter_role", "AlterRoleStmt",
+      "CREATE ROLE + ALTER ROLE ... CONNECTION LIMIT",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_role_alt");
+        return make_text_stmt(s, "create role " + r +
+                              "; alter role " + r + " connection limit 5");
+      } },
+    { "alter_role_set", "AlterRoleSetStmt",
+      "CREATE ROLE + ALTER ROLE ... SET statement_timeout",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_role_set");
+        return make_text_stmt(s, "create role " + r +
+                              "; alter role " + r +
+                              " set statement_timeout to 1000");
+      } },
+    { "alter_group", "AlterGroupStmt",
+      "CREATE ROLE/GROUP + ALTER GROUP ... ADD USER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_member");
+        string g = s->stmt_uid("sqlsmith_group");
+        return make_text_stmt(s, "create role " + r + "; create group " + g +
+                              "; alter group " + g + " add user " + r);
+      } },
+    { "drop_role", "DropRoleStmt",
+      "CREATE ROLE + DROP ROLE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_role_drop");
+        return make_text_stmt(s, "create role " + r + "; drop role " + r);
+      } },
+    { "grant_role", "GrantRoleStmt",
+      "CREATE ROLE x2 + GRANT role TO role [WITH ADMIN OPTION]",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r1 = s->stmt_uid("sqlsmith_grantor");
+        string r2 = s->stmt_uid("sqlsmith_grantee");
+        string sql = "create role " + r1 + "; create role " + r2 +
+                     "; grant " + r1 + " to " + r2;
+        if (d6() > 3)
+          sql += " with admin option";
+        return make_text_stmt(s, sql);
+      } },
+    { "revoke_role", "RevokeRoleStmt",
+      "CREATE ROLE x2 + GRANT role + REVOKE role FROM role",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r1 = s->stmt_uid("sqlsmith_revoker");
+        string r2 = s->stmt_uid("sqlsmith_revokee");
+        return make_text_stmt(s, "create role " + r1 + "; create role " + r2 +
+                              "; grant " + r1 + " to " + r2 +
+                              "; revoke " + r1 + " from " + r2);
+      } },
+    { "reassign_owned", "ReassignOwnedStmt",
+      "CREATE ROLE + table owner + REASSIGN OWNED BY role TO CURRENT_USER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string r = s->stmt_uid("sqlsmith_owned_role");
+        string t = s->stmt_uid("sqlsmith_owned_tbl");
+        return make_text_stmt(s, "create role " + r + "; create table " + t +
+                              " (a integer); alter table " + t + " owner to " +
+                              r + "; reassign owned by " + r +
+                              " to current_user");
+      } },
+    { "alter_collation", "AlterCollationStmt",
+      "CREATE COLLATION + ALTER COLLATION ... REFRESH VERSION",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string c = s->stmt_uid("sqlsmith_coll");
+        return make_text_stmt(s, "create collation " + c +
+                              " (provider = libc, locale = 'C')"
+                              "; alter collation " + c + " refresh version");
+      } },
+    { "create_cast", "CreateCastStmt",
+      "CREATE DOMAIN x2 + CREATE CAST ... WITH INOUT [AS ASSIGNMENT|IMPLICIT]",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string d1 = s->stmt_uid("sqlsmith_cast_src");
+        string d2 = s->stmt_uid("sqlsmith_cast_dst");
+        string sql = "create domain " + d1 + " as text; create domain " + d2 +
+                     " as text; create cast (" + d1 + " as " + d2 +
+                     ") with inout";
+        switch (d6() % 3) {
+        case 1: sql += " as assignment"; break;
+        case 2: sql += " as implicit"; break;
+        default: break;
+        }
+        return make_text_stmt(s, sql);
+      } },
+    { "drop_cast", "DropCastStmt",
+      "CREATE DOMAIN x2 + CREATE CAST + DROP CAST",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string d1 = s->stmt_uid("sqlsmith_dropcast_src");
+        string d2 = s->stmt_uid("sqlsmith_dropcast_dst");
+        return make_text_stmt(s, "create domain " + d1 +
+                              " as text; create domain " + d2 +
+                              " as text; create cast (" + d1 + " as " + d2 +
+                              ") with inout; drop cast (" + d1 + " as " + d2 +
+                              ")");
+      } },
+    { "create_opfamily", "CreateOpFamilyStmt",
+      "CREATE OPERATOR FAMILY ... USING btree",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_opfam");
+        return make_text_stmt(s, "create operator family " + f + " using btree");
+      } },
+    { "alter_opfamily", "AlterOpFamilyStmt",
+      "CREATE OPERATOR FAMILY + ALTER ... ADD/DROP OPERATOR",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_opfam_alt");
+        string sql = "create operator family " + f +
+                     " using btree; alter operator family " + f +
+                     " using btree add operator 1 < (text, text)";
+        if (d6() > 3)
+          sql += "; alter operator family " + f +
+                 " using btree drop operator 1 (text, text)";
+        return make_text_stmt(s, sql);
+      } },
+    { "drop_opfamily", "DropOpFamilyStmt",
+      "CREATE OPERATOR FAMILY + DROP OPERATOR FAMILY",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string f = s->stmt_uid("sqlsmith_opfam_drop");
+        return make_text_stmt(s, "create operator family " + f +
+                              " using btree; drop operator family " + f +
+                              " using btree");
+      } },
+    { "create_opclass", "CreateOpClassStmt",
+      "CREATE OPERATOR CLASS FOR TYPE text USING btree (operator/function)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string c = s->stmt_uid("sqlsmith_opcls");
+        return make_text_stmt(s, "create operator class " + c +
+                              " for type text using btree as operator 1 <, "
+                              "function 1 bttextcmp(text, text)");
+      } },
+    { "drop_opclass", "DropOpClassStmt",
+      "CREATE OPERATOR CLASS + DROP OPERATOR CLASS",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string c = s->stmt_uid("sqlsmith_opcls_drop");
+        string sql = "create operator class " + c +
+                     " for type text using btree as operator 1 <, "
+                     "function 1 bttextcmp(text, text); drop operator class " +
+                     c + " using btree";
+        return make_text_stmt(s, sql);
+      } },
+    { "alter_operator", "AlterOperatorStmt",
+      "CREATE FUNCTION + CREATE OPERATOR + ALTER OPERATOR SET (RESTRICT)",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_opfn_alt");
+        return make_text_stmt(s, "create function " + fn +
+                              "(a integer, b integer) returns boolean "
+                              "language sql immutable as $$ select $1 < $2 $$; "
+                              "create operator #?# (leftarg = integer, "
+                              "rightarg = integer, function = " + fn + "); "
+                              "alter operator #?# (integer, integer) "
+                              "set (restrict = eqsel)");
+      } },
+    { "remove_oper", "RemoveOperStmt",
+      "CREATE FUNCTION + CREATE OPERATOR + DROP OPERATOR",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_opfn_drop");
+        return make_text_stmt(s, "create function " + fn +
+                              "(a integer, b integer) returns boolean "
+                              "language sql immutable as $$ select $1 < $2 $$; "
+                              "create operator #?# (leftarg = integer, "
+                              "rightarg = integer, function = " + fn + "); "
+                              "drop operator #?# (integer, integer)");
+      } },
+    { "create_plang", "CreatePLangStmt",
+      "CREATE LANGUAGE ... HANDLER/INLINE/VALIDATOR",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string l = s->stmt_uid("sqlsmith_lang");
+        return make_text_stmt(s, "create language " + l +
+                              " handler plpgsql_call_handler "
+                              "inline plpgsql_inline_handler "
+                              "validator plpgsql_validator");
+      } },
+    { "create_event_trig", "CreateEventTrigStmt",
+      "CREATE FUNCTION + CREATE EVENT TRIGGER ON ddl_command_end",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_evfn");
+        string trg = s->stmt_uid("sqlsmith_evtrg");
+        return make_text_stmt(s, "create function " + fn +
+                              "() returns event_trigger language plpgsql "
+                              "as $$ begin return; end $$; "
+                              "create event trigger " + trg +
+                              " on ddl_command_end execute function " + fn +
+                              "()");
+      } },
+    { "alter_event_trig", "AlterEventTrigStmt",
+      "CREATE EVENT TRIGGER + ALTER EVENT TRIGGER ... DISABLE",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_evfn_alt");
+        string trg = s->stmt_uid("sqlsmith_evtrg_alt");
+        return make_text_stmt(s, "create function " + fn +
+                              "() returns event_trigger language plpgsql "
+                              "as $$ begin return; end $$; "
+                              "create event trigger " + trg +
+                              " on ddl_command_end execute function " + fn +
+                              "(); alter event trigger " + trg + " disable");
+      } },
+    { "create_publication", "CreatePublicationStmt",
+      "CREATE PUBLICATION or CREATE PUBLICATION ... FOR ALL TABLES",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string p = s->stmt_uid("sqlsmith_pub");
+        if (d6() > 3)
+          return make_text_stmt(s, "create publication " + p +
+                                " for all tables");
+        return make_text_stmt(s, "create publication " + p);
+      } },
+    { "alter_publication", "AlterPublicationStmt",
+      "CREATE PUBLICATION + ALTER PUBLICATION SET (publish = 'insert')",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string p = s->stmt_uid("sqlsmith_pub_alt");
+        return make_text_stmt(s, "create publication " + p +
+                              "; alter publication " + p +
+                              " set (publish = 'insert')");
+      } },
+    { "create_am", "CreateAmStmt",
+      "CREATE ACCESS METHOD TYPE TABLE/INDEX HANDLER",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string am = s->stmt_uid("sqlsmith_am");
+        if (d6() > 3)
+          return make_text_stmt(s, "create access method " + am +
+                                " type index handler bthandler");
+        return make_text_stmt(s, "create access method " + am +
+                              " type table handler heap_tableam_handler");
+      } },
+    { "alter_object_depends", "AlterObjectDependsStmt",
+      "CREATE FUNCTION + ALTER FUNCTION ... DEPENDS ON EXTENSION plpgsql",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string fn = s->stmt_uid("sqlsmith_depfn");
+        return make_text_stmt(s, "create function " + fn +
+                              "() returns integer language sql "
+                              "as $$ select 1 $$; alter function " + fn +
+                              "() depends on extension plpgsql");
+      } },
+    { "alter_tsdictionary", "AlterTSDictionaryStmt",
+      "CREATE TEXT SEARCH DICTIONARY + ALTER TEXT SEARCH DICTIONARY",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string d = s->stmt_uid("sqlsmith_tsdict");
+        return make_text_stmt(s, "create text search dictionary " + d +
+                              " (template = snowball, language = english, "
+                              "stopwords = english); alter text search "
+                              "dictionary " + d + " (stopwords = 'english')");
+      } },
+    { "alter_tsconfiguration", "AlterTSConfigurationStmt",
+      "CREATE TEXT SEARCH CONFIGURATION + ALTER MAPPING",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string c = s->stmt_uid("sqlsmith_tscfg");
+        return make_text_stmt(s, "create text search configuration " + c +
+                              " (copy = pg_catalog.english); alter text "
+                              "search configuration " + c +
+                              " alter mapping for asciiword with simple");
+      } },
+    { "create_conversion", "CreateConversionStmt",
+      "CREATE CONVERSION FOR 'EUC_CN' TO 'UTF8' FROM pg_catalog.euc_cn_to_utf8",
+      1, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        string c = s->stmt_uid("sqlsmith_conv");
+        return make_text_stmt(s, "create conversion " + c +
+                              " for 'EUC_CN' to 'UTF8' from "
+                              "pg_catalog.euc_cn_to_utf8");
+      } }
   };
   return families;
 }

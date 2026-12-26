@@ -26,6 +26,7 @@
 #include "schema.hh"
 #include "expr.hh"
 #include "prod.hh"
+#include "skip_filter.hh"
 
 using namespace std;
 
@@ -3015,6 +3016,11 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       return;
     if (safe_only_mode && !family_safe_only(f.name))
       return;
+    if (const skip_filter::list *skip = skip_filter::active()) {
+      if (skip->matches_family(f.name) ||
+          skip->matches_family(family_feature(f.name)))
+        return;
+    }
     if (f.available && !f.available(s))
       return;
     candidates.push_back(&f);
@@ -3072,6 +3078,14 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
     }
     try {
       shared_ptr<prod> generated = chosen->make(s);
+      if (const skip_filter::list *skip = skip_filter::active()) {
+        if (!skip->empty()) {
+          ostringstream rendered;
+          generated->out(rendered);
+          if (skip->sql_references_skipped(rendered.str()))
+            continue;
+        }
+      }
       last_family_name = chosen->name;
       last_family_autocommit = family_autocommit(chosen->name);
       last_family_safe = family_safe_only(chosen->name);

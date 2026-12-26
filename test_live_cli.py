@@ -40,7 +40,8 @@ class StaticChecks(unittest.TestCase):
                      "--fail-on-unexpected", "--safe-only",
                      "--require-test-db", "--allow-database",
                      "--statement-timeout-ms", "--minimize", "--max-seconds",
-                     "--generator=NAME", "--skip-ivory-unsupported"):
+                     "--generator=NAME", "--skip-ivory-unsupported",
+                     "--skip-file=PATH"):
             self.assertIn(flag, help_text, flag)
         self.assertNotIn("--offline-select", help_text)
 
@@ -92,6 +93,17 @@ class StaticChecks(unittest.TestCase):
         self.assertEqual(run("--skip-ivory-unsupported").returncode, 1)
         self.assertEqual(run("--generator=ivorysql_oracle",
                              "--skip-ivory-unsupported").returncode, 1)
+        self.assertEqual(run("--skip-file=missing-skip-list.txt").returncode, 1)
+        with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as f:
+            f.write("bogus_name foo\n")
+            bad_path = f.name
+        try:
+            proc = run("--skip-file=" + bad_path)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("unknown category", proc.stderr)
+            self.assertIn(":1", proc.stderr)
+        finally:
+            os.unlink(bad_path)
 
 
 if TARGET:

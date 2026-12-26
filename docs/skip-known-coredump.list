@@ -1,0 +1,12 @@
+# Known IvorySQL 6.0 Oracle-mode coredump path:
+# PL/iSQL exception handler rethrows -> dangling exception_handling_estate;
+# formatting the error stack/backtrace afterwards triggers SIGSEGV.
+function sys.ora_format_error_stack
+function sys.ora_format_error_backtrace
+package_function dbms_utility.format_error_stack
+package_function dbms_utility.format_error_backtrace
+
+# More conservative alternatives (uncomment as needed):
+# package dbms_utility
+# feature oracle_pkg_diag_func
+# feature oracle_exception_block

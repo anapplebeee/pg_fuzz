@@ -1,6 +1,8 @@
 #include "postgres.hh"
 #include "config.h"
 #include "package_meta.hh"
+#include "skip_filter.hh"
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <iomanip>
@@ -170,6 +172,60 @@ void dut_pqxx::test(const std::string &stmt)
 static void load_extra_routine_catalog(pqxx::work &w, const string &query,
                                        map<OID, pg_type*> &oid2type,
                                        vector<routine> &target);
+
+static void prune_skipped_routines(schema &sc)
+{
+  const skip_filter::list *skip = skip_filter::active();
+  if (!skip || skip->empty())
+    return;
+  for (auto &t : sc.builtin.targets) {
+    if (t.targetable && skip->matches_target(t)) {
+      t.targetable = false;
+      t.filter_reason = "skip_list";
+    }
+  }
+  auto filter_routines = [&](vector<routine> &list,
+                             builtin_catalog::kind fixed_kind,
+                             bool split_package) {
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [&](const routine &r) {
+      std::string ns = r.schema;
+      std::string pkg;
+      if (split_package) {
+        size_t dot = r.schema.find('.');
+        if (dot != std::string::npos) {
+          ns = r.schema.substr(0, dot);
+          pkg = r.schema.substr(dot + 1);
+        }
+      }
+      vector<string> args;
+      args.reserve(r.argtypes.size());
+      for (auto *at : r.argtypes)
+        args.push_back(at ? at->name : std::string());
+      builtin_catalog::kind k =
+          (!pkg.empty()) ? builtin_catalog::kind::package_function
+                         : fixed_kind;
+      return skip->matches_callable(k, ns, pkg, r.name, args);
+    }), list.end());
+  };
+  filter_routines(sc.routines, builtin_catalog::kind::scalar, true);
+  filter_routines(sc.aggregates, builtin_catalog::kind::aggregate, false);
+  filter_routines(sc.window_functions,
+                  builtin_catalog::kind::window_function, false);
+  filter_routines(sc.set_routines,
+                  builtin_catalog::kind::set_returning, false);
+  sc.package_procedures.erase(
+      std::remove_if(sc.package_procedures.begin(),
+                     sc.package_procedures.end(),
+                     [&](const package_proc &pp) {
+    vector<string> args;
+    args.reserve(pp.argtypes.size());
+    for (auto *at : pp.argtypes)
+      args.push_back(at ? at->name : std::string());
+    return skip->matches_callable(builtin_catalog::kind::package_procedure,
+                                  pp.schema, pp.package, pp.name, args);
+  }), sc.package_procedures.end());
+}
 
 schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
                          const std::string &generator_override) : c(conninfo)
@@ -589,6 +645,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 
 // Keep the connection open: pre_test refresh, package reload and metadata
   // queries use schema_pqxx::c after construction.  Its destructor closes it.
+  prune_skipped_routines(*this);
   generate_indexes();
 }
 
@@ -1136,6 +1193,7 @@ void schema_pqxx::reload_test_schema(const std::string &nsp)
 
   // register_routine()/tables growth invalidates pointers stored in the
   // catalog indexes.  Rebuild all indexes after a pre_test refresh.
+  prune_skipped_routines(*this);
   routines_returning_type.clear();
   aggregates_returning_type.clear();
   parameterless_routines_returning_type.clear();

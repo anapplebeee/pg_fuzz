@@ -48,6 +48,7 @@ using boost::regex_match;
 #include "live_verify.hh"
 #include "run_report.hh"
 #include "sql_minimizer.hh"
+#include "skip_filter.hh"
 
 using namespace std;
 
@@ -199,7 +200,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|builtin-sweep|builtin-inventory)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|skip-file|builtin-sweep|builtin-inventory)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -244,6 +245,7 @@ int main(int argc, char *argv[])
       "    --minimize=FILE      minimize a failing SQL file against --target and exit" << endl <<
       "    --generator=NAME     select generator: pg | ivorysql_oracle | oracle" << endl <<
       "    --skip-ivory-unsupported with --generator=oracle, skip families IvorySQL does not support" << endl <<
+      "    --skip-file=PATH     load skip rules (function/package_function/proc/feature, one per line)" << endl <<
       "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (Oracle mode)" << endl <<
       "    --builtin-inventory=PATH write the live built-in catalog inventory JSON to PATH" << endl <<
       "    --verbose            emit progress output" << endl <<
@@ -314,6 +316,23 @@ int main(int argc, char *argv[])
       return 1;
     }
     return run_minimize_mode(options["target"], options["minimize"], timeout_ms);
+  }
+
+  skip_filter::list skip_list_obj;
+  if (options.count("skip-file")) {
+    if (options["skip-file"].empty()) {
+      cerr << "--skip-file requires a file path" << endl;
+      return 1;
+    }
+    try {
+      skip_list_obj.load_file(options["skip-file"]);
+    } catch (const std::exception &e) {
+      cerr << "invalid --skip-file: " << e.what() << endl;
+      return 1;
+    }
+    skip_filter::set_active(&skip_list_obj);
+    cerr << "skip file: loaded " << skip_list_obj.size() << " rule(s) from "
+         << options["skip-file"] << endl;
   }
 
   bool pre_test_enabled = options.count("pre-test") &&

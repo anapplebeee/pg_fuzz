@@ -5,6 +5,7 @@
 #include "builtin_catalog.hh"
 #include "live_pretest.hh"
 #include "package_meta.hh"
+#include "skip_filter.hh"
 
 #include <algorithm>
 #include <iostream>
@@ -293,6 +294,181 @@ try {
           contains(inv.str(), "\"targetable\": false") &&
           contains(inv.str(), "requires_config:track_commit_timestamp"),
           "inventory JSON carries targetability and filter reason");
+
+  // --- skip list parsing and matching ------------------------------------
+  skip_filter::list skip;
+  {
+    std::istringstream in(
+        "\xEF\xBB\xBF# known-bad targets\r\n"
+        "package_function dbms_utility.format_error_stack() # inline\r\n"
+        "function sys.ora_format_error_stack\r\n"
+        "feature oracle_exception_block\r\n"
+        "package utl_file\r\n"
+        "fn:pg_catalog.abs(int4)\r\n"
+        "fn:pg_catalog.length(text)#2\r\n"
+        "// comment\r\n"
+        "-- sql comment\r\n");
+    skip.parse(in, "unit-list");
+  }
+  require(skip.size() == 6, "skip list rule count");
+  require(skip.matches_family("oracle_exception_block"),
+          "skip feature family name");
+  require(!skip.matches_family("oracle_plsql_block"),
+          "skip feature does not affect other families");
+  require(skip.sql_references_skipped(
+              "select dbms_utility.format_error_stack() from dual"),
+          "SQL guard detects package function call");
+  require(!skip.sql_references_skipped(
+              "select dbms_utility.format_error_stack_extra() from dual"),
+          "SQL guard checks identifier boundary");
+  require(skip.sql_references_skipped(
+              "select utl_file.fclose_all() from dual"),
+          "SQL guard detects skipped package member access");
+  require(skip.sql_references_skipped(
+              "select sys.ora_format_error_stack() from dual") &&
+          skip.sql_references_skipped(
+              "select ora_format_error_stack() from dual"),
+          "SQL guard detects qualified and unqualified calls");
+
+  builtin_catalog::target ora_stack;
+  ora_stack.id = "fn:sys.ora_format_error_stack()";
+  ora_stack.target_kind = builtin_catalog::kind::scalar;
+  ora_stack.schema = "sys";
+  ora_stack.name = "ora_format_error_stack";
+  ora_stack.signature = "ora_format_error_stack()";
+  require(skip.matches_target(ora_stack), "skip scalar target");
+  require(skip.sql_references_skipped(
+              "select ora_format_error_stack() from dual"),
+          "skip scalar function SQL guard");
+
+  builtin_catalog::target diag_noarg;
+  diag_noarg.id = "pkgfn:sys.dbms_utility.format_error_stack()";
+  diag_noarg.target_kind = builtin_catalog::kind::package_function;
+  diag_noarg.schema = "sys";
+  diag_noarg.package = "dbms_utility";
+  diag_noarg.name = "format_error_stack";
+  diag_noarg.signature = "format_error_stack()";
+  diag_noarg.params = {};
+  require(skip.matches_target(diag_noarg),
+          "skip package function by zero-argument signature");
+
+  builtin_catalog::target diag_arg = diag_noarg;
+  diag_arg.id = "pkgfn:sys.dbms_utility.format_error_stack(int4)";
+  diag_arg.signature = "format_error_stack(int4)";
+  builtin_catalog::param p;
+  p.type_name = "int4";
+  diag_arg.params.push_back(p);
+  require(!skip.matches_target(diag_arg),
+          "signature-qualified rule must not match another overload");
+
+  builtin_catalog::target abs_int;
+  abs_int.id = "fn:pg_catalog.abs(int4)";
+  abs_int.target_kind = builtin_catalog::kind::scalar;
+  abs_int.schema = "pg_catalog";
+  abs_int.name = "abs";
+  abs_int.signature = "abs(int4)";
+  abs_int.params.push_back(p);
+  require(skip.matches_target(abs_int), "skip target by canonical target id");
+  require(skip.matches_callable(builtin_catalog::kind::scalar, "pg_catalog",
+                                "", "abs", {"integer"}),
+          "skip routine matches canonicalized type alias");
+  require(!skip.matches_callable(builtin_catalog::kind::scalar, "pg_catalog",
+                                 "", "abs", {"numeric"}),
+          "skip routine rejects different overload");
+  require(skip.matches_callable(builtin_catalog::kind::scalar, "pg_catalog",
+                                "", "length", {"text"}),
+          "skip target id also filters corresponding routine");
+
+  builtin_catalog::target length_first = abs_int;
+  length_first.id = "fn:pg_catalog.length(text)";
+  length_first.name = "length";
+  length_first.signature = "length(text)";
+  length_first.params = {p};
+  length_first.params[0].type_name = "text";
+  require(!skip.matches_target(length_first),
+          "duplicate-suffix target id matches only the named overload");
+  builtin_catalog::target length_second = length_first;
+  length_second.id = "fn:pg_catalog.length(text)#2";
+  require(skip.matches_target(length_second),
+          "duplicate-suffix target id matches exact duplicate");
+
+  require(skip.skips_package("utl_file") &&
+          skip.skips_package_function("utl_file", "fclose_all") &&
+          !skip.skips_function("sys", "fclose_all"),
+          "package rule filters all package members");
+
+  skip_filter::list generic;
+  {
+    std::istringstream in(
+        "dbms_utility.format_error_backtrace\n"
+        "oracle_plsql_block\n"
+        "sys.dbms_utility\n");
+    generic.parse(in, "generic-list");
+  }
+  require(generic.size() == 3, "generic rule count");
+  require(generic.matches_callable(
+              builtin_catalog::kind::package_function, "sys", "dbms_utility",
+              "format_error_backtrace", {}),
+          "generic rule matches package member");
+  require(generic.matches_family("oracle_plsql_block"),
+          "generic rule matches family");
+  require(generic.skips_package("dbms_utility"),
+          "generic two-part and package entries match package");
+  require(generic.sql_references_skipped(
+              "select dbms_utility.format_error_backtrace() from dual") &&
+          generic.sql_references_skipped(
+              "select dbms_utility.get_time() from dual"),
+          "generic SQL guard covers member and package access");
+
+  skip_filter::list feature_any;
+  {
+    std::istringstream in("feature oracle\n");
+    feature_any.parse(in);
+  }
+  require(feature_any.matches_family("oracle") &&
+          !feature_any.matches_family("oracle_pkg_diag_func"),
+          "feature-group rule matches the group token");
+
+  skip_filter::list proc_skip;
+  {
+    std::istringstream in(
+        "proc sys.p_legacy\n"
+        "package_proc dbms_output.put_line\n");
+    proc_skip.parse(in, "proc-list");
+  }
+  require(proc_skip.matches_callable(
+              builtin_catalog::kind::standalone_procedure, "sys", "",
+              "p_legacy", {}) &&
+          !proc_skip.matches_callable(
+              builtin_catalog::kind::standalone_procedure, "sys", "",
+              "p_other", {}),
+          "procedure rule matches standalone procedure");
+  require(proc_skip.matches_callable(
+              builtin_catalog::kind::package_procedure, "sys",
+              "dbms_output", "put_line", {}) &&
+          !proc_skip.matches_callable(
+              builtin_catalog::kind::package_function, "sys",
+              "dbms_output", "put_line", {}),
+          "package procedure rule filters package procedure");
+
+  bool rejected_unknown = false;
+  try {
+    std::istringstream in("bogus_name foo\n");
+    skip_filter::list bad;
+    bad.parse(in, "bad-list");
+  } catch (const skip_filter::parse_error &e) {
+    rejected_unknown = e.line == 1 && contains(e.what(), "unknown category");
+  }
+  require(rejected_unknown, "unknown skip-list category rejected with line");
+  bool rejected_sig = false;
+  try {
+    std::istringstream in("\nfunction foo(int4\n");
+    skip_filter::list bad;
+    bad.parse(in, "bad-list");
+  } catch (const skip_filter::parse_error &e) {
+    rejected_sig = e.line == 2 && contains(e.what(), "unterminated signature");
+  }
+  require(rejected_sig, "malformed signature rejected with line number");
 
   std::cout << "PASS package parsing, type normalization, pre-test DDL, "
                "built-in inventory and seed determinism\n";

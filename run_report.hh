@@ -47,6 +47,12 @@ struct query_record {
   bool result_checked = false;
   std::string result_digest;
   std::string result_preview;
+  /// Built-in catalog target ids covered by this execution (if any).
+  std::vector<std::string> target_ids;
+  /// Result check category (determinism/domain/binary_exact/state/...).
+  std::string check_kind;
+  /// True when this query came from the target-directed built-in sweep.
+  bool sweep = false;
 };
 
 struct error_group {

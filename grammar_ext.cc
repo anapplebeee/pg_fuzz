@@ -2996,6 +2996,14 @@ bool last_statement_safe_only()
   return last_family_safe;
 }
 
+void set_last_statement_meta(const std::string &family, bool autocommit,
+                             bool safe_only)
+{
+  last_family_name = family;
+  last_family_autocommit = autocommit;
+  last_family_safe = safe_only;
+}
+
 shared_ptr<prod> native_statement_factory(struct scope *s)
 {
   vector<const statement_family *> candidates;

@@ -7,8 +7,9 @@
 ///
 /// This module parses that source into a neutral intermediate representation
 /// without touching any database catalog or pqxx object, so it can be unit
-/// pure parser so it can be unit tested without a database.  The database-side loader maps the parsed type names onto
-/// sqltype* objects and skips members whose types cannot be resolved.
+/// tested without a database.  The database-side loader maps the parsed type
+/// names onto sqltype* objects and records members whose types cannot be
+/// resolved.
 
 #ifndef PACKAGE_META_HH
 #define PACKAGE_META_HH
@@ -24,6 +25,8 @@ struct param {
   std::string type_name;
   /// in / out / inout; defaults to "in" when omitted.
   std::string direction = "in";
+  /// True when the declaration supplies := or DEFAULT expression.
+  bool has_default = false;
 };
 
 struct member {
@@ -32,6 +35,11 @@ struct member {
   std::vector<param> params;
   /// Empty for procedures; filled for functions.
   std::string restype;
+  /// Stable signature built from normalized parameter type names.  Overloads
+  /// with identical type lists are disambiguated with #2, #3, ...
+  std::string signature;
+  /// 1-based position among same-name members of the same kind.
+  int overload_index = 1;
   /// False when the declaration could not be parsed or is a declaration
   /// (package variable, end clause, ...) that is not a callable member.
   bool parsed = false;
@@ -54,7 +62,8 @@ package_spec parse_source(const std::string &pkgsrc,
 /// Normalize an Oracle type name to the catalog type name used for lookup.
 /// Strips schema qualification, quoting and precision parentheses, then
 /// maps Oracle synonyms (varchar2, number, bigint, ...) onto the catalog
-/// spelling.  Unrecognized names are returned in lower case, unquoted.
+/// spelling.  Array suffixes are preserved.  Unrecognized names are returned
+/// in lower case, unquoted.
 std::string canonical_type_name(const std::string &oracle_type);
 
 } // namespace package_meta

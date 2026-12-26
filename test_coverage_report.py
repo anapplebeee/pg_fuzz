@@ -324,6 +324,75 @@ class ReportComputationTests(unittest.TestCase):
         self.assertIn("InsertStmt", prod["live_missing"])
 
 
+class InventoryOverlayTests(unittest.TestCase):
+    def test_inventory_requires_target_ids_and_checked_results(self):
+        inventory = {
+            "format": cov.INVENTORY_FORMAT,
+            "dialect": "ivorysql_oracle",
+            "server_version": "19.0",
+            "compatible_mode": "oracle",
+            "has_sys_package_table": True,
+            "sys_packages_loaded": True,
+            "targets": [
+                {"id": "fn:pg_catalog.length(text)", "kind": "function",
+                 "schema": "pg_catalog", "package": "", "name": "length",
+                 "signature": "length(text)", "restype": "int4",
+                 "risk": "pure", "targetable": True,
+                 "filter_reason": "", "params": []},
+                {"id": "pkgfn:sys.pkg.f()", "kind": "package_function",
+                 "schema": "sys", "package": "pkg", "name": "f",
+                 "signature": "f()", "restype": "int4",
+                 "risk": "pure", "targetable": True,
+                 "filter_reason": "", "params": []},
+                {"id": "pkgproc:sys.pkg.p()", "kind": "package_procedure",
+                 "schema": "sys", "package": "pkg", "name": "p",
+                 "signature": "p()", "restype": "",
+                 "risk": "session_state", "targetable": True,
+                 "filter_reason": "", "params": []},
+                {"id": "fn:pg_catalog.blocked()", "kind": "function",
+                 "schema": "pg_catalog", "package": "", "name": "blocked",
+                 "signature": "blocked()", "restype": "void",
+                 "risk": "needs_review", "targetable": False,
+                 "filter_reason": "generator_filter", "params": []},
+            ],
+        }
+        records = [
+            # Verified by target id, not by token matching in SQL text.
+            {"status": "ok", "executed": True, "result_checked": True,
+             "check_kind": "determinism",
+             "target_ids": ["fn:pg_catalog.length(text)"],
+             "sql": "select length('abc') from dual"},
+            # Executed but no value assertion: counts as executed only.
+            {"status": "ok", "executed": True, "result_checked": False,
+             "check_kind": "execution_only",
+             "target_ids": ["pkgfn:sys.pkg.f()"],
+             "sql": "call sys.pkg.f()"},
+            # A token-only mention must not count as execution.
+            {"status": "ok", "executed": True, "result_checked": True,
+             "check_kind": "determinism",
+             "target_ids": [],
+             "sql": "select sys.pkg.p() from dual"},
+        ]
+        ic = cov.inventory_coverage(inventory, records)
+        self.assertEqual(ic["format"], cov.INVENTORY_REPORT_FORMAT)
+        self.assertEqual(ic["catalog_surface"]["total_targets"], 4)
+        self.assertEqual(ic["catalog_surface"]["targetable"], 3)
+        self.assertEqual(
+            ic["non_targetable_reasons"],
+            {"generator_filter": 1})
+        fn = ic["explicit_function_matrix"]
+        self.assertEqual(fn["covered"], 1)
+        self.assertEqual(fn["denominator"], 1)
+        self.assertEqual(fn["rate"], 1.0)
+        self.assertEqual(ic["package_functions"]["covered"], 0)
+        self.assertEqual(ic["package_functions"]["executed_covered"], 1)
+        self.assertEqual(ic["package_functions"]["executed_unverified"],
+                         ["pkgfn:sys.pkg.f()"])
+        self.assertEqual(ic["package_procedures"]["executed_covered"], 0)
+        self.assertEqual(ic["packages"]["denominator"], 1)
+        self.assertFalse(ic["packages"]["by_package"]["pkg"]["fully_verified"])
+
+
 class CliTests(unittest.TestCase):
     def test_cli_with_fixtures(self):
         with tempfile.TemporaryDirectory() as td:

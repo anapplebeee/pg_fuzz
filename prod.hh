@@ -2,6 +2,7 @@
 /// @brief Base class for grammar productions
 
 #include <string>
+#include <vector>
 #include <iostream>
 
 #ifndef PROD_HH
@@ -45,6 +46,13 @@ struct prod {
   /// otherwise.  The runner validates the returned value, not just whether
   /// the statement raised an error.
   virtual bool result_checked() const { return false; }
+  /// Built-in catalog target ids covered by this production, if any.  The
+  /// runner records them in the evidence log so coverage_report.py can verify
+  /// actual execution instead of inferring coverage from SQL tokens.
+  virtual std::vector<std::string> coverage_target_ids() const { return {}; }
+  /// Result check category: binary_exact, domain, state, transaction, resource,
+  /// differential, none, ...
+  virtual std::string check_kind() const { return ""; }
   /// Report a "failed to generate" error.
   virtual void fail(const char *reason);
   /// Increase the retry count and throw an exception when retry_limit

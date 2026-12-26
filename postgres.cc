@@ -585,6 +585,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     keep_usable(aggregates);
   }
 
+  load_builtin_catalog(w);
+
 // Keep the connection open: pre_test refresh, package reload and metadata
   // queries use schema_pqxx::c after construction.  Its destructor closes it.
   generate_indexes();
@@ -673,6 +675,348 @@ void schema_pqxx::load_package_members(pqxx::work &w, const std::string &nsp)
         register_routine(proc);
       }
     }
+  }
+}
+
+void schema_pqxx::load_builtin_catalog(pqxx::work &w)
+{
+  builtin = builtin_catalog::catalog();
+
+  auto lower = [](std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return s;
+  };
+  auto is_builtin_schema = [](const std::string &s) {
+    return s == "pg_catalog" || s == "sys";
+  };
+  auto catalog_arg_type = [&](std::string a) {
+      a = lower(a);
+      size_t dot = a.rfind('.');
+      if (dot != std::string::npos)
+        a = a.substr(dot + 1);
+      std::string out;
+      for (char c : a)
+        if (c != '"')
+          out += c;
+      return out;
+    };
+  auto routine_key = [&](const std::string &schema,
+                         const std::string &name,
+                         const std::vector<std::string> &arg_types) {
+    std::string key = lower(schema) + "." + lower(name) + "(";
+    for (size_t i = 0; i < arg_types.size(); ++i) {
+      if (i)
+        key += ",";
+      key += arg_types[i];
+    }
+    key += ")";
+    return key;
+  };
+
+  // Existing generator loaders (routines / aggregates / window_functions /
+  // set_routines) encode the current safety and pseudo-type filters.  Use
+  // those loaded sets as the targetable whitelist, while the direct catalog
+  // query below keeps the full denominator with an explicit filter reason.
+  std::unordered_map<std::string, builtin_catalog::kind> loaded_kinds;
+  auto index_loaded = [&](const std::vector<routine> &list,
+                          builtin_catalog::kind k) {
+    for (const auto &r : list) {
+      if (!is_builtin_schema(r.schema))
+        continue;
+      std::vector<std::string> args;
+      for (auto *at : r.argtypes)
+        args.push_back(at ? catalog_arg_type(at->name) : std::string());
+      loaded_kinds[routine_key(r.schema, r.name, args)] = k;
+    }
+  };
+  index_loaded(routines, builtin_catalog::kind::scalar);
+  index_loaded(aggregates, builtin_catalog::kind::aggregate);
+  index_loaded(window_functions, builtin_catalog::kind::window_function);
+  index_loaded(set_routines, builtin_catalog::kind::set_returning);
+
+  auto split_csv = [](const std::string &text) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : text) {
+      if (c == ',') {
+        out.push_back(cur);
+        cur.clear();
+      } else {
+        cur += c;
+      }
+    }
+    if (!cur.empty() || !out.empty())
+      out.push_back(cur);
+    return out;
+  };
+  auto is_pseudo_type = [](const std::string &t) {
+    if (t.rfind("any", 0) == 0)
+      return true;
+    return t == "internal" || t == "cstring" || t == "trigger" ||
+           t == "opaque" || t == "record" || t == "event_trigger" ||
+           t == "void" || t == "unknown";
+  };
+
+  auto col_text = [](const pqxx::field &f) -> std::string {
+    return f.is_null() ? std::string() : f.as<std::string>();
+  };
+  pqxx::result fr = w.exec(
+      "select n.nspname, p.oid::text, p.proname, p.prokind::text, "
+      "       p.proretset::text, rt.typname::text, "
+      "       (select coalesce(string_agg(t.typname::text, ',' order by a.ord), '') "
+      "          from unnest(p.proargtypes::oid[]) with ordinality as a(oid, ord) "
+      "          join pg_type t on t.oid = a.oid), "
+      "       coalesce(ag.aggkind::text, ''), p.provolatile::text "
+      "from pg_proc p "
+      "join pg_namespace n on n.oid = p.pronamespace "
+      "join pg_type rt on rt.oid = p.prorettype "
+      "left join pg_aggregate ag on ag.aggfnoid = p.oid "
+      "where n.nspname in ('pg_catalog', 'sys') "
+      "  and p.prokind in ('f', 'a', 'w') "
+      "order by n.nspname, p.proname, p.oid");
+  for (auto row : fr) {
+    builtin_catalog::target t;
+    std::string schema = lower(col_text(row[0]));
+    std::string name = lower(col_text(row[2]));
+    std::string prokind = col_text(row[3]);
+    bool proretset = (col_text(row[4]) == "t" ||
+                      col_text(row[4]) == "true");
+    std::string restype = package_meta::canonical_type_name(
+        col_text(row[5]));
+    std::vector<std::string> args = split_csv(col_text(row[6]));
+    for (auto &a : args)
+      a = catalog_arg_type(a);
+    std::string aggkind = col_text(row[7]);
+    t.deterministic = col_text(row[8]) == "i";
+    if (prokind == "a")
+      t.target_kind = builtin_catalog::kind::aggregate;
+    else if (prokind == "w")
+      t.target_kind = builtin_catalog::kind::window_function;
+    else if (proretset)
+      t.target_kind = builtin_catalog::kind::set_returning;
+    else
+      t.target_kind = builtin_catalog::kind::scalar;
+    t.schema = schema;
+    t.name = name;
+    t.family = "oracle_builtin_function";
+    t.risk_class = builtin_catalog::risk::pure;
+    t.restype = restype;
+    for (const auto &a : args) {
+      builtin_catalog::param p;
+      p.type_name = a;
+      p.direction = "in";
+      t.params.push_back(std::move(p));
+    }
+    t.signature = builtin_catalog::make_signature(name, args);
+    t.id = builtin_catalog::make_target_id(t.target_kind, schema, "", name,
+                                           t.signature, 1, args);
+    t.targetable = true;
+    if (is_pseudo_type(restype)) {
+      t.targetable = false;
+      t.filter_reason = "pseudo_type:" + restype;
+    }
+    for (const auto &a : args) {
+      if (is_pseudo_type(a)) {
+        t.targetable = false;
+        if (t.filter_reason.empty())
+          t.filter_reason = "pseudo_type:" + a;
+      }
+    }
+    if (t.target_kind == builtin_catalog::kind::aggregate &&
+        !aggkind.empty() && aggkind != "n") {
+      t.targetable = false;
+      t.filter_reason = "aggregate_kind:" + aggkind;
+    }
+    if (t.targetable && name == "xmlvalidate") {
+      // PostgreSQL ships this stub as "xmlvalidate is not implemented".
+      t.targetable = false;
+      t.filter_reason = "unimplemented:pg_stub";
+    }
+    if (t.targetable && name.find("equalimage") != std::string::npos) {
+      // Btree equalimage support functions require an operator-class call
+      // context (PG_GET_COLLATION), not a direct SQL invocation.
+      t.targetable = false;
+      t.filter_reason = "support_context_only";
+    }
+    if (t.targetable &&
+        name.find("pg_xact_commit_timestamp") == 0) {
+      // Requires track_commit_timestamp=on at server start.
+      t.targetable = false;
+      t.filter_reason = "requires_config:track_commit_timestamp";
+    }
+    if (t.targetable) {
+      auto it = loaded_kinds.find(routine_key(schema, name, args));
+      if (it == loaded_kinds.end()) {
+        t.targetable = false;
+        t.filter_reason = "generator_filter";
+      } else {
+        t.target_kind = it->second;
+        t.id = builtin_catalog::make_target_id(t.target_kind, schema, "",
+                                               name, t.signature, 1, args);
+      }
+    }
+    builtin.add(t);
+  }
+
+  // Built-in package definitions live in sys.pg_package in IvorySQL Oracle
+  // mode.  Keep them separate from user package_procedures and routines:
+  // package members have OUT/IN OUT parameters and side effects that need the
+  // dedicated built-in target generator.
+  pqxx::result pkg_check = w.exec(
+      "select to_regclass('pg_catalog.pg_package')");
+  if (!pkg_check.empty() && !pkg_check[0][0].is_null()) {
+    builtin.has_sys_package_table = true;
+    pqxx::result r = w.exec(
+        "select n.nspname, p.pkgname, p.pkgsrc "
+        "from pg_catalog.pg_package p "
+        "join pg_catalog.pg_namespace n on n.oid = p.pkgnamespace "
+        "where n.nspname = 'sys' and p.pkgsrc is not null");
+    builtin.sys_packages_loaded = true;
+    for (auto row : r) {
+      string schema = lower(col_text(row[0]));
+      string pkg = lower(col_text(row[1]));
+      package_meta::package_spec spec =
+          package_meta::parse_source(col_text(row[2]), pkg, schema);
+      for (const auto &m : spec.members) {
+        if (!m.parsed)
+          continue;
+        builtin_catalog::target t;
+        t.target_kind = m.is_procedure
+            ? builtin_catalog::kind::package_procedure
+            : builtin_catalog::kind::package_function;
+        t.schema = schema;
+        t.package = pkg;
+        t.name = lower(m.name);
+        t.overload_index = m.overload_index;
+        t.risk_class = builtin_catalog::classify_package_member(pkg, t.name);
+        t.family = m.is_procedure ? "oracle_builtin_pkg_proc"
+                                  : "oracle_builtin_pkg_func";
+        std::vector<std::string> arg_names;
+        bool types_ok = true;
+        for (const auto &pm : m.params) {
+          std::string ct = package_meta::canonical_type_name(pm.type_name);
+          if (!builtin_catalog::package_type_supported(ct)) {
+            types_ok = false;
+            if (t.filter_reason.empty())
+              t.filter_reason = "unresolved_type:" + pm.type_name;
+          }
+          builtin_catalog::param p;
+          p.name = lower(pm.name);
+          p.type_name = ct;
+          p.direction = pm.direction;
+          p.has_default = pm.has_default;
+          arg_names.push_back(ct);
+          t.params.push_back(std::move(p));
+        }
+        if (!m.is_procedure) {
+          t.restype = package_meta::canonical_type_name(m.restype);
+          if (!builtin_catalog::package_type_supported(t.restype)) {
+            types_ok = false;
+            if (t.filter_reason.empty())
+              t.filter_reason = "unresolved_type:" + m.restype;
+          }
+        }
+        t.signature = builtin_catalog::make_signature(t.name, arg_names);
+        t.id = builtin_catalog::make_target_id(t.target_kind, schema, pkg,
+                                               t.name, t.signature,
+                                               t.overload_index, arg_names);
+        if (t.risk_class == builtin_catalog::risk::needs_review) {
+          types_ok = false;
+          t.filter_reason = "no_generation_policy";
+        }
+        t.targetable = types_ok;
+        if (t.targetable && pkg == "dbms_scheduler" &&
+            t.name == "stop_job") {
+          // STOP_JOB requires a live background scheduler worker row; the
+          // synchronous sweep cannot own a running background job reliably.
+          t.targetable = false;
+          t.filter_reason = "requires_background_job";
+        }
+        builtin.add(t);
+      }
+      // Record members that failed package_meta parsing so coverage reports
+      // can explain why they are absent instead of silently losing them.
+      for (const auto &m : spec.members) {
+        if (m.parsed || m.name == "end" || m.name.empty())
+          continue;
+        builtin_catalog::target t;
+        t.target_kind = builtin_catalog::kind::package_procedure;
+        t.schema = schema;
+        t.package = pkg;
+        t.name = lower(m.name.empty() ? "unknown" : m.name);
+        t.signature = t.name + "()";
+        t.id = builtin_catalog::make_target_id(t.target_kind, schema, pkg,
+                                               t.name, t.signature, 1, {});
+        t.targetable = false;
+        t.filter_reason = "package_parse_error";
+        t.risk_class = builtin_catalog::risk::needs_review;
+        t.family = "oracle_builtin_pkg_proc";
+        builtin.add(t);
+      }
+    }
+  }
+
+  // utl_file needs a directory mapping in sys.utl_file_directory.  A
+  // superuser can provision one transactionally (the generated statement
+  // inserts a temporary 'sqlsmith_pf_dir' row and the runner rolls it back).
+  // Without that capability, keep the members in the inventory but mark them
+  // explicitly non-targetable instead of emitting guaranteed permission
+  // errors.
+  bool can_provision_utl_dir = false;
+  try {
+    pqxx::result sr = w.exec(
+        "select rolsuper from pg_catalog.pg_roles where rolname = current_user");
+    if (!sr.empty() && (sr[0][0].as<string>() == "t" ||
+                        sr[0][0].as<string>() == "true"))
+      can_provision_utl_dir = true;
+    pqxx::result dr = w.exec(
+        "select count(*) from pg_catalog.pg_class c "
+        "join pg_catalog.pg_namespace n on n.oid = c.relnamespace "
+        "where n.nspname = 'sys' and c.relname = 'utl_file_directory'");
+    if (!dr.empty() && dr[0][0].as<long>() > 0) {
+      pqxx::result er = w.exec(
+          "select count(*) from sys.utl_file_directory");
+      if (!er.empty() && er[0][0].as<long>() > 0)
+        can_provision_utl_dir = true;
+    }
+  } catch (const std::exception &) {
+    can_provision_utl_dir = false;
+  }
+  if (!can_provision_utl_dir) {
+    for (auto &t : builtin.targets) {
+      if (t.package == "utl_file") {
+        t.targetable = false;
+        t.filter_reason = "requires_utl_file_directory";
+      }
+    }
+  }
+
+  // IVORYSQL_VERSION_NUM exposes standalone procedures in some versions; if
+  // present record them in the inventory.  Their argument metadata is not
+  // consumed by the package generator yet, so mark them as needing a
+  // dedicated generator rather than silently omitting them.
+  std::string procs_q =
+      "select n.nspname, p.proname, p.oid::text "
+      "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
+      "where p.prokind = 'p' and n.nspname in ('sys', 'pg_catalog')";
+  try {
+    pqxx::result pr = w.exec(procs_q);
+    for (auto row : pr) {
+      builtin_catalog::target t;
+      t.target_kind = builtin_catalog::kind::standalone_procedure;
+      t.schema = lower(row[0].as<string>());
+      t.name = lower(row[1].as<string>());
+      t.signature = t.name + "()";
+      t.id = builtin_catalog::make_target_id(t.target_kind, t.schema, "",
+                                             t.name, t.signature, 1, {});
+      t.targetable = false;
+      t.filter_reason = "standalone_procedure_args_unsupported";
+      t.family = "oracle_builtin_proc";
+      builtin.add(t);
+    }
+  } catch (const std::exception &) {
+    // Older versions do not have prokind='p' rows; nothing to add.
   }
 }
 
@@ -1008,6 +1352,24 @@ dut_exec_result dut_libpq::execute(const std::string &stmt,
 {
     dut_exec_result out;
     auto start = std::chrono::steady_clock::now();
+    auto run_script = [&](const std::string &script, long *rows,
+                          dut_exec_result *cap) {
+	static const std::string marker = "/*sqlsmith-statement-boundary*/";
+	size_t pos = script.find(marker);
+	if (pos == std::string::npos) {
+	    command(script, rows, cap);
+	    return;
+	}
+	size_t begin = 0;
+	while (pos != std::string::npos) {
+	    std::string part = script.substr(begin, pos - begin);
+	    if (part.find_first_not_of(" \t\r\n") != std::string::npos)
+		command(part);
+	    begin = pos + marker.size();
+	    pos = script.find(marker, begin);
+	}
+	command(script.substr(begin), rows, cap);
+    };
     try {
 	if (libpq_autocommit_statement(stmt, autocommit_hint)) {
 	    if (stmt.compare(0, 16, "create database ") == 0) {
@@ -1019,12 +1381,12 @@ dut_exec_result dut_libpq::execute(const std::string &stmt,
 		    command(stmt, &out.rows, &out);
 		}
 	    } else {
-		command(stmt, &out.rows, &out);
+		run_script(stmt, &out.rows, &out);
 	    }
 	} else {
 	    command("ROLLBACK;");
 	    command("BEGIN;");
-	    command(stmt, &out.rows, &out);
+	    run_script(stmt, &out.rows, &out);
 	    command("ROLLBACK;");
 	}
     } catch (const dut::failure &e) {

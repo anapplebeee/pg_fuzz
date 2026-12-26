@@ -199,7 +199,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|builtin-sweep|builtin-inventory)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -244,6 +244,8 @@ int main(int argc, char *argv[])
       "    --minimize=FILE      minimize a failing SQL file against --target and exit" << endl <<
       "    --generator=NAME     select generator: pg | ivorysql_oracle | oracle" << endl <<
       "    --skip-ivory-unsupported with --generator=oracle, skip families IvorySQL does not support" << endl <<
+      "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (Oracle mode)" << endl <<
+      "    --builtin-inventory=PATH write the live built-in catalog inventory JSON to PATH" << endl <<
       "    --verbose            emit progress output" << endl <<
       "    --version            print version information and exit" << endl <<
       "    --help               print available command line options and exit" << endl;
@@ -403,6 +405,16 @@ int main(int argc, char *argv[])
       else if (oracle_mode)
         dialect = "ivory-oracle";
 
+      bool builtin_sweep_enabled = options.count("builtin-sweep") &&
+          options["builtin-sweep"] != "0" &&
+          options["builtin-sweep"] != "false" &&
+          options["builtin-sweep"] != "off";
+      if (builtin_sweep_enabled && !oracle_mode) {
+        cerr << "--builtin-sweep currently requires an Oracle-compatible "
+                "target/generator (ivorysql_oracle or oracle)" << endl;
+        return 2;
+      }
+
       run_report::run_config rcfg;
       rcfg.version = GITREV;
       rcfg.seed = seed;
@@ -423,6 +435,30 @@ int main(int argc, char *argv[])
 
       run_report::reporter reporter;
       reporter.begin(rcfg);
+
+      if (!options.count("sqlite") && !options.count("monetdb")) {
+        string inv_path;
+        if (options.count("builtin-inventory"))
+          inv_path = options["builtin-inventory"];
+        else if (!reporter.run_dir().empty())
+          inv_path = reporter.run_dir() + "/builtin_inventory.json";
+        if (!inv_path.empty()) {
+          ofstream inv(inv_path, ios::binary | ios::trunc);
+          if (inv) {
+            string inv_dialect = dialect;
+            if (schema->generator)
+              inv_dialect = generator_kind_name(schema->generator->kind());
+            builtin_catalog::write_inventory_json(
+                inv, schema->builtin, inv_dialect, server_version, compat_mode);
+            inv.close();
+            cerr << "builtin inventory: " << inv_path << " (targets="
+                 << schema->builtin.targets.size() << ")" << endl;
+          } else {
+            cerr << "warning: cannot write builtin inventory to " << inv_path
+                 << endl;
+          }
+        }
+      }
 
       vector<shared_ptr<logger> > loggers;
       loggers.push_back(make_shared<impedance_feedback>());
@@ -551,26 +587,9 @@ int main(int argc, char *argv[])
       long queries_generated = 0;
       long generation_failures = 0;
       auto loop_start = steady_clock::now();
-      while (max_queries < 0 || queries_generated < max_queries) {
-        if (max_seconds >= 0 &&
-            duration_cast<milliseconds>(steady_clock::now() - loop_start)
-                    .count() >= max_seconds * 1000)
-          break;
 
-        shared_ptr<prod> gen;
-        try {
-          gen = statement_factory(&scope);
-        } catch (const std::exception &e) {
-          reporter.note_generation_failure();
-          if (++generation_failures > 100) {
-            cerr << "generation failed repeatedly: " << e.what() << endl;
-            break;
-          }
-          continue;
-        }
-        generation_failures = 0;
+      auto run_generated = [&](shared_ptr<prod> gen, bool sweep) {
         ++queries_generated;
-
         string family = last_statement_family();
         bool autocommit = last_statement_autocommit();
         ostringstream sql;
@@ -593,6 +612,9 @@ int main(int argc, char *argv[])
         rec.result_checked = gen->result_checked();
         rec.result_digest = result.digest;
         rec.result_preview = result.first_row;
+        rec.target_ids = gen->coverage_target_ids();
+        rec.check_kind = gen->check_kind();
+        rec.sweep = sweep;
 
         if (result.ok) {
           if (rec.result_checked &&
@@ -669,6 +691,106 @@ int main(int argc, char *argv[])
         if (result.broken) {
           this_thread::sleep_for(milliseconds(1000));
         }
+      };
+
+      if (builtin_sweep_enabled) {
+        vector<const builtin_catalog::target *> sweep_targets;
+        for (const auto &t : schema->builtin.targets) {
+          if (!t.targetable)
+            continue;
+          if (options.count("safe-only") &&
+              t.risk_class != builtin_catalog::risk::pure)
+            continue;
+          sweep_targets.push_back(&t);
+        }
+        auto priority = [](const builtin_catalog::target &t) {
+          if (t.target_kind == builtin_catalog::kind::scalar ||
+              t.target_kind == builtin_catalog::kind::aggregate ||
+              t.target_kind == builtin_catalog::kind::window_function ||
+              t.target_kind == builtin_catalog::kind::set_returning)
+            return 0;
+          switch (t.risk_class) {
+          case builtin_catalog::risk::pure: return 1;
+          case builtin_catalog::risk::session_state: return 2;
+          case builtin_catalog::risk::transaction: return 3;
+          case builtin_catalog::risk::resource: return 4;
+          default: return 5;
+          }
+        };
+        stable_sort(sweep_targets.begin(), sweep_targets.end(),
+                    [&](const builtin_catalog::target *a,
+                        const builtin_catalog::target *b) {
+                      int pa = priority(*a), pb = priority(*b);
+                      if (pa != pb)
+                        return pa < pb;
+                      return a->id < b->id;
+                    });
+        cerr << "builtin sweep: " << sweep_targets.size()
+             << " targetable built-in targets" << endl;
+        size_t sweep_done = 0;
+        for (const auto *t : sweep_targets) {
+          if (max_seconds >= 0 &&
+              duration_cast<milliseconds>(steady_clock::now() - loop_start)
+                      .count() >= max_seconds * 1000)
+            break;
+          try {
+            shared_ptr<prod> gen =
+                make_builtin_target_production(&scope, *t, true);
+            bool autocommit = t->risk_class ==
+                builtin_catalog::risk::pure;
+            if (t->package == "dbms_transaction" &&
+                (t->name == "commit" || t->name == "rollback"))
+              autocommit = true;
+            set_last_statement_meta(t->family, autocommit,
+                                    t->risk_class ==
+                                        builtin_catalog::risk::pure);
+            run_generated(gen, true);
+          } catch (const std::exception &e) {
+            reporter.note_generation_failure();
+            ++queries_generated;
+            run_report::query_record rec;
+            rec.index = queries_generated;
+            rec.family = t->family;
+            rec.executed = false;
+            rec.status = "skipped";
+            rec.target_ids = {t->id};
+            rec.sweep = true;
+            rec.message = e.what();
+            reporter.query(rec);
+            if (options.count("verbose"))
+              cerr << "builtin sweep generation failed for " << t->id << ": "
+                   << e.what() << endl;
+          }
+          ++sweep_done;
+          if (options.count("verbose") && sweep_done % 50 == 0)
+            cerr << "builtin sweep " << sweep_done << "/"
+                 << sweep_targets.size() << endl;
+        }
+        cerr << "builtin sweep finished: " << sweep_done << "/"
+             << sweep_targets.size() << " targets in "
+             << duration_cast<milliseconds>(steady_clock::now() - loop_start)
+                    .count() << " ms" << endl;
+      }
+
+      while (max_queries < 0 || queries_generated < max_queries) {
+        if (max_seconds >= 0 &&
+            duration_cast<milliseconds>(steady_clock::now() - loop_start)
+                    .count() >= max_seconds * 1000)
+          break;
+
+        shared_ptr<prod> gen;
+        try {
+          gen = statement_factory(&scope);
+        } catch (const std::exception &e) {
+          reporter.note_generation_failure();
+          if (++generation_failures > 100) {
+            cerr << "generation failed repeatedly: " << e.what() << endl;
+            break;
+          }
+          continue;
+        }
+        generation_failures = 0;
+        run_generated(gen, false);
       }
       }
 

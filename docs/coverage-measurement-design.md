@@ -392,13 +392,20 @@ python3 coverage_report.py --dialect ivorysql_oracle \
 
 ```text
 Dialect: ivorysql_oracle (generator ivorysql_oracle)
-Queries: 6540 records, verified=5723, accepted=5817
-Grammar: productions 124/125 live (124/129 total), families 166/188, constructs 38/45
-Functions: 547/1495 (36.59%)
-Features: 11/11 (100.00%)
-Packages: 9/12 packages, 27/75 members
-Types: 71/80 (88.75%)
+Queries: 2716 records, verified=2716, accepted=2716
+Grammar: productions 2/125 live (2/129 total), families 3/192, constructs 15/45
+Functions: 2634/2634 (100.00%)
+Features: 1/11 (9.09%)
+Types: 66/80 (82.50%)
+Packages: 12/12 packages, 82/82 members
+Built-in catalog: 2716/4541 targetable (1825 filtered); function matrix verified=2634/2634, executed=2634/2634
+Built-in package calls: functions verified=23/23 executed=23/23; procedures verified=59/59 executed=59/59
+Risk classes: A=pure: verified 2652/2652 (executed 2652); D=resource: verified 37/37 (executed 37); B=session_state: verified 21/21 (executed 21); C=transaction: verified 6/6 (executed 6)
 ```
+
+说明：以上是 2026-12-26 `--builtin-sweep` 定向证据的摘要，其中
+`Functions` 一行是 inventory targetable 内置函数矩阵口径；`Grammar/Features`
+不是本次 builtin sweep 的覆盖目标，因此在报告中如实显示为未覆盖状态。
 
 ### 8.3 报告 JSON 结构
 

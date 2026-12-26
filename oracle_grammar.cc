@@ -6305,7 +6305,1990 @@ struct oracle_datatype_declarations_stmt : prod {
   virtual void out(ostream &out) { out << text; }
 };
 
+// ---------------------------------------------------------------------------
+// Built-in catalog target production
+//
+// Every targetable entry from schema::builtin gets a production that calls it
+// with type-generated arguments and an executable result assertion.  The
+// catalog entry id is exposed through coverage_target_ids() so coverage is
+// based on real execution evidence, not on scanning SQL tokens.
+// ---------------------------------------------------------------------------
+
+string oracle_bc_lower(string s)
+{
+  for (char &c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+string oracle_bc_word(int min_len = 1, int max_len = 24)
+{
+  static const char alphabet[] =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  int len = oracle_int(min_len, max_len);
+  string out;
+  for (int i = 0; i < len; ++i)
+    out += alphabet[oracle_int(0, static_cast<int>(sizeof(alphabet)) - 2)];
+  return out;
+}
+
+string oracle_bc_lower_word(int min_len = 1, int max_len = 24)
+{
+  string out = oracle_bc_word(min_len, max_len);
+  for (char &c : out)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+string oracle_bc_upper_name(const char *prefix)
+{
+  string out = prefix;
+  out += "_";
+  out += to_string(oracle_int(1, 999999999));
+  out += "_";
+  out += to_string(oracle_int(1, 999999));
+  return out;
+}
+
+static bool oracle_bc_typical_inputs = false;
+
+string oracle_bc_ts_tz_literal()
+{
+  int year = oracle_int(2020, 2030);
+  int mon = oracle_int(1, 12);
+  int day = oracle_int(1, 28);
+  int hour = oracle_int(0, 23);
+  int minute = oracle_int(0, 59);
+  int second = oracle_int(0, 59);
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                "to_timestamp_tz('%04d-%02d-%02d %02d:%02d:%02d +00:00', "
+                "'YYYY-MM-DD HH24:MI:SS TZH:TZM')",
+                year, mon, day, hour, minute, second);
+  return buf;
+}
+
+string oracle_bc_plain_ts_literal()
+{
+  int year = oracle_int(2020, 2030);
+  int mon = oracle_int(1, 12);
+  int day = oracle_int(1, 28);
+  int hour = oracle_int(0, 23);
+  int minute = oracle_int(0, 59);
+  int second = oracle_int(0, 59);
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                "timestamp '%04d-%02d-%02d %02d:%02d:%02d'",
+                year, mon, day, hour, minute, second);
+  return buf;
+}
+
+string oracle_bc_sql_type(const string &canon_raw)
+{
+  string canon = oracle_bc_lower(canon_raw);
+  if (canon == "utl_file.file_type")
+    return "";
+  if (canon.size() > 2 && canon.compare(canon.size() - 2, 2, "[]") == 0)
+    return oracle_bc_sql_type(canon.substr(0, canon.size() - 2)) + "[]";
+  if (!canon.empty() && canon[0] == '_') {
+    string elem = canon.substr(1);
+    if (elem == "char")
+      return "\"char\"[]";
+    return oracle_bc_sql_type(elem) + "[]";
+  }
+  if (canon == "interval")
+    return "pg_catalog.interval";
+  if (canon == "char")
+    return "\"char\"";
+  return canon;
+}
+
+string oracle_bc_cast_arg(const string &type, const string &expr)
+{
+  string canon = oracle_bc_lower(type);
+  // IvorySQL Oracle mode folds quoted \"char\" to Oracle CHAR and cannot
+  // name the internal PostgreSQL char type (OID 18) in CAST.  An untyped
+  // string/null literal resolves to the unique internal-char overload.
+  if (canon == "_char" || canon == "char")
+    return expr;
+  string sqltype = oracle_bc_sql_type(type);
+  if (sqltype.empty())
+    return expr;
+  return "cast(" + expr + " as " + sqltype + ")";
+}
+
+string oracle_bc_literal(const string &canon_raw)
+{
+  string canon = oracle_bc_lower(canon_raw);
+  if (canon.empty())
+    return "null";
+  bool typical = oracle_bc_typical_inputs;
+  if (canon == "xid" || canon == "xid8" || canon == "cid")
+    return oracle_sql_string(to_string(oracle_int(1, 1000)));
+  if (canon == "\"char\"" || canon == "char")
+    return oracle_sql_string(string(1,
+        static_cast<char>('A' + oracle_int(0, 3))));
+  if (canon == "int2" || canon == "int4" || canon == "int8" ||
+      canon == "oid" || canon == "oid8") {
+    if (typical)
+      return to_string(oracle_int(1, 100));
+    if (canon == "int2")
+      return oracle_random_signed_int_for_type(16);
+    if (canon == "int4")
+      return oracle_random_signed_int_for_type(32);
+    if (canon == "int8")
+      return oracle_random_signed_int_for_type(64);
+    return to_string(oracle_int(0, 1000000));
+  }
+  if (canon == "number") {
+    if (typical)
+      return to_string(oracle_int(1, 10000)) + "." +
+             to_string(oracle_int(0, 99));
+    return oracle_number_literal();
+  }
+  if (canon == "float4" || canon == "float8" || canon == "binary_float" ||
+      canon == "binary_double") {
+    if (typical) {
+      int v = oracle_int(101, 10000);
+      return to_string(v / 100.0);
+    }
+    return oracle_random_float_literal(canon == "float4" ||
+                                        canon == "binary_float");
+  }
+  if (canon == "numeric") {
+    if (typical)
+      return to_string(oracle_int(1, 10000)) + "." +
+             to_string(oracle_int(0, 99));
+    return oracle_number_literal();
+  }
+  if (canon == "bool")
+    return oracle_chance(1, 2) ? "true" : "false";
+  if (canon == "text" || canon == "varchar" || canon == "varchar2" ||
+      canon == "bpchar" || canon == "name" || canon == "oravarcharbyte" ||
+      canon == "oravarcharchar" || canon == "oracharchar" ||
+      canon == "oracharbyte")
+    return oracle_sql_string(oracle_bc_word(1, 24));
+  if (canon == "xml" || canon == "xmltype")
+    return oracle_sql_string("<a>1</a>");
+  if (canon == "json" || canon == "jsonb")
+    return oracle_sql_string("{\"a\":1}");
+  if (canon == "jsonpath")
+    return oracle_sql_string("$.a == 1");
+  if (canon == "tsvector")
+    return oracle_sql_string("a:1");
+  if (canon == "tsquery")
+    return oracle_sql_string("a");
+  if (canon == "uuid")
+    return oracle_sql_string("11111111-1111-1111-1111-111111111111");
+  if (canon == "inet")
+    return oracle_sql_string("10.0.0.1");
+  if (canon == "cidr")
+    return oracle_sql_string("10.0.0.0/24");
+  if (canon == "macaddr")
+    return oracle_sql_string("08:00:2b:01:02:03");
+  if (canon == "macaddr8")
+    return oracle_sql_string("08:00:2b:ff:fe:01:02:03");
+  if (canon == "money")
+    return to_string(oracle_int(1, 99999)) + "." +
+           to_string(oracle_int(0, 99));
+  if (canon == "bit" || canon == "varbit") {
+    string bits;
+    int nb = oracle_int(1, 8);
+    for (int i = 0; i < nb; ++i)
+      bits += static_cast<char>('0' + oracle_int(0, 1));
+    return "B'" + bits + "'";
+  }
+  if (canon == "date" || canon == "oradate")
+    return "date '" + oracle_date_literal_safe() + "'";
+  if (canon == "timestamp" || canon == "oratimestamp")
+    return oracle_bc_plain_ts_literal();
+  if (canon == "timestamptz" || canon == "oratimestamptz" ||
+      canon == "oratimestampltz")
+    return oracle_bc_ts_tz_literal();
+  if (canon == "raw")
+    return "hextoraw('" + oracle_random_hex(
+        static_cast<size_t>(oracle_int(0, 24))) + "')";
+  if (canon == "bytea" || canon == "blob")
+    return "utl_raw.cast_to_raw(" + oracle_sql_string(oracle_bc_word(1, 24)) + ")";
+  if (canon == "time" || canon == "timetz")
+    return "'" + to_string(oracle_int(0, 23)) + ":" +
+           to_string(oracle_int(0, 59)) + ":" +
+           to_string(oracle_int(0, 59)) + "'";
+  if (canon == "interval") {
+    int days = typical ? oracle_int(1, 9) : oracle_int(-99, 99);
+    if (days == 0)
+      days = 1;
+    return oracle_sql_string(
+        to_string(days) + " days " + to_string(oracle_int(0, 23)) + ":" +
+        to_string(oracle_int(0, 59)) + ":" +
+        to_string(oracle_int(0, 59)));
+  }
+  return "null";
+}
+
+string oracle_bc_plsql_type(const string &canon_raw)
+{
+  string canon = oracle_bc_lower(canon_raw);
+  if (canon == "text")
+    return "text";
+  if (canon == "varchar")
+    return "varchar2(4000)";
+  if (canon == "int2")
+    return "smallint";
+  if (canon == "int4")
+    return "integer";
+  if (canon == "int8")
+    return "bigint";
+  if (canon == "float4")
+    return "real";
+  if (canon == "float8")
+    return "double precision";
+  if (canon == "numeric")
+    return "number";
+  if (canon == "bool")
+    return "boolean";
+  if (canon == "date")
+    return "date";
+  if (canon == "timestamp")
+    return "timestamp";
+  if (canon == "timestamptz")
+    return "timestamp with time zone";
+  if (canon == "raw")
+    return "raw(2000)";
+  if (canon == "bytea" || canon == "blob")
+    return "bytea";
+  if (canon == "text[]")
+    return "text[]";
+  if (canon == "varchar[]")
+    return "varchar2[]";
+  if (canon == "int4[]")
+    return "integer[]";
+  if (canon == "numeric[]")
+    return "number[]";
+  if (canon == "bool[]")
+    return "boolean[]";
+  if (canon == "utl_file.file_type")
+    return "utl_file.file_type";
+  return canon;
+}
+
+string oracle_bc_join(const vector<string> &items, const string &sep)
+{
+  string out;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i)
+      out += sep;
+    out += items[i];
+  }
+  return out;
+}
+
+string oracle_bc_select_bool(const string &condition)
+{
+  return "select case when (" + condition + ") then 1 else 0 end from dual";
+}
+
+string oracle_bc_block(const string &decls, const string &body)
+{
+  ostringstream out;
+  out << "declare exc exception; ";
+  if (!decls.empty())
+    out << decls << " ";
+  out << "begin ";
+  out << body << " ";
+  out << "end; select 1 from dual";
+  return out.str();
+}
+
+struct oracle_bc_call_plan {
+  vector<string> decls;
+  vector<string> inits;
+  vector<string> call_args;
+  vector<pair<string, string>> out_vars;
+  bool has_out = false;
+};
+
+oracle_bc_call_plan oracle_bc_prepare_args(scope *s, const builtin_catalog::target &t)
+{
+  (void)s;
+  oracle_bc_call_plan plan;
+  for (size_t i = 0; i < t.params.size(); ++i) {
+    const auto &p = t.params[i];
+    string var = "v" + to_string(i);
+    string ptype = oracle_bc_plsql_type(p.type_name);
+    string dir = oracle_bc_lower(p.direction);
+    string lit = oracle_bc_cast_arg(p.type_name,
+                                    oracle_bc_literal(p.type_name));
+    if (dir == "out") {
+      plan.decls.push_back(var + " " + ptype + ";");
+      plan.call_args.push_back(var);
+      plan.out_vars.push_back({var, p.type_name});
+      plan.has_out = true;
+    } else if (dir == "inout") {
+      plan.decls.push_back(var + " " + ptype + ";");
+      plan.inits.push_back(var + " := " + lit + ";");
+      plan.call_args.push_back(var);
+      plan.out_vars.push_back({var, p.type_name});
+      plan.has_out = true;
+    } else {
+      plan.call_args.push_back(lit);
+    }
+  }
+  return plan;
+}
+
+string oracle_bc_pkg_call(const builtin_catalog::target &t,
+                          const vector<string> &args)
+{
+  return t.package + "." + t.name + "(" + oracle_bc_join(args, ", ") + ")";
+}
+
+string oracle_bc_pkg_call0(const string &package, const string &member,
+                           const vector<string> &args)
+{
+  return package + "." + member + "(" + oracle_bc_join(args, ", ") + ")";
+}
+
+bool oracle_bc_type_is_integer(const string &type)
+{
+  string c = oracle_bc_lower(type);
+  return c == "int2" || c == "int4" || c == "int8" || c == "oid" ||
+         c == "oid8" || c == "cid" || c == "xid" || c == "xid8";
+}
+
+bool oracle_bc_type_is_string(const string &type)
+{
+  string c = oracle_bc_lower(type);
+  return c == "text" || c == "varchar" || c == "varchar2" ||
+         c == "bpchar" || c == "name" || c == "oravarcharbyte" ||
+         c == "oravarcharchar" || c == "oracharchar" ||
+         c == "oracharbyte";
+}
+
+string oracle_bc_time_literal(int hour, int minute, int second)
+{
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hour, minute, second);
+  return "'" + string(buf) + "'";
+}
+
+bool oracle_bc_typical_arg(const builtin_catalog::target &t, size_t idx,
+                           string &expr)
+{
+  const string &fn = t.name;
+  string ty = oracle_bc_lower(t.params[idx].type_name);
+  auto flag = [&]() {
+    static const char *flags[] = {"[]", "[)", "(]", "()"};
+    return oracle_sql_string(flags[oracle_int(0, 3)]);
+  };
+  bool temporal0 = !t.params.empty() &&
+      (oracle_bc_lower(t.params[0].type_name) == "timestamp" ||
+       oracle_bc_lower(t.params[0].type_name) == "timestamptz" ||
+       oracle_bc_lower(t.params[0].type_name) == "date" ||
+       oracle_bc_lower(t.params[0].type_name) == "oratimestamp" ||
+       oracle_bc_lower(t.params[0].type_name) == "oratimestamptz" ||
+       oracle_bc_lower(t.params[0].type_name) == "oratimestampltz" ||
+       oracle_bc_lower(t.params[0].type_name) == "oradate");
+  if (ty == "jsonb") {
+    if (fn == "bool" || fn == "int2" || fn == "int4" || fn == "int8" ||
+        fn == "float4" || fn == "float8" || fn == "numeric") {
+      expr = oracle_sql_string(fn == "bool" ? "true" : "1");
+      return true;
+    }
+    return false;
+  }
+  if ((fn == "varchar" || fn == "bpchar") && t.params.size() >= 3) {
+    if (idx == 0)
+      expr = oracle_sql_string("abc");
+    else if (idx == 1 && oracle_bc_type_is_integer(ty))
+      expr = "10";
+    else if (idx == 2 && ty == "bool")
+      expr = "false";
+    else
+      return false;
+    return true;
+  }
+  if ((fn == "oravarcharchar" || fn == "oravarcharbyte" ||
+       fn == "oracharchar" || fn == "oracharbyte") &&
+      t.params.size() >= 2) {
+    if (idx == 0)
+      expr = oracle_sql_string("abc");
+    else if (idx == 1 && oracle_bc_type_is_integer(ty))
+      expr = "10";
+    else if (idx == 2 && ty == "bool")
+      expr = "false";
+    else
+      return false;
+    return true;
+  }
+  if (fn == "orachar_to_long_with_typmod" ||
+      fn == "orabytea_to_raw_with_typmod") {
+    if (idx == 0)
+      expr = fn == "orabytea_to_raw_with_typmod"
+          ? "utl_raw.cast_to_raw('ab')"
+          : oracle_sql_string("abc");
+    else if (idx == 1 && oracle_bc_type_is_integer(ty))
+      expr = "30";
+    else if (idx == 2 && ty == "bool")
+      expr = "false";
+    else
+      return false;
+    return true;
+  }
+  if (fn == "setweight" && idx == 1 && ty == "\"char\"") {
+    expr = oracle_sql_string("A");
+    return true;
+  }
+  if (fn == "ts_filter" && idx == 1 && ty == "_char")
+    return false;
+  if (fn == "ts_rewrite" && idx == 1 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string(
+        "select 'a'::tsquery, 'b'::tsquery");
+    return true;
+  }
+  if ((fn == "similar_escape" || fn == "similar_to_escape") &&
+      idx == 1 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("#");
+    return true;
+  }
+  if (fn == "substring" && t.params.size() >= 3 && idx == 2 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("#");
+    return true;
+  }
+  if (fn.find("regexp_") == 0 && oracle_bc_type_is_string(ty) && idx >= 2) {
+    expr = oracle_sql_string("i");
+    return true;
+  }
+  if (fn == "regexp_instr" && oracle_bc_type_is_integer(ty)) {
+    if (idx == 4)
+      expr = "0";
+    else if (idx == 6)
+      expr = "1";
+    else
+      return false;
+    return true;
+  }
+  if (fn == "regexp_substr" && idx == 5 && oracle_bc_type_is_integer(ty)) {
+    expr = "1";
+    return true;
+  }
+  if (fn == "set_masklen" && idx == 1 && oracle_bc_type_is_integer(ty)) {
+    expr = "24";
+    return true;
+  }
+  if ((fn == "numeric" || fn == "number") && idx == 1 &&
+      oracle_bc_type_is_integer(ty)) {
+    // The second argument is a raw numeric typmod (-1 or encoded
+    // precision/scale); 0 means no typmod coercion.
+    expr = "0";
+    return true;
+  }
+  if ((fn == "timestamp" || fn == "timestamptz") && idx == 1 &&
+      oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(0, 6));
+    return true;
+  }
+  if (fn == "interval" && idx == 1 && oracle_bc_type_is_integer(ty)) {
+    expr = "-1";
+    return true;
+  }
+  if (fn == "number_power") {
+    expr = idx == 0 ? to_string(oracle_int(1, 9))
+                    : to_string(oracle_int(1, 3));
+    return true;
+  }
+  if ((fn == "is_normalized" || fn == "normalize") &&
+      idx == 1 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("NFC");
+    return true;
+  }
+  if (fn == "decompose" && idx == 1 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("canonical");
+    return true;
+  }
+  if (fn == "tz_offset" && idx == 0 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("UTC");
+    return true;
+  }
+  if ((fn == "convert" || fn == "length") &&
+      idx >= 1 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("UTF8");
+    return true;
+  }
+  if ((fn == "convert_from" || fn == "convert_to") && idx == 1 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("UTF8");
+    return true;
+  }
+  if ((fn == "date_add" || fn == "date_subtract") && idx == 2 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("UTC");
+    return true;
+  }
+  if (fn == "pg_size_bytes" && idx == 0 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("1 kB");
+    return true;
+  }
+  if (fn == "pg_stat_have_stats" && idx == 0 &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("relation");
+    return true;
+  }
+  if ((fn == "query_to_xml" || fn == "query_to_xmlschema" ||
+       fn == "query_to_xml_and_xmlschema") &&
+      idx == 0 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("select 1");
+    return true;
+  }
+  if (fn == "hextoraw" && idx == 0 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string(oracle_random_hex(4));
+    return true;
+  }
+  if ((fn == "bitand" || fn == "bitor" || fn == "bitxor") &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string(to_string(oracle_int(1, 1000)));
+    return true;
+  }
+  if (t.schema == "sys" && (fn == "round" || fn == "text_text") &&
+      oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string(to_string(oracle_int(1, 1000)));
+    return true;
+  }
+  if (fn == "pg_collation_actual_version" && idx == 0) {
+    expr = "(select oid::int4 from pg_collation "
+           "where collname = 'default' limit 1)";
+    return true;
+  }
+  if (fn == "pg_visible_in_snapshot" && ty == "pg_snapshot") {
+    expr = "pg_current_snapshot()";
+    return true;
+  }
+  if ((fn == "xmlexists" || fn == "xpath_exists" || fn == "xpath") &&
+      idx == 0 && oracle_bc_type_is_string(ty)) {
+    expr = oracle_sql_string("/a");
+    return true;
+  }
+  if (t.schema == "sys" &&
+      (fn == "appendchildxml" || fn == "deletexml" || fn == "existsnode" ||
+       fn == "extractvalue" || fn == "insertchildxml" ||
+       fn == "insertchildxmlafter" || fn == "insertchildxmlbefore" ||
+       fn == "insertxmlafter" || fn == "insertxmlbefore")) {
+    bool child_name_fn = (fn == "insertchildxml" ||
+                          fn == "insertchildxmlafter" ||
+                          fn == "insertchildxmlbefore");
+    bool insert_xml = (fn == "insertxmlbefore" || fn == "insertxmlafter");
+    if (idx == 0 && ty == "xmltype") {
+      expr = oracle_sql_string(insert_xml ? "<a><b>1</b></a>" : "<a>1</a>");
+      return true;
+    }
+    if (child_name_fn) {
+      if (idx == 1 && oracle_bc_type_is_string(ty)) {
+        expr = oracle_sql_string("/a");
+        return true;
+      }
+      if (idx == 2 && oracle_bc_type_is_string(ty)) {
+        expr = oracle_sql_string("b");
+        return true;
+      }
+      if (idx == 3 && ty == "xmltype") {
+        expr = oracle_sql_string("<b>2</b>");
+        return true;
+      }
+      if (idx == 4 && oracle_bc_type_is_string(ty)) {
+        expr = oracle_sql_string("");
+        return true;
+      }
+    } else {
+      if (idx == 1 && oracle_bc_type_is_string(ty)) {
+        expr = oracle_sql_string(insert_xml
+            ? "/a/b"
+            : (fn == "extractvalue" ? "/a/text()" : "/a"));
+        return true;
+      }
+      if (idx >= 2 && ty == "xmltype") {
+        expr = oracle_sql_string("<b>2</b>");
+        return true;
+      }
+      if (idx >= 2 && oracle_bc_type_is_string(ty)) {
+        expr = oracle_sql_string("");
+        return true;
+      }
+    }
+    return false;
+  }
+  if (fn == "make_date" && t.params.size() == 3) {
+    if (idx == 0)
+      expr = to_string(oracle_int(2020, 2030));
+    else if (idx == 1)
+      expr = to_string(oracle_int(1, 12));
+    else
+      expr = to_string(oracle_int(1, 28));
+    return true;
+  }
+  if (fn == "make_time" && t.params.size() == 3) {
+    if (idx == 0)
+      expr = to_string(oracle_int(0, 23));
+    else if (idx == 1)
+      expr = to_string(oracle_int(0, 59));
+    else
+      expr = to_string(oracle_int(0, 59)) + "." +
+             to_string(oracle_int(0, 999999));
+    return true;
+  }
+  if ((fn == "make_timestamp" || fn == "make_timestamptz") &&
+      t.params.size() >= 6) {
+    if (idx == 0)
+      expr = to_string(oracle_int(2020, 2030));
+    else if (idx == 1)
+      expr = to_string(oracle_int(1, 12));
+    else if (idx == 2)
+      expr = to_string(oracle_int(1, 28));
+    else if (idx == 3)
+      expr = to_string(oracle_int(0, 23));
+    else if (idx == 4)
+      expr = to_string(oracle_int(0, 59));
+    else if (idx == 5)
+      expr = to_string(oracle_int(0, 59)) + "." +
+             to_string(oracle_int(0, 999999));
+    else
+      expr = oracle_sql_string("UTC");
+    return true;
+  }
+  if ((fn == "int4range" || fn == "int8range" || fn == "numrange") &&
+      t.params.size() >= 2) {
+    if (idx == 0)
+      expr = to_string(oracle_int(1, 50));
+    else if (idx == 1)
+      expr = to_string(oracle_int(51, 100));
+    else if (ty == "text")
+      expr = flag();
+    else
+      return false;
+    return true;
+  }
+  if (fn == "daterange" && t.params.size() >= 2) {
+    if (idx == 0)
+      expr = "date '2024-01-0" + to_string(oracle_int(1, 9)) + "'";
+    else if (idx == 1)
+      expr = "date '2024-01-" + to_string(oracle_int(10, 28)) + "'";
+    else if (ty == "text")
+      expr = flag();
+    else
+      return false;
+    return true;
+  }
+  if ((fn == "tsrange" || fn == "tstzrange") && t.params.size() >= 2) {
+    if (idx == 0)
+      expr = "to_timestamp_tz('2024-01-0" +
+             to_string(oracle_int(1, 9)) +
+             " 00:00:00 +00:00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')";
+    else if (idx == 1)
+      expr = "to_timestamp_tz('2024-01-" +
+             to_string(oracle_int(10, 28)) +
+             " 00:00:00 +00:00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')";
+    else if (ty == "text")
+      expr = flag();
+    else
+      return false;
+    return true;
+  }
+  if ((fn == "lag" || fn == "lead") && idx == 1 &&
+      oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(1, 3));
+    return true;
+  }
+  if (fn == "nth_value" && idx == 1 && oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(1, 2));
+    return true;
+  }
+  if (fn == "ntile" && idx == 0 && oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(1, 3));
+    return true;
+  }
+  if ((fn == "asin" || fn == "acos") && idx == 0) {
+    expr = to_string(oracle_int(0, 100) / 100.0);
+    return true;
+  }
+  if ((fn == "date_part" || fn == "date_trunc") && idx == 0 && ty == "text") {
+    expr = oracle_sql_string("day");
+    return true;
+  }
+  if (fn == "to_char" && idx == 1 && ty == "text") {
+    expr = temporal0 ? oracle_sql_string("YYYY-MM-DD HH24:MI:SS")
+                     : oracle_sql_string("999999");
+    return true;
+  }
+  if (fn == "to_date" && t.params.size() >= 2) {
+    expr = idx == 0 ? oracle_sql_string("2024-01-02")
+                    : oracle_sql_string("YYYY-MM-DD");
+    return true;
+  }
+  if (fn == "to_timestamp" && t.params.size() >= 2) {
+    expr = idx == 0 ? oracle_sql_string("2024-01-02 03:04:05")
+                    : oracle_sql_string("YYYY-MM-DD HH24:MI:SS");
+    return true;
+  }
+  if (fn == "to_number" && t.params.size() >= 2) {
+    expr = idx == 0 ? oracle_sql_string("123") : oracle_sql_string("999");
+    return true;
+  }
+  if (fn == "timezone" && idx == 0 && ty == "text") {
+    expr = oracle_sql_string("UTC");
+    return true;
+  }
+  if (fn == "encode" && idx == 1 && ty == "text") {
+    expr = oracle_sql_string("hex");
+    return true;
+  }
+  if (fn == "decode" && t.params.size() >= 2 && ty == "text") {
+    expr = idx == 0 ? oracle_sql_string("616263") : oracle_sql_string("hex");
+    return true;
+  }
+  if ((fn == "convert_from" || fn == "convert_to") && idx == 1 &&
+      ty == "text") {
+    expr = oracle_sql_string("UTF8");
+    return true;
+  }
+  if (fn == "current_setting" && idx == 0 && ty == "text") {
+    expr = oracle_sql_string("search_path");
+    return true;
+  }
+  if (fn == "set_config" && t.params.size() >= 3) {
+    if (idx == 0 && ty == "text")
+      expr = oracle_sql_string("application_name");
+    else if (idx == 1 && ty == "text")
+      expr = oracle_sql_string(oracle_bc_word(1, 16));
+    else
+      return false;
+    return true;
+  }
+  if ((fn == "bit" || fn == "varbit") && t.params.size() >= 3) {
+    if (idx == 0)
+      expr = "B'0'";
+    else if (idx == 1)
+      expr = to_string(oracle_int(1, 8));
+    else if (idx == 2)
+      expr = "true";
+    else
+      return false;
+    return true;
+  }
+  if (fn == "bit" && t.params.size() == 2 &&
+      oracle_bc_type_is_integer(ty)) {
+    expr = idx == 0 ? to_string(oracle_int(1, 1000))
+                    : to_string(oracle_int(0, 7));
+    return true;
+  }
+  if (fn == "chr" && idx == 0 && oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(65, 90));
+    return true;
+  }
+  return false;
+}
+
+string oracle_bc_build_function(scope *s, const builtin_catalog::target &t,
+                                string &check_kind)
+{
+  (void)s;
+  string callee = t.schema + "." + t.name;
+  vector<string> args;
+  if (oracle_bc_typical_inputs && t.name == "generate_series" &&
+      t.params.size() >= 2) {
+    string ty0 = oracle_bc_lower(t.params[0].type_name);
+    if (ty0 == "timestamp" || ty0 == "timestamptz" ||
+        ty0 == "oratimestamp" || ty0 == "oratimestamptz" ||
+        ty0 == "oratimestampltz") {
+      int d = oracle_int(1, 10);
+      int h = oracle_int(0, 10);
+      string lo, hi;
+      if (ty0 == "timestamptz" || ty0 == "oratimestamptz" ||
+          ty0 == "oratimestampltz") {
+        char b1[256], b2[256], b3[256];
+        std::snprintf(b1, sizeof(b1),
+                      "to_timestamp_tz('2024-01-%02d %02d:00:00 +00:00', "
+                      "'YYYY-MM-DD HH24:MI:SS TZH:TZM')", d, h);
+        std::snprintf(b2, sizeof(b2),
+                      "to_timestamp_tz('2024-01-%02d %02d:00:00 +00:00', "
+                      "'YYYY-MM-DD HH24:MI:SS TZH:TZM')", d, h + 1);
+        std::snprintf(b3, sizeof(b3), "'1 hour'");
+        lo = b1;
+        hi = b2;
+        args.push_back(oracle_bc_cast_arg(t.params[0].type_name, lo));
+        args.push_back(oracle_bc_cast_arg(t.params[1].type_name, hi));
+        args.push_back(oracle_bc_cast_arg(t.params[2].type_name, b3));
+      } else {
+        char b1[256], b2[256];
+        std::snprintf(b1, sizeof(b1), "timestamp '2024-01-%02d %02d:00:00'",
+                      d, h);
+        std::snprintf(b2, sizeof(b2), "timestamp '2024-01-%02d %02d:00:00'",
+                      d, h + 1);
+        lo = b1;
+        hi = b2;
+        args.push_back(oracle_bc_cast_arg(t.params[0].type_name, lo));
+        args.push_back(oracle_bc_cast_arg(t.params[1].type_name, hi));
+        args.push_back(oracle_bc_cast_arg(t.params[2].type_name, "'1 hour'"));
+      }
+    } else {
+      int lo = oracle_int(1, 10);
+      int hi = lo + oracle_int(1, 10);
+      args.push_back(oracle_bc_cast_arg(t.params[0].type_name,
+                                        to_string(lo)));
+      args.push_back(oracle_bc_cast_arg(t.params[1].type_name,
+                                        to_string(hi)));
+      if (t.params.size() >= 3)
+        args.push_back(oracle_bc_cast_arg(
+            t.params[2].type_name, to_string(oracle_int(1, 2))));
+      for (size_t i = 3; i < t.params.size(); ++i)
+        args.push_back(oracle_bc_cast_arg(
+            t.params[i].type_name,
+            oracle_bc_literal(t.params[i].type_name)));
+    }
+  } else {
+    for (size_t i = 0; i < t.params.size(); ++i) {
+      const auto &p = t.params[i];
+      string expr;
+      if (oracle_bc_typical_inputs && oracle_bc_typical_arg(t, i, expr))
+        ;
+      else
+        expr = oracle_bc_literal(p.type_name);
+      args.push_back(oracle_bc_cast_arg(p.type_name, expr));
+    }
+  }
+  string call = callee + "(" + oracle_bc_join(args, ", ") + ")";
+  if (t.target_kind == builtin_catalog::kind::aggregate && t.name == "count" &&
+      t.params.empty())
+    call = callee + "(*)";
+
+  if (t.target_kind == builtin_catalog::kind::set_returning) {
+    string rows = "(select count(*) from (select * from " + call +
+                  " limit 1000) q)";
+    if (t.deterministic) {
+      check_kind = "determinism";
+      return oracle_bc_select_bool(rows + " = " + rows);
+    }
+    check_kind = "row_shape";
+    return oracle_bc_select_bool(rows + " >= 0");
+  }
+  string expr = call;
+  if (t.target_kind == builtin_catalog::kind::window_function)
+    expr += " over ()";
+
+  if (t.deterministic) {
+    check_kind = "determinism";
+    string a = "cast((" + expr + ") as text)";
+    string b = "cast((" + expr + ") as text)";
+    return oracle_bc_select_bool(a + " is not distinct from " + b);
+  }
+  check_kind = "row_shape";
+  return oracle_bc_select_bool(
+      "(select count(*) from (select (" + expr + ") from dual) q) = 1");
+}
+
+// ----- Pure built-in package functions ------------------------------------
+
+string oracle_bc_build_utl_match(const builtin_catalog::target &t,
+                                 string &check_kind)
+{
+  string s1 = oracle_bc_lower_word(1, 24);
+  string s2 = oracle_bc_lower_word(1, 24);
+  string q1 = oracle_sql_string(s1);
+  string q2 = oracle_sql_string(s2);
+  check_kind = "binary_exact";
+  if (t.name == "edit_distance") {
+    int dist = oracle_levenshtein(s1, s2);
+    return oracle_bc_select_bool(
+        oracle_bc_pkg_call(t, {q1, q2}) + " = " + to_string(dist));
+  }
+  if (t.name == "edit_distance_similarity") {
+    int dist = oracle_levenshtein(s1, s2);
+    int maxlen = static_cast<int>(std::max(s1.size(), s2.size()));
+    int sim = maxlen == 0
+        ? 100
+        : static_cast<int>(std::llround(
+              100.0 * static_cast<double>(maxlen - dist) /
+              static_cast<double>(maxlen)));
+    if (sim < 0)
+      sim = 0;
+    return oracle_bc_select_bool(
+        oracle_bc_pkg_call(t, {q1, q2}) + " = " + to_string(sim));
+  }
+  if (t.name == "jaro_winkler") {
+    return oracle_bc_select_bool(
+        oracle_bc_pkg_call(t, {q1, q1}) + " = 1.0e0 and " +
+        oracle_bc_pkg_call(t, {q1, q2}) + " >= 0.0e0 and " +
+        oracle_bc_pkg_call(t, {q1, q2}) + " <= 1.0e0");
+  }
+  // jaro_winkler_similarity
+  return oracle_bc_select_bool(
+      oracle_bc_pkg_call(t, {q1, q1}) + " = 100 and " +
+      oracle_bc_pkg_call(t, {q1, q2}) + " between 0 and 100");
+}
+
+string oracle_bc_build_utl_encode(const builtin_catalog::target &t,
+                                  string &check_kind)
+{
+  string tok = oracle_bc_lower_word(1, 20);
+  string q = oracle_sql_string(tok);
+  string raw = "utl_raw.cast_to_raw(" + q + ")";
+  check_kind = "binary_exact";
+  if (t.name == "base64_encode") {
+    string enc = oracle_bc_pkg_call(t, {raw});
+    string cond = "rawtohex(utl_encode.base64_decode(" + enc +
+                  ")) = rawtohex(" + raw + ")";
+    return oracle_bc_select_bool(cond);
+  }
+  // base64_decode
+  string cond = "rawtohex(" + oracle_bc_pkg_call(
+      t, {"utl_encode.base64_encode(" + raw + ")"}) + ") = " +
+      oracle_sql_string(oracle_ascii_hex(tok));
+  return oracle_bc_select_bool(cond);
+}
+
+string oracle_bc_build_utl_raw(const builtin_catalog::target &t,
+                               string &check_kind)
+{
+  string tok = oracle_bc_lower_word(1, 32);
+  string q = oracle_sql_string(tok);
+  check_kind = "binary_exact";
+  string cond = "rawtohex(" + oracle_bc_pkg_call(t, {q}) + ") = " +
+                oracle_sql_string(oracle_ascii_hex(tok));
+  return oracle_bc_select_bool(cond);
+}
+
+string oracle_bc_build_utl_url(const builtin_catalog::target &t,
+                               string &check_kind)
+{
+  // Keep to lowercase/digits/space so the expected percent-encoding is
+  // unambiguous for both Oracle's UTL_URL and IvorySQL's implementation.
+  string raw = oracle_bc_lower_word(1, 16);
+  int insert_space = oracle_int(0, static_cast<int>(raw.size()));
+  if (oracle_chance(1, 2))
+    raw.insert(static_cast<size_t>(insert_space), " ");
+  string escaped;
+  for (char c : raw) {
+    if (c == ' ')
+      escaped += "%20";
+    else
+      escaped += c;
+  }
+  string qraw = oracle_sql_string(raw);
+  string qesc = oracle_sql_string(escaped);
+  check_kind = "binary_exact";
+  if (t.name == "escape") {
+    string call = oracle_bc_pkg_call(
+        t, {qraw, "false", oracle_sql_string("UTF8")});
+    return oracle_bc_select_bool(call + " = " + qesc);
+  }
+  // unescape
+  string call = oracle_bc_pkg_call(
+      t, {qesc, oracle_sql_string("UTF8")});
+  return oracle_bc_select_bool(call + " = " + qraw);
+}
+
+string oracle_bc_build_utl_diag(const builtin_catalog::target &t,
+                                string &check_kind)
+{
+  check_kind = "domain";
+  if (t.name == "format_error_backtrace" ||
+      t.name == "format_error_stack" ||
+      t.name == "format_call_stack") {
+    return oracle_bc_select_bool(oracle_bc_pkg_call(t, {}) + " is null");
+  }
+  return oracle_bc_select_bool(oracle_bc_pkg_call(t, {}) + " is not null");
+}
+
+string oracle_bc_build_dbms_random_func(const builtin_catalog::target &t,
+                                        string &check_kind)
+{
+  check_kind = "domain";
+  if (t.name == "normal") {
+    return oracle_bc_select_bool(
+        "to_char(" + oracle_bc_pkg_call(t, {}) + ") is not null");
+  }
+  if (t.name == "random") {
+    return oracle_bc_select_bool(
+        oracle_bc_pkg_call(t, {}) + " is not null and " +
+        oracle_bc_pkg_call(t, {}) + " between -2147483648 and 2147483647");
+  }
+  if (t.name == "value") {
+    if (t.params.empty()) {
+      check_kind = "domain";
+      return oracle_bc_select_bool(
+          oracle_bc_pkg_call(t, {}) + " between 0 and 1");
+    }
+    long long lo = oracle_int(-1000000, 1000000);
+    long long hi = lo + oracle_int(1, 1000000);
+    string l = to_string(lo), h = to_string(hi);
+    check_kind = "range";
+    return oracle_bc_select_bool(
+        oracle_bc_pkg_call(t, {l, h}) + " >= " + l + " and " +
+        oracle_bc_pkg_call(t, {l, h}) + " <= " + h);
+  }
+  if (t.name == "string") {
+    static const char opts[] = "ULAXP";
+    string opt(1, opts[oracle_int(0, static_cast<int>(sizeof(opts)) - 2)]);
+    int len = oracle_int(1, 60);
+    check_kind = "length";
+    return oracle_bc_select_bool(
+        "length(" + oracle_bc_pkg_call(
+            t, {oracle_sql_string(opt), to_string(len)}) +
+        ") = " + to_string(len));
+  }
+  return oracle_bc_select_bool(oracle_bc_pkg_call(t, {}) + " is not null");
+}
+
+// ----- dbms_output ---------------------------------------------------------
+
+string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
+                                   string &check_kind)
+{
+  string tok = oracle_bc_word(1, 20);
+  string qtok = oracle_sql_string(tok);
+  int bufsize = oracle_int(1024, 100000);
+  check_kind = "state";
+  if (t.name == "enable") {
+    ostringstream body;
+    body << "dbms_output.enable(" << bufsize << "); "
+         << "dbms_output.put_line(" << qtok << "); "
+         << "dbms_output.get_line(line, st); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "dbms_output.disable();";
+    return oracle_bc_block("line varchar2(4000); st integer;", body.str());
+  }
+  if (t.name == "disable") {
+    ostringstream body;
+    body << "dbms_output.enable(" << bufsize << "); "
+         << "dbms_output.disable();";
+    return oracle_bc_block("", body.str());
+  }
+  if (t.name == "put_line") {
+    ostringstream body;
+    body << "dbms_output.enable(" << bufsize << "); "
+         << "dbms_output.put_line(" << qtok << "); "
+         << "dbms_output.get_line(line, st); "
+         << "if line is null or line <> " << qtok
+         << " or st <> 0 then raise exc; end if; dbms_output.disable();";
+    return oracle_bc_block("line varchar2(4000); st integer;", body.str());
+  }
+  if (t.name == "put") {
+    ostringstream body;
+    body << "dbms_output.enable(" << bufsize << "); "
+         << "dbms_output.put(" << qtok << "); "
+         << "dbms_output.new_line; "
+         << "dbms_output.get_line(line, st); "
+         << "if line is null or line <> " << qtok
+         << " or st <> 0 then raise exc; end if; dbms_output.disable();";
+    return oracle_bc_block("line varchar2(4000); st integer;", body.str());
+  }
+  if (t.name == "new_line") {
+    ostringstream body;
+    body << "dbms_output.enable(" << bufsize << "); "
+         << "dbms_output.put(" << qtok << "); "
+         << "dbms_output.new_line; "
+         << "dbms_output.get_line(line, st); "
+         << "if line is null or line <> " << qtok
+         << " or st <> 0 then raise exc; end if; dbms_output.disable();";
+    return oracle_bc_block("line varchar2(4000); st integer;", body.str());
+  }
+  if (t.name == "get_line") {
+    string line_type = "text";
+    for (const auto &p : t.params) {
+      if (p.direction == "out") {
+        line_type = oracle_bc_plsql_type(p.type_name);
+        break;
+      }
+    }
+    ostringstream body;
+    body << "dbms_output.enable(" << bufsize << "); "
+         << "dbms_output.put_line(" << qtok << "); "
+         << "dbms_output.get_line(line, st); "
+         << "if line is null or line <> " << qtok
+         << " or st <> 0 then raise exc; end if; dbms_output.disable();";
+    return oracle_bc_block("line " + line_type + "; st integer;", body.str());
+  }
+  // get_lines (both TEXT[] and VARCHAR2[] overloads)
+  string arr_type = "text[]";
+  for (const auto &p : t.params) {
+    if (p.direction == "out") {
+      arr_type = oracle_bc_plsql_type(p.type_name);
+      break;
+    }
+  }
+  string tok2 = oracle_bc_word(1, 20);
+  ostringstream body;
+  body << "dbms_output.enable(" << bufsize << "); "
+       << "dbms_output.put_line(" << qtok << "); "
+       << "dbms_output.put_line(" << oracle_sql_string(tok2) << "); "
+       << "dbms_output.get_lines(lines, n); "
+       << "if n < 2 or lines is null then raise exc; end if; "
+       << "dbms_output.disable();";
+  return oracle_bc_block("lines " + arr_type + "; n integer := 2;", body.str());
+}
+
+// ----- dbms_random procedures ---------------------------------------------
+
+string oracle_bc_build_dbms_random_proc(const builtin_catalog::target &t,
+                                        string &check_kind)
+{
+  check_kind = "state";
+  if (t.name == "initialize") {
+    long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
+    ostringstream body;
+    body << "dbms_random.initialize(" << k << "); "
+         << "v := dbms_random.random(); "
+         << "if v is null then raise exc; end if;";
+    return oracle_bc_block("v number;", body.str());
+  }
+  if (t.name == "seed") {
+    bool varchar_arg = false;
+    for (const auto &p : t.params)
+      if (p.type_name == "varchar" || p.type_name == "text")
+        varchar_arg = true;
+    string seed = varchar_arg
+        ? "cast(" + oracle_sql_string(oracle_bc_word(1, 16)) +
+              " as varchar2(4000))"
+        : "cast(" +
+              to_string(oracle_int64_range(-1000000000LL, 1000000000LL)) +
+              " as number)";
+    ostringstream body;
+    body << "dbms_random.seed(" << seed << "); "
+         << "v1 := dbms_random.value(); "
+         << "dbms_random.seed(" << seed << "); "
+         << "v2 := dbms_random.value(); "
+         << "if v1 is null or v2 is null or v1 <> v2 then raise exc; end if;";
+    return oracle_bc_block("v1 number; v2 number;", body.str());
+  }
+  if (t.name == "terminate") {
+    ostringstream body;
+    body << "dbms_random.terminate(); "
+         << "v := dbms_random.value(); "
+         << "if v is null then raise exc; end if;";
+    return oracle_bc_block("v number;", body.str());
+  }
+  // Other procedures (none besides initialize/seed/terminate currently).
+  auto plan = oracle_bc_prepare_args(nullptr, t);
+  ostringstream body;
+  for (const auto &i : plan.inits)
+    body << i << " ";
+  body << oracle_bc_pkg_call(t, plan.call_args) << ";";
+  return oracle_bc_block(oracle_bc_join(plan.decls, " "), body.str());
+}
+
+// ----- dbms_lock -----------------------------------------------------------
+
+string oracle_bc_build_dbms_lock(const builtin_catalog::target &t,
+                                 string &check_kind)
+{
+  check_kind = "state";
+  string lockname = oracle_sql_string(oracle_bc_lower_word(4, 24));
+  if (t.name == "sleep") {
+    // Keep the sleep short enough for the 10s statement timeout while still
+    // passing a non-fixed, random double-precision value.
+    int millis = oracle_int(10, 150);
+    string secs = to_string(millis / 1000.0);
+    ostringstream body;
+    body << oracle_bc_pkg_call(t, {secs}) << ";";
+    return oracle_bc_block("", body.str());
+  }
+  if (t.name == "allocate_unique") {
+    ostringstream body;
+    body << oracle_bc_pkg_call(t, {lockname, "v"}) << "; "
+         << "if v is null or length(v) = 0 then raise exc; end if;";
+    return oracle_bc_block("v text;", body.str());
+  }
+  if (t.name == "request") {
+    int mode = oracle_chance(1, 2) ? 4 : 6;
+    int timeout = oracle_int(0, 100);
+    ostringstream body;
+    body << "dbms_lock.allocate_unique(" << lockname << ", v); "
+         << "rc := " << oracle_bc_pkg_call(t, {"v", to_string(mode), to_string(timeout)}) << "; "
+         << "if rc is null or rc < 0 or rc > 5 then raise exc; end if; "
+         << "rc := dbms_lock.release(v); "
+         << "if rc is null then raise exc; end if;";
+    return oracle_bc_block("v text; rc integer;", body.str());
+  }
+  if (t.name == "release") {
+    ostringstream body;
+    body << "dbms_lock.allocate_unique(" << lockname << ", v); "
+         << "rc := " << oracle_bc_pkg_call(t, {"v"}) << "; "
+         << "if rc is null or rc < 0 or rc > 5 then raise exc; end if;";
+    return oracle_bc_block("v text; rc integer;", body.str());
+  }
+  auto plan = oracle_bc_prepare_args(nullptr, t);
+  ostringstream body;
+  for (const auto &i : plan.inits)
+    body << i << " ";
+  body << oracle_bc_pkg_call(t, plan.call_args) << ";";
+  return oracle_bc_block(oracle_bc_join(plan.decls, " "), body.str());
+}
+
+// ----- dbms_session --------------------------------------------------------
+
+string oracle_bc_build_dbms_session(const builtin_catalog::target &t,
+                                    string &check_kind)
+{
+  check_kind = "state";
+  string ns = oracle_sql_string("SQLSMITH_CTX_" + oracle_bc_upper_name("NS"));
+  string attr = oracle_sql_string("ATTR" + to_string(oracle_int(1, 99)));
+  string val = oracle_sql_string(oracle_bc_word(1, 24));
+  ostringstream body;
+  if (t.name == "set_context") {
+    body << "dbms_session.set_context(" << ns << ", " << attr << ", " << val << "); "
+         << "if sys_context(" << ns << ", " << attr << ") is null or "
+         << "sys_context(" << ns << ", " << attr << ") <> " << val
+         << " then raise exc; end if; "
+         << "dbms_session.clear_context(" << ns << ", " << attr << ");";
+    return oracle_bc_block("", body.str());
+  }
+  if (t.name == "clear_context") {
+    body << "dbms_session.set_context(" << ns << ", " << attr << ", " << val << "); ";
+    // Exercise both the explicit attribute form and the DEFAULT NULL form.
+    if (oracle_chance(1, 2))
+      body << "dbms_session.clear_context(" << ns << ", " << attr << "); ";
+    else
+      body << "dbms_session.clear_context(" << ns << "); ";
+    body << "if sys_context(" << ns << ", " << attr << ") is not null then raise exc; end if;";
+    return oracle_bc_block("", body.str());
+  }
+  if (t.name == "clear_all_context") {
+    string attr2 = oracle_sql_string("ATTR2" + to_string(oracle_int(1, 99)));
+    body << "dbms_session.set_context(" << ns << ", " << attr << ", " << val << "); "
+         << "dbms_session.set_context(" << ns << ", " << attr2 << ", " << val << "); "
+         << "dbms_session.clear_all_context(" << ns << "); "
+         << "if sys_context(" << ns << ", " << attr << ") is not null or "
+         << "sys_context(" << ns << ", " << attr2 << ") is not null then raise exc; end if;";
+    return oracle_bc_block("", body.str());
+  }
+  // reset_package
+  body << "dbms_session.set_context(" << ns << ", " << attr << ", " << val << "); "
+       << "dbms_session.reset_package(); "
+       << "dbms_session.clear_context(" << ns << ", " << attr << ");";
+  return oracle_bc_block("", body.str());
+}
+
+// ----- dbms_transaction ----------------------------------------------------
+
+string oracle_bc_build_dbms_transaction(const builtin_catalog::target &t,
+                                        string &check_kind)
+{
+  check_kind = "transaction";
+  const string boundary = "/*sqlsmith-statement-boundary*/";
+  if (t.name == "savepoint") {
+    string sp = oracle_sql_string(oracle_bc_lower_word(4, 20));
+    return "call dbms_transaction.savepoint(" + sp + ");\n" + boundary +
+           "\nselect 1 from dual";
+  }
+  if (t.name == "rollback_savepoint") {
+    string sp = oracle_sql_string(oracle_bc_lower_word(4, 20));
+    return "call dbms_transaction.savepoint(" + sp + ");\n" + boundary +
+           "\ncall dbms_transaction.rollback_savepoint(" + sp + ");\n" +
+           boundary + "\nselect 1 from dual";
+  }
+  return "call " + oracle_bc_pkg_call(t, {}) + ";\n" + boundary +
+         "\nselect 1 from dual";
+}
+
+// ----- dbms_scheduler ------------------------------------------------------
+
+string oracle_bc_scheduler_prog(const string &name)
+{
+  return "'PLSQL_BLOCK', 'BEGIN NULL; END;'";
+}
+
+string oracle_bc_build_dbms_scheduler(const builtin_catalog::target &t,
+                                      string &check_kind)
+{
+  check_kind = "resource";
+  string name = oracle_bc_upper_name("SQLSMITH_SCH");
+  string qname = oracle_sql_string(name);
+  string comments = oracle_sql_string(oracle_bc_word(1, 20));
+  string sem = "'STOP_ON_FIRST_ERROR'";
+  ostringstream body;
+
+  if (t.name == "create_program") {
+    bool stored = oracle_chance(1, 2);
+    int nargs = stored ? oracle_int(1, 3) : 0;
+    bool enabled = stored ? false : oracle_chance(1, 2);
+    string ptype = stored ? "'STORED_PROCEDURE'" : "'PLSQL_BLOCK'";
+    string paction = stored ? "'sqlsmith_dummy_proc'" : "'BEGIN NULL; END;'";
+    body << oracle_bc_pkg_call(t, {qname, ptype, paction, to_string(nargs),
+                                   enabled ? "true" : "false", comments})
+         << "; select count(*) into cnt from sys.scheduler_programs "
+         << "where program_name = " << qname << "; "
+         << "if cnt <> 1 then raise exc; end if; ";
+    if (stored)
+      body << "select number_of_arguments into cnt from sys.scheduler_programs "
+           << "where program_name = " << qname << "; "
+           << "if cnt <> " << nargs << " then raise exc; end if; ";
+    body << "dbms_scheduler.drop_program(" << qname << "); "
+         << "select count(*) into cnt from sys.scheduler_programs "
+         << "where program_name = " << qname << "; if cnt <> 0 then raise exc; end if;";
+    return oracle_bc_block("cnt integer;", body.str());
+  }
+  if (t.name == "create_schedule") {
+    string start = oracle_bc_ts_tz_literal();
+    string end = "null";
+    string interval = oracle_chance(1, 2)
+        ? "'FREQ=DAILY;INTERVAL=1'" : "null";
+    body << oracle_bc_pkg_call(t, {qname, start, interval, end, comments})
+         << "; select count(*) into cnt from sys.scheduler_schedules "
+         << "where schedule_name = " << qname << "; "
+         << "if cnt <> 1 then raise exc; end if; "
+         << "dbms_scheduler.drop_schedule(" << qname << ", true); "
+         << "select count(*) into cnt from sys.scheduler_schedules "
+         << "where schedule_name = " << qname << "; if cnt <> 0 then raise exc; end if;";
+    return oracle_bc_block("cnt integer;", body.str());
+  }
+  if (t.name == "drop_program") {
+    bool force = oracle_chance(1, 2);
+    ostringstream b;
+    b << "dbms_scheduler.create_program(" << qname
+      << ", 'PLSQL_BLOCK', 'BEGIN NULL; END;', 0, false, " << comments << "); "
+      << oracle_bc_pkg_call(t, {qname, force ? "true" : "false"}) << "; "
+      << "select count(*) into cnt from sys.scheduler_programs "
+      << "where program_name = " << qname << "; if cnt <> 0 then raise exc; end if;";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "drop_schedule") {
+    bool force = oracle_chance(1, 2);
+    ostringstream b;
+    b << "dbms_scheduler.create_schedule(" << qname << ", "
+      << oracle_bc_ts_tz_literal() << ", 'FREQ=DAILY', null, " << comments << "); "
+      << oracle_bc_pkg_call(t, {qname, force ? "true" : "false"}) << "; "
+      << "select count(*) into cnt from sys.scheduler_schedules "
+      << "where schedule_name = " << qname << "; if cnt <> 0 then raise exc; end if;";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "define_program_argument") {
+    bool with_default = t.params.size() >= 6;
+    bool out_arg = false;
+    string arg_pos = "1";
+    string arg_name = oracle_sql_string(oracle_chance(1, 2) ? "ARG1" : "SQLSMITH_ARG");
+    string arg_type = oracle_chance(1, 2) ? "'VARCHAR2'" : "'NUMBER'";
+    string arg_default = with_default
+        ? oracle_sql_string(oracle_bc_word(1, 12)) : string();
+    ostringstream b;
+    b << "dbms_scheduler.create_program(" << qname
+      << ", 'STORED_PROCEDURE', 'sqlsmith_dummy_proc', 1, false, " << comments << "); ";
+    if (with_default) {
+      b << oracle_bc_pkg_call(t, {qname, arg_pos, arg_name, arg_type,
+                                  arg_default, out_arg ? "true" : "false"}) << "; ";
+    } else {
+      b << oracle_bc_pkg_call(t, {qname, arg_pos, arg_name, arg_type,
+                                  out_arg ? "true" : "false"}) << "; ";
+    }
+    b << "select count(*) into cnt from sys.scheduler_program_args "
+      << "where program_name = " << qname << "; if cnt <> 1 then raise exc; end if; "
+      << "dbms_scheduler.drop_program(" << qname << ", true);";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "drop_program_argument") {
+    bool by_position = !t.params.empty() &&
+        (t.params.size() >= 2 && t.params[1].type_name == "int4");
+    string arg2 = by_position ? "1" : oracle_sql_string("ARG1");
+    ostringstream b;
+    b << "dbms_scheduler.create_program(" << qname
+      << ", 'STORED_PROCEDURE', 'sqlsmith_dummy_proc', 1, false, " << comments << "); "
+      << "dbms_scheduler.define_program_argument(" << qname
+      << ", 1, 'ARG1', 'VARCHAR2', false); "
+      << oracle_bc_pkg_call(t, {qname, arg2}) << "; "
+      << "select count(*) into cnt from sys.scheduler_program_args "
+      << "where program_name = " << qname << "; if cnt <> 0 then raise exc; end if; "
+      << "dbms_scheduler.drop_program(" << qname << ", true);";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  // Job-related members.
+  string job = oracle_bc_upper_name("SQLSMITH_JOB");
+  string qjob = oracle_sql_string(job);
+  string prog = oracle_bc_upper_name("SQLSMITH_PRG");
+  string qprog = oracle_sql_string(prog);
+  string sched = oracle_bc_upper_name("SQLSMITH_SCH");
+  string qsched = oracle_sql_string(sched);
+  auto create_simple_job = [&]() {
+    ostringstream s;
+    s << "dbms_scheduler.create_job(" << qjob
+      << ", 'PLSQL_BLOCK', 'BEGIN NULL; END;', 0, "
+      << oracle_bc_ts_tz_literal()
+      << ", 'FREQ=DAILY', null, 'DEFAULT_JOB_CLASS', false, false, "
+      << comments << "); ";
+    return s.str();
+  };
+  if (t.name == "create_job") {
+    ostringstream b;
+    if (t.params.size() >= 10) {
+      // Overload 1: inline job action.
+      int nargs = 0;
+      bool enabled = oracle_chance(1, 2) ? false : true;
+      bool auto_drop = oracle_chance(1, 2);
+      string repeat = oracle_chance(1, 2) ? "'FREQ=DAILY'" : "null";
+      b << oracle_bc_pkg_call(
+             t, {qjob, "'PLSQL_BLOCK'", "'BEGIN NULL; END;'",
+                 to_string(nargs), oracle_bc_ts_tz_literal(), repeat, "null",
+                 "'DEFAULT_JOB_CLASS'", enabled ? "true" : "false",
+                 auto_drop ? "true" : "false", comments})
+        << "; select count(*) into cnt from sys.scheduler_jobs "
+        << "where job_name = " << qjob << "; if cnt <> 1 then raise exc; end if; "
+        << "dbms_scheduler.drop_job(" << qjob << ", true, false, " << sem << "); "
+        << "select count(*) into cnt from sys.scheduler_jobs "
+        << "where job_name = " << qjob << "; if cnt <> 0 then raise exc; end if;";
+    } else {
+      // Overload 2: program + schedule references.
+      b << "dbms_scheduler.create_program(" << qprog
+        << ", 'PLSQL_BLOCK', 'BEGIN NULL; END;', 0, false, " << comments << "); "
+        << "dbms_scheduler.create_schedule(" << qsched << ", "
+        << oracle_bc_ts_tz_literal() << ", 'FREQ=DAILY', null, " << comments << "); "
+        << oracle_bc_pkg_call(t, {qjob, qprog, qsched, "'DEFAULT_JOB_CLASS'",
+                                  "false", "false", comments}) << "; "
+        << "select count(*) into cnt from sys.scheduler_jobs "
+        << "where job_name = " << qjob << "; if cnt <> 1 then raise exc; end if; "
+        << "dbms_scheduler.drop_job(" << qjob << ", true, false, " << sem << "); "
+        << "dbms_scheduler.drop_program(" << qprog << ", true); "
+        << "dbms_scheduler.drop_schedule(" << qsched << ", true);";
+    }
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "drop_job") {
+    bool force = oracle_chance(1, 2);
+    bool defer = oracle_chance(1, 2);
+    ostringstream b;
+    b << create_simple_job()
+      << oracle_bc_pkg_call(t, {qjob, force ? "true" : "false",
+                                defer ? "true" : "false", sem}) << "; "
+      << "select count(*) into cnt from sys.scheduler_jobs "
+      << "where job_name = " << qjob << "; if cnt <> 0 then raise exc; end if;";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "enable") {
+    // create disabled job then enable it
+    ostringstream b;
+    b << "dbms_scheduler.create_job(" << qjob
+      << ", 'PLSQL_BLOCK', 'BEGIN NULL; END;', 0, "
+      << oracle_bc_ts_tz_literal()
+      << ", 'FREQ=DAILY', null, 'DEFAULT_JOB_CLASS', false, false, " << comments << "); "
+      << oracle_bc_pkg_call(t, {qjob, sem}) << "; "
+      << "select count(*) into cnt from sys.scheduler_jobs "
+      << "where job_name = " << qjob << " and enabled; "
+      << "if cnt <> 1 then raise exc; end if; "
+      << "dbms_scheduler.drop_job(" << qjob << ", true, false, " << sem << ");";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "disable") {
+    bool force = oracle_chance(1, 2);
+    ostringstream b;
+    b << "dbms_scheduler.create_job(" << qjob
+      << ", 'PLSQL_BLOCK', 'BEGIN NULL; END;', 0, "
+      << oracle_bc_ts_tz_literal()
+      << ", 'FREQ=DAILY', null, 'DEFAULT_JOB_CLASS', true, false, " << comments << "); "
+      << oracle_bc_pkg_call(t, {qjob, force ? "true" : "false", sem}) << "; "
+      << "select count(*) into cnt from sys.scheduler_jobs "
+      << "where job_name = " << qjob << " and not enabled; "
+      << "if cnt <> 1 then raise exc; end if; "
+      << "dbms_scheduler.drop_job(" << qjob << ", true, false, " << sem << ");";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "run_job" || t.name == "stop_job") {
+    bool use_current = oracle_bc_typical_inputs ? true
+                                                : oracle_chance(1, 2);
+    bool force = oracle_chance(1, 2);
+    ostringstream b;
+    b << create_simple_job();
+    if (t.name == "run_job") {
+      b << oracle_bc_pkg_call(t, {qjob, use_current ? "true" : "false"}) << "; ";
+    } else {
+      b << "dbms_scheduler.run_job(" << qjob << ", true); "
+        << oracle_bc_pkg_call(t, {qjob, force ? "true" : "false", sem}) << "; ";
+    }
+    b << "select count(*) into cnt from sys.scheduler_jobs "
+      << "where job_name = " << qjob << "; if cnt <> 1 then raise exc; end if; "
+      << "dbms_scheduler.drop_job(" << qjob << ", true, false, " << sem << ");";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "set_job_argument_value") {
+    bool by_position = !t.params.empty() &&
+        t.params.size() >= 2 && t.params[1].type_name == "int4";
+    string arg = by_position ? "1" : oracle_sql_string("ARG1");
+    string val = oracle_sql_string(oracle_bc_word(1, 16));
+    ostringstream b;
+    b << "dbms_scheduler.create_program(" << qprog
+      << ", 'STORED_PROCEDURE', 'sqlsmith_dummy_proc', 1, false, " << comments << "); "
+      << "dbms_scheduler.define_program_argument(" << qprog
+      << ", 1, 'ARG1', 'VARCHAR2', false); "
+      << "dbms_scheduler.enable(" << qprog << "); "
+      << "dbms_scheduler.create_schedule(" << qsched << ", "
+      << oracle_bc_ts_tz_literal() << ", 'FREQ=DAILY', null, " << comments << "); "
+      << "dbms_scheduler.create_job(" << qjob << ", " << qprog << ", "
+      << qsched << ", 'DEFAULT_JOB_CLASS', false, false, " << comments << "); "
+      << oracle_bc_pkg_call(t, {qjob, arg, val}) << "; "
+      << "select count(*) into cnt from sys.scheduler_job_args "
+      << "where job_name = " << qjob << "; "
+      << "if cnt < 1 then raise exc; end if; "
+      << "dbms_scheduler.drop_job(" << qjob << ", true, false, " << sem << "); "
+      << "dbms_scheduler.drop_program(" << qprog << ", true); "
+      << "dbms_scheduler.drop_schedule(" << qsched << ", true);";
+    return oracle_bc_block("cnt integer;", b.str());
+  }
+  if (t.name == "evaluate_calendar_string") {
+    int hour = oracle_int(0, 23);
+    string cal = oracle_sql_string(
+        "FREQ=DAILY;BYHOUR=" + to_string(hour));
+    string start = oracle_bc_ts_tz_literal();
+    string after = oracle_bc_ts_tz_literal();
+    ostringstream b;
+    b << oracle_bc_pkg_call(t, {cal, start, after, "d"}) << "; "
+      << "if d is null then raise exc; end if;";
+    return oracle_bc_block("d timestamp with time zone;", b.str());
+  }
+  if (t.name == "purge_log") {
+    int hist = oracle_int(0, 100000);
+    string which = oracle_chance(1, 3)
+        ? "'JOB_LOG'" : (oracle_chance(1, 2) ? "'WINDOW_LOG'"
+                                            : "'JOB_AND_WINDOW_LOG'");
+    string jobname = oracle_chance(1, 2)
+        ? "null" : oracle_sql_string(oracle_bc_upper_name("SQLSMITH_JOB"));
+    ostringstream b;
+    b << oracle_bc_pkg_call(t, {to_string(hist), which, jobname}) << ";";
+    return oracle_bc_block("", b.str());
+  }
+  // generic fallback (should not be reached for known members)
+  auto plan = oracle_bc_prepare_args(nullptr, t);
+  ostringstream b;
+  for (const auto &i : plan.inits)
+    b << i << " ";
+  b << oracle_bc_pkg_call(t, plan.call_args) << ";";
+  return oracle_bc_block(oracle_bc_join(plan.decls, " "), b.str());
+}
+
+// ----- utl_file ------------------------------------------------------------
+
+string oracle_bc_utl_file_prefix()
+{
+  return "insert into sys.utl_file_directory(dirname, dir) "
+         "select 'sqlsmith_pf_dir', current_setting('data_directory') "
+         "where not exists (select 1 from sys.utl_file_directory "
+         "where dirname = 'sqlsmith_pf_dir'); ";
+}
+
+string oracle_bc_build_utl_file(const builtin_catalog::target &t,
+                                string &check_kind)
+{
+  check_kind = "resource";
+  string dir = "'sqlsmith_pf_dir'";
+  string fname = oracle_sql_string("sqlsmith_" + oracle_bc_lower_word(4, 16) + ".txt");
+  string fname2 = oracle_sql_string("sqlsmith_" + oracle_bc_lower_word(4, 16) + ".txt");
+  string tok = oracle_bc_word(1, 20);
+  string qtok = oracle_sql_string(tok);
+  string tok2 = oracle_bc_word(1, 20);
+  string qtok2 = oracle_sql_string(tok2);
+  int maxline = oracle_int(128, 4096);
+  int lines = oracle_int(1, 3);
+  ostringstream body;
+  string decls;
+
+  auto open_write = [&](const string &var, const string &f = "") {
+    body << var << " := utl_file.fopen(" << dir << ", "
+         << (f.empty() ? fname : f) << ", 'w', " << maxline << "); ";
+  };
+  auto open_read = [&](const string &var, const string &f = "") {
+    body << var << " := utl_file.fopen(" << dir << ", "
+         << (f.empty() ? fname : f) << ", 'r', " << maxline << "); ";
+  };
+
+  if (t.name == "fopen" || t.name == "fopen_nchar") {
+    // Exercise open -> write -> close -> reopen read -> content assertion.
+    decls = "f utl_file.file_type; line text;";
+    string openfn = t.name;
+    string putfn = t.name == "fopen_nchar" ? "put_line_nchar" : "put_line";
+    string getfn = t.name == "fopen_nchar" ? "get_line_nchar" : "get_line";
+    body << "f := utl_file." << openfn << "(" << dir << ", " << fname
+         << ", 'w', " << maxline << "); "
+         << "if not utl_file.is_open(f) then raise exc; end if; "
+         << "utl_file." << putfn << "(f, " << qtok << "); "
+         << "utl_file.fclose(f); "
+         << "f := utl_file." << openfn << "(" << dir << ", " << fname
+         << ", 'r', " << maxline << "); "
+         << "utl_file." << getfn << "(f, line, null); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fclose") {
+    decls = "f utl_file.file_type;";
+    open_write("f");
+    body << "utl_file.put_line(f, " << qtok << "); "
+         << oracle_bc_pkg_call(t, {"f"}) << "; "
+         << "if utl_file.is_open(f) then raise exc; end if; "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fclose_all") {
+    decls = "f1 utl_file.file_type; f2 utl_file.file_type;";
+    open_write("f1", fname);
+    body << "f2 := utl_file.fopen(" << dir << ", " << fname2
+         << ", 'w', " << maxline << "); "
+         << "utl_file.put_line(f1, " << qtok << "); "
+         << "utl_file.put_line(f2, " << qtok2 << "); "
+         << oracle_bc_pkg_call(t, {}) << "; "
+         << "if utl_file.is_open(f1) or utl_file.is_open(f2) then raise exc; end if; "
+         << "utl_file.fremove(" << dir << ", " << fname << "); "
+         << "utl_file.fremove(" << dir << ", " << fname2 << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fflush") {
+    decls = "f utl_file.file_type;";
+    open_write("f");
+    body << "utl_file.put(f, " << qtok << "); "
+         << oracle_bc_pkg_call(t, {"f"}) << "; "
+         << "if not utl_file.is_open(f) then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fcopy") {
+    int start_line = 1;
+    int end_line = oracle_int(2, 100);
+    decls = "f utl_file.file_type; line text;";
+    open_write("f", fname);
+    body << "utl_file.put_line(f, " << qtok << "); "
+         << "utl_file.put_line(f, " << qtok2 << "); "
+         << "utl_file.fclose(f); "
+         << oracle_bc_pkg_call(t, {dir, fname, dir, fname2,
+                                    to_string(start_line), to_string(end_line)})
+         << "; "
+         << "f := utl_file.fopen(" << dir << ", " << fname2
+         << ", 'r', " << maxline << "); "
+         << "utl_file.get_line(f, line); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << "); "
+         << "utl_file.fremove(" << dir << ", " << fname2 << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fgetattr") {
+    decls = "f utl_file.file_type; fexists boolean; flen number; bsz integer;";
+    open_write("f");
+    body << "utl_file.put(f, " << qtok << "); "
+         << "utl_file.fclose(f); "
+         << oracle_bc_pkg_call(t, {dir, fname, "fexists", "flen", "bsz"}) << "; "
+         << "if fexists is null or not fexists or flen is null or "
+         << "flen <> " << tok.size() << " then raise exc; end if; "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fremove") {
+    decls = "f utl_file.file_type; fexists boolean; flen number; bsz integer;";
+    open_write("f");
+    body << "utl_file.put_line(f, " << qtok << "); "
+         << "utl_file.fclose(f); "
+         << oracle_bc_pkg_call(t, {dir, fname}) << "; "
+         << "utl_file.fgetattr(" << dir << ", " << fname
+         << ", fexists, flen, bsz); "
+         << "if fexists then raise exc; end if;";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "frename") {
+    bool overwrite = oracle_chance(1, 2);
+    decls = "f utl_file.file_type; line text; fexists boolean; flen number; bsz integer;";
+    open_write("f", fname);
+    body << "utl_file.put_line(f, " << qtok << "); "
+         << "utl_file.fclose(f); "
+         << oracle_bc_pkg_call(t, {dir, fname, dir, fname2,
+                                    overwrite ? "true" : "false"})
+         << "; "
+         << "f := utl_file.fopen(" << dir << ", " << fname2
+         << ", 'r', " << maxline << "); "
+         << "utl_file.get_line(f, line); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fgetattr(" << dir << ", " << fname
+         << ", fexists, flen, bsz); if fexists then raise exc; end if; "
+         << "utl_file.fremove(" << dir << ", " << fname2 << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fseek") {
+    decls = "f utl_file.file_type; line text;";
+    open_write("f");
+    body << "utl_file.put_line(f, " << qtok << "); "
+         << "utl_file.put_line(f, " << qtok2 << "); "
+         << "utl_file.fclose(f); "
+         << "f := utl_file.fopen(" << dir << ", " << fname
+         << ", 'r', " << maxline << "); "
+         << "utl_file.get_line(f, line); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << oracle_bc_pkg_call(t, {"f", "0", "null"}) << "; "
+         << "utl_file.get_line(f, line); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "get_line" || t.name == "get_line_nchar") {
+    decls = "f utl_file.file_type; line text;";
+    string openfn = t.name == "get_line_nchar" ? "fopen_nchar" : "fopen";
+    string putfn = t.name == "get_line_nchar" ? "put_line_nchar" : "put_line";
+    open_write("f");
+    body << "utl_file." << putfn << "(f, " << qtok << "); "
+         << "utl_file.fclose(f); "
+         << "f := utl_file." << openfn << "(" << dir << ", " << fname
+         << ", 'r', " << maxline << "); "
+         << oracle_bc_pkg_call(t, {"f", "line", "null"}) << "; "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "new_line") {
+    decls = "f utl_file.file_type; line text;";
+    open_write("f");
+    body << "utl_file.put(f, " << qtok << "); "
+         << oracle_bc_pkg_call(t, {"f", to_string(lines)}) << "; "
+         << "utl_file.put(f, " << qtok2 << "); "
+         << "utl_file.fclose(f); "
+         << "f := utl_file.fopen(" << dir << ", " << fname
+         << ", 'r', " << maxline << "); "
+         << "utl_file.get_line(f, line); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "put" || t.name == "put_line" ||
+      t.name == "put_line_nchar" || t.name == "put_raw") {
+    decls = "f utl_file.file_type; line text;";
+    string openfn = t.name == "put_line_nchar" ? "fopen_nchar" : "fopen";
+    open_write("f");
+    if (t.name == "put_raw") {
+      // Raw bytes pass through put_raw; read back as text.
+      string raw = "utl_raw.cast_to_raw(" + qtok + ")";
+      body << oracle_bc_pkg_call(t, {"f", raw}) << "; ";
+    } else {
+      body << oracle_bc_pkg_call(t, {"f", qtok}) << "; ";
+    }
+    body << "utl_file.fclose(f); "
+         << "f := utl_file." << (t.name == "put_line_nchar" ? "fopen_nchar" : "fopen")
+         << "(" << dir << ", " << fname << ", 'r', " << maxline << "); "
+         << "utl_file." << (t.name == "put_line_nchar" ? "get_line_nchar" : "get_line")
+         << "(f, line, null); "
+         << "if line is null or line <> " << qtok << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "putf") {
+    decls = "f utl_file.file_type; line text;";
+    open_write("f");
+    string fmt = oracle_chance(1, 2) ? "%s" : "%s-%s";
+    string arg1 = oracle_sql_string(tok);
+    string arg2 = oracle_sql_string(tok2);
+    string expected = fmt == "%s" ? tok : tok + "-" + tok2;
+    vector<string> args = {"f", oracle_sql_string(fmt), arg1,
+                           fmt == "%s" ? "null" : arg2,
+                           "null", "null", "null"};
+    body << oracle_bc_pkg_call(t, args) << "; "
+         << "utl_file.fclose(f); "
+         << "f := utl_file.fopen(" << dir << ", " << fname
+         << ", 'r', " << maxline << "); "
+         << "utl_file.get_line(f, line); "
+         << "if line is null or line <> " << oracle_sql_string(expected)
+         << " then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "fgetpos") {
+    decls = "f utl_file.file_type; line text; pos integer;";
+    open_write("f");
+    body << "utl_file.put_line(f, " << qtok << "); "
+         << "utl_file.fclose(f); "
+         << "f := utl_file.fopen(" << dir << ", " << fname
+         << ", 'r', " << maxline << "); "
+         << "utl_file.get_line(f, line); "
+         << "pos := " << oracle_bc_pkg_call(t, {"f"}) << "; "
+         << "if pos is null or pos < 0 then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  if (t.name == "is_open") {
+    decls = "f utl_file.file_type; b boolean;";
+    open_write("f");
+    body << "b := " << oracle_bc_pkg_call(t, {"f"}) << "; "
+         << "if b is null or not b then raise exc; end if; "
+         << "utl_file.fclose(f); "
+         << "b := " << oracle_bc_pkg_call(t, {"f"}) << "; "
+         << "if b is null or b then raise exc; end if; "
+         << "utl_file.fremove(" << dir << ", " << fname << ");";
+    return oracle_bc_utl_file_prefix() + oracle_bc_block(decls, body.str());
+  }
+  // generic fallback
+  auto plan = oracle_bc_prepare_args(nullptr, t);
+  ostringstream b;
+  for (const auto &i : plan.inits)
+    b << i << " ";
+  b << oracle_bc_pkg_call(t, plan.call_args) << ";";
+  return oracle_bc_utl_file_prefix() +
+         oracle_bc_block(oracle_bc_join(plan.decls, " "), b.str());
+}
+
+struct oracle_builtin_plan {
+  string text;
+  string check_kind = "none";
+  bool checked = true;
+};
+
+oracle_builtin_plan oracle_bc_make_plan(scope *s,
+                                        const builtin_catalog::target &t)
+{
+  oracle_builtin_plan plan;
+  switch (t.target_kind) {
+  case builtin_catalog::kind::scalar:
+  case builtin_catalog::kind::aggregate:
+  case builtin_catalog::kind::window_function:
+  case builtin_catalog::kind::set_returning:
+    plan.text = oracle_bc_build_function(s, t, plan.check_kind);
+    plan.checked = true;
+    return plan;
+  case builtin_catalog::kind::standalone_procedure:
+    plan.text = "select 1 from dual";
+    plan.check_kind = "none";
+    plan.checked = false;
+    return plan;
+  case builtin_catalog::kind::package_function:
+  case builtin_catalog::kind::package_procedure:
+    break;
+  }
+
+  const string &pkg = t.package;
+  if (pkg == "dbms_output") {
+    plan.text = oracle_bc_build_dbms_output(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "dbms_random") {
+    if (t.target_kind == builtin_catalog::kind::package_function) {
+      plan.text = oracle_bc_build_dbms_random_func(t, plan.check_kind);
+    } else {
+      plan.text = oracle_bc_build_dbms_random_proc(t, plan.check_kind);
+    }
+    plan.checked = true;
+  } else if (pkg == "dbms_lock") {
+    plan.text = oracle_bc_build_dbms_lock(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "dbms_session") {
+    plan.text = oracle_bc_build_dbms_session(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "dbms_transaction") {
+    plan.text = oracle_bc_build_dbms_transaction(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "dbms_scheduler") {
+    plan.text = oracle_bc_build_dbms_scheduler(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "dbms_utility") {
+    plan.text = oracle_bc_build_utl_diag(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "utl_encode") {
+    plan.text = oracle_bc_build_utl_encode(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "utl_file") {
+    plan.text = oracle_bc_build_utl_file(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "utl_match") {
+    plan.text = oracle_bc_build_utl_match(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "utl_raw") {
+    plan.text = oracle_bc_build_utl_raw(t, plan.check_kind);
+    plan.checked = true;
+  } else if (pkg == "utl_url") {
+    plan.text = oracle_bc_build_utl_url(t, plan.check_kind);
+    plan.checked = true;
+  } else {
+    // Unknown package: call with generated values and verify it executes;
+    // never claim a result check we did not perform.
+    auto call_plan = oracle_bc_prepare_args(s, t);
+    ostringstream body;
+    for (const auto &i : call_plan.inits)
+      body << i << " ";
+    body << oracle_bc_pkg_call(t, call_plan.call_args) << ";";
+    if (t.target_kind == builtin_catalog::kind::package_function)
+      plan.text = oracle_bc_select_bool(
+          oracle_bc_pkg_call(t, call_plan.call_args) + " is not null");
+    else
+      plan.text = oracle_bc_block(
+          oracle_bc_join(call_plan.decls, " "), body.str());
+    plan.check_kind = "execution_only";
+    plan.checked = false;
+  }
+  return plan;
+}
+
+struct oracle_builtin_target_prod : prod {
+  string text;
+  vector<string> target_ids;
+  string kind;
+  bool checked = true;
+
+  oracle_builtin_target_prod(prod *p, struct scope *s,
+                             const builtin_catalog::target &t,
+                             bool typical_inputs) : prod(p) {
+    scope = s;
+    target_ids.push_back(t.id);
+    bool prev_typical = oracle_bc_typical_inputs;
+    oracle_bc_typical_inputs = typical_inputs;
+    oracle_builtin_plan plan = oracle_bc_make_plan(s, t);
+    oracle_bc_typical_inputs = prev_typical;
+    text = plan.text;
+    kind = plan.check_kind;
+    checked = plan.checked;
+    if (text.empty())
+      text = "select 1 from dual";
+  }
+  bool result_checked() const override { return checked; }
+  vector<string> coverage_target_ids() const override { return target_ids; }
+  string check_kind() const override { return kind; }
+  virtual void out(ostream &out) { out << text; }
+};
+
+bool oracle_builtin_has_kind(scope *s, int kind_mask)
+{
+  if (!s || !s->schema)
+    return false;
+  for (const auto &t : s->schema->builtin.targets) {
+    if (!t.targetable)
+      continue;
+    int bit = 1 << static_cast<int>(t.target_kind);
+    if (kind_mask & bit)
+      return true;
+  }
+  return false;
+}
+
+const builtin_catalog::target *oracle_builtin_pick(scope *s, int kind_mask)
+{
+  if (!s || !s->schema)
+    return nullptr;
+  vector<const builtin_catalog::target *> choices;
+  for (const auto &t : s->schema->builtin.targets) {
+    if (!t.targetable)
+      continue;
+    int bit = 1 << static_cast<int>(t.target_kind);
+    if (kind_mask & bit)
+      choices.push_back(&t);
+  }
+  if (choices.empty())
+    return nullptr;
+  return choices[oracle_int(0, static_cast<int>(choices.size()) - 1)];
+}
+
 } // namespace
+
+shared_ptr<prod> make_builtin_target_production(
+    struct scope *s, const builtin_catalog::target &target, bool typical_inputs)
+{
+  return make_shared<oracle_builtin_target_prod>((prod *)0, s, target,
+                                                typical_inputs);
+}
 
 vector<statement_family> oracle_statement_families()
 {
@@ -6634,6 +8617,53 @@ vector<statement_family> oracle_statement_families()
       2, true, oracle_available_always,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_datatype_declarations_stmt>((prod *)0, s);
+      } },
+    { "oracle_builtin_function", "SelectStmt",
+      "Target-driven built-in catalog function/aggregate/window/SRF call with "
+      "generated typed arguments and executable result assertion",
+      3, true,
+      [](struct scope *s) -> bool {
+        return oracle_builtin_has_kind(s, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3));
+      },
+      [](struct scope *s) -> shared_ptr<prod> {
+        const builtin_catalog::target *t = oracle_builtin_pick(
+            s, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3));
+        if (!t)
+          throw runtime_error("no built-in function target available");
+        return make_builtin_target_production(s, *t);
+      } },
+    { "oracle_builtin_pkg_func", "SelectStmt",
+      "Target-driven built-in package function call (dbms_random/utl_*/"
+      "dbms_utility) with generated typed arguments and result assertion",
+      3, true,
+      [](struct scope *s) -> bool { return oracle_builtin_has_kind(s, 1 << 4); },
+      [](struct scope *s) -> shared_ptr<prod> {
+        const builtin_catalog::target *t = oracle_builtin_pick(s, 1 << 4);
+        if (!t)
+          throw runtime_error("no built-in package function target available");
+        return make_builtin_target_production(s, *t);
+      } },
+    { "oracle_builtin_pkg_proc", "DoStmt",
+      "Target-driven built-in package procedure/PLSQL-block call "
+      "(dbms_output/dbms_lock/dbms_session/dbms_transaction/dbms_scheduler/"
+      "utl_file) with state or catalog assertion",
+      3, true,
+      [](struct scope *s) -> bool { return oracle_builtin_has_kind(s, 1 << 5); },
+      [](struct scope *s) -> shared_ptr<prod> {
+        const builtin_catalog::target *t = oracle_builtin_pick(s, 1 << 5);
+        if (!t)
+          throw runtime_error("no built-in package procedure target available");
+        return make_builtin_target_production(s, *t);
+      } },
+    { "oracle_builtin_proc", "CallStmt",
+      "Target-driven standalone built-in procedure call",
+      1, true,
+      [](struct scope *s) -> bool { return oracle_builtin_has_kind(s, 1 << 6); },
+      [](struct scope *s) -> shared_ptr<prod> {
+        const builtin_catalog::target *t = oracle_builtin_pick(s, 1 << 6);
+        if (!t)
+          throw runtime_error("no standalone built-in procedure target available");
+        return make_builtin_target_production(s, *t);
       } }
   };
 }

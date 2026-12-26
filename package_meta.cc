@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
+#include <map>
 #include <sstream>
 #include <unordered_map>
 
@@ -37,66 +37,426 @@ std::string strip_quotes(std::string s)
   return s;
 }
 
-std::vector<std::string> split(const std::string &s, char delim)
+// Remove SQL comments while preserving quoted strings.  Comments can contain
+// semicolons (e.g. utl_file.sql prose) and must not split declarations.
+std::string strip_comments(const std::string &src)
+{
+  std::string out;
+  out.reserve(src.size());
+  bool in_single = false;
+  bool in_double = false;
+  for (size_t i = 0; i < src.size(); ++i) {
+    char c = src[i];
+    if (in_single) {
+      out += c;
+      if (c == '\'') {
+        if (i + 1 < src.size() && src[i + 1] == '\'') {
+          out += src[++i];
+        } else {
+          in_single = false;
+        }
+      }
+      continue;
+    }
+    if (in_double) {
+      out += c;
+      if (c == '"') {
+        if (i + 1 < src.size() && src[i + 1] == '"') {
+          out += src[++i];
+        } else {
+          in_double = false;
+        }
+      }
+      continue;
+    }
+    if (c == '\'') {
+      in_single = true;
+      out += c;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+      out += c;
+      continue;
+    }
+    if (c == '-' && i + 1 < src.size() && src[i + 1] == '-') {
+      i += 2;
+      while (i < src.size() && src[i] != '\n')
+        ++i;
+      out += '\n';
+      continue;
+    }
+    if (c == '/' && i + 1 < src.size() && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/'))
+        ++i;
+      if (i + 1 < src.size())
+        ++i;
+      out += ' ';
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+std::vector<std::string> split_top_level(const std::string &s, char delim)
 {
   std::vector<std::string> parts;
-  std::istringstream in(s);
-  std::string part;
-  while (std::getline(in, part, delim))
-    parts.push_back(part);
+  size_t start = 0;
+  int paren = 0;
+  int bracket = 0;
+  bool in_single = false;
+  bool in_double = false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (in_single) {
+      if (c == '\'') {
+        if (i + 1 < s.size() && s[i + 1] == '\'')
+          ++i;
+        else
+          in_single = false;
+      }
+      continue;
+    }
+    if (in_double) {
+      if (c == '"') {
+        if (i + 1 < s.size() && s[i + 1] == '"')
+          ++i;
+        else
+          in_double = false;
+      }
+      continue;
+    }
+    if (c == '\'') {
+      in_single = true;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+      continue;
+    }
+    if (c == '(') {
+      ++paren;
+      continue;
+    }
+    if (c == ')') {
+      if (paren > 0)
+        --paren;
+      continue;
+    }
+    if (c == '[') {
+      ++bracket;
+      continue;
+    }
+    if (c == ']') {
+      if (bracket > 0)
+        --bracket;
+      continue;
+    }
+    if (c == delim && paren == 0 && bracket == 0) {
+      parts.push_back(s.substr(start, i - start));
+      start = i + 1;
+    }
+  }
+  if (start <= s.size())
+    parts.push_back(s.substr(start));
   return parts;
+}
+
+size_t find_matching_paren(const std::string &s, size_t open)
+{
+  int depth = 0;
+  bool in_single = false;
+  bool in_double = false;
+  for (size_t i = open; i < s.size(); ++i) {
+    char c = s[i];
+    if (in_single) {
+      if (c == '\'' && !(i + 1 < s.size() && s[i + 1] == '\''))
+        in_single = false;
+      continue;
+    }
+    if (in_double) {
+      if (c == '"' && !(i + 1 < s.size() && s[i + 1] == '"'))
+        in_double = false;
+      continue;
+    }
+    if (c == '\'') {
+      in_single = true;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+      continue;
+    }
+    if (c == '(')
+      ++depth;
+    else if (c == ')') {
+      --depth;
+      if (depth == 0)
+        return i;
+    }
+  }
+  return std::string::npos;
 }
 
 bool is_direction(const std::string &tok)
 {
-  static const std::unordered_map<std::string, bool> dirs = {
-    {"in", true}, {"out", true}, {"inout", true}, {"in out", true}
-  };
-  return dirs.count(lower_copy(tok)) > 0;
+  std::string t = lower_copy(tok);
+  return t == "in" || t == "out" || t == "inout" || t == "in out";
+}
+
+std::string normalize_direction(const std::string &raw)
+{
+  std::string t = lower_copy(trim(raw));
+  t.erase(std::remove_if(t.begin(), t.end(),
+                         [](unsigned char c) {
+                           return std::isspace(c) || c == '_';
+                         }),
+          t.end());
+  if (t == "out")
+    return "out";
+  if (t == "inout" || t == "in/out")
+    return "inout";
+  return "in";
+}
+
+// Split optional default expression (":= expr" or "DEFAULT expr") at top
+// level.  Returns true when a default was present.
+bool split_default(const std::string &piece, std::string &decl,
+                   bool &has_default)
+{
+  has_default = false;
+  int paren = 0;
+  int bracket = 0;
+  bool in_single = false;
+  bool in_double = false;
+  for (size_t i = 0; i < piece.size(); ++i) {
+    char c = piece[i];
+    if (in_single) {
+      if (c == '\'' && !(i + 1 < piece.size() && piece[i + 1] == '\''))
+        in_single = false;
+      continue;
+    }
+    if (in_double) {
+      if (c == '"' && !(i + 1 < piece.size() && piece[i + 1] == '"'))
+        in_double = false;
+      continue;
+    }
+    if (c == '\'') {
+      in_single = true;
+      continue;
+    }
+    if (c == '"') {
+      in_double = true;
+      continue;
+    }
+    if (c == '(') {
+      ++paren;
+      continue;
+    }
+    if (c == ')') {
+      if (paren > 0)
+        --paren;
+      continue;
+    }
+    if (c == '[') {
+      ++bracket;
+      continue;
+    }
+    if (c == ']') {
+      if (bracket > 0)
+        --bracket;
+      continue;
+    }
+    if (paren != 0 || bracket != 0)
+      continue;
+    if (c == ':' && i + 1 < piece.size() && piece[i + 1] == '=') {
+      decl = trim(piece.substr(0, i));
+      has_default = true;
+      return true;
+    }
+    if (i == 0 || std::isspace(static_cast<unsigned char>(piece[i - 1]))) {
+      if (i + 7 <= piece.size() &&
+          lower_copy(piece.substr(i, 7)) == "default") {
+        decl = trim(piece.substr(0, i));
+        has_default = true;
+        return true;
+      }
+    }
+  }
+  decl = trim(piece);
+  return false;
 }
 
 std::vector<param> parse_params(const std::string &text)
 {
   std::vector<param> params;
-  for (const auto &raw : split(text, ',')) {
-    std::string piece = trim(raw);
-    if (piece.empty())
+  for (const auto &raw : split_top_level(text, ',')) {
+    std::string decl;
+    bool has_default = false;
+    split_default(raw, decl, has_default);
+    decl = trim(decl);
+    if (decl.empty())
       continue;
-    std::istringstream in(piece);
-    std::vector<std::string> tokens;
-    std::string tok;
-    while (in >> tok)
-      tokens.push_back(tok);
 
-    param p;
-    if (tokens.size() == 1) {
-      p.type_name = strip_quotes(tokens[0]);
-    } else if (tokens.size() == 2) {
-      if (is_direction(tokens[1])) {
-        p.name = strip_quotes(tokens[0]);
-        p.direction = lower_copy(tokens[1]);
-      } else {
-        p.name = strip_quotes(tokens[0]);
-        p.type_name = strip_quotes(tokens[1]);
-      }
+    // Read the first token (parameter name or unnamed type).
+    size_t p = 0;
+    std::string first;
+    if (decl[p] == '"') {
+      size_t endq = decl.find('"', p + 1);
+      if (endq == std::string::npos)
+        endq = decl.size() - 1;
+      first = decl.substr(p, endq - p + 1);
+      p = endq + 1;
     } else {
-      size_t name_idx = 0;
-      if (is_direction(tokens[1])) {
-        p.name = strip_quotes(tokens[0]);
-        p.direction = lower_copy(tokens[1]);
-        name_idx = 2;
-      } else {
-        p.name = strip_quotes(tokens[0]);
-        name_idx = 1;
-      }
-      std::string type_text;
-      for (size_t i = name_idx; i < tokens.size(); ++i)
-        type_text += tokens[i];
-      p.type_name = strip_quotes(type_text);
+      while (p < decl.size() &&
+             !std::isspace(static_cast<unsigned char>(decl[p])))
+        ++p;
+      first = decl.substr(0, p);
     }
-    params.push_back(p);
+    std::string rest = trim(decl.substr(p));
+    param par;
+    par.has_default = has_default;
+    if (rest.empty()) {
+      // Unnamed argument: only a type is present.
+      par.type_name = strip_quotes(first);
+      params.push_back(par);
+      continue;
+    }
+    par.name = strip_quotes(first);
+
+    // Parse optional IN / OUT / IN OUT / INOUT prefix on the type.
+    size_t rp = 0;
+    auto read_word = [&](size_t &pos) -> std::string {
+      while (pos < rest.size() &&
+             std::isspace(static_cast<unsigned char>(rest[pos])))
+        ++pos;
+      size_t begin = pos;
+      while (pos < rest.size() &&
+             !std::isspace(static_cast<unsigned char>(rest[pos])))
+        ++pos;
+      return rest.substr(begin, pos - begin);
+    };
+    std::string w1 = lower_copy(read_word(rp));
+    if (w1 == "in") {
+      size_t save = rp;
+      std::string w2 = lower_copy(read_word(rp));
+      if (w2 == "out") {
+        par.direction = "inout";
+      } else {
+        par.direction = "in";
+        rp = save;
+      }
+      rest = trim(rest.substr(rp));
+    } else if (w1 == "out") {
+      par.direction = "out";
+      rest = trim(rest.substr(rp));
+    } else if (w1 == "inout" || w1 == "in_out") {
+      par.direction = "inout";
+      rest = trim(rest.substr(rp));
+    } else {
+      par.direction = "in";
+    }
+    par.type_name = strip_quotes(rest);
+    params.push_back(par);
   }
   return params;
+}
+
+bool parse_member_decl(const std::string &piece, member &m)
+{
+  std::string s = trim(piece);
+  if (s.empty())
+    return false;
+  size_t kw_end = 0;
+  while (kw_end < s.size() &&
+         !std::isspace(static_cast<unsigned char>(s[kw_end])))
+    ++kw_end;
+  std::string kw = lower_copy(s.substr(0, kw_end));
+  if (kw != "function" && kw != "procedure") {
+    m.diagnostic = "declaration ignored: " + piece;
+    return false;
+  }
+  m.is_procedure = (kw == "procedure");
+  size_t p = kw_end;
+  while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p])))
+    ++p;
+  if (p >= s.size()) {
+    m.diagnostic = "member name missing: " + piece;
+    return false;
+  }
+
+  std::string name;
+  if (s[p] == '"') {
+    size_t endq = s.find('"', p + 1);
+    if (endq == std::string::npos) {
+      m.diagnostic = "unterminated quoted member name: " + piece;
+      return false;
+    }
+    name = s.substr(p + 1, endq - p - 1);
+    p = endq + 1;
+  } else {
+    size_t begin = p;
+    while (p < s.size() &&
+           !std::isspace(static_cast<unsigned char>(s[p])) && s[p] != '(')
+      ++p;
+    name = s.substr(begin, p - begin);
+  }
+  if (name.empty()) {
+    m.diagnostic = "member name missing: " + piece;
+    return false;
+  }
+  m.name = name;
+  while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p])))
+    ++p;
+
+  if (p < s.size() && s[p] == '(') {
+    size_t close = find_matching_paren(s, p);
+    if (close == std::string::npos) {
+      m.diagnostic = "unterminated parameter list: " + piece;
+      return false;
+    }
+    m.params = parse_params(s.substr(p + 1, close - p - 1));
+    p = close + 1;
+  }
+  std::string rest = trim(s.substr(p));
+
+  if (!m.is_procedure) {
+    std::string lower_rest = lower_copy(rest);
+    size_t pos = lower_rest.find("return");
+    if (pos == std::string::npos ||
+        (pos > 0 && !std::isspace(static_cast<unsigned char>(rest[pos - 1])))) {
+      m.diagnostic = "function without RETURN clause: " + piece;
+      return false;
+    }
+    size_t after = pos + 6;
+    if (after < rest.size() &&
+        !std::isspace(static_cast<unsigned char>(rest[after]))) {
+      m.diagnostic = "malformed RETURN clause: " + piece;
+      return false;
+    }
+    m.restype = trim(rest.substr(after));
+    if (m.restype.empty()) {
+      m.diagnostic = "function with empty RETURN type: " + piece;
+      return false;
+    }
+  } else {
+    if (!rest.empty())
+      m.diagnostic = "procedure with stray trailing clause: " + piece;
+  }
+  return true;
+}
+
+std::string signature_type_list(const member &m)
+{
+  std::string out;
+  for (size_t i = 0; i < m.params.size(); ++i) {
+    if (i)
+      out += ",";
+    out += canonical_type_name(m.params[i].type_name);
+  }
+  return out;
 }
 
 } // namespace
@@ -104,14 +464,56 @@ std::vector<param> parse_params(const std::string &text)
 std::string canonical_type_name(const std::string &oracle_type)
 {
   std::string v = trim(oracle_type);
+  v = lower_copy(v);
+  // Preserve array suffix while normalizing the element type.
+  std::string suffix;
+  while (v.size() >= 2 &&
+         v.compare(v.size() - 2, 2, "[]") == 0) {
+    suffix += "[]";
+    v = trim(v.substr(0, v.size() - 2));
+  }
+  // Preserve explicit utl_file record type; its qualified spelling matters
+  // to the package generator.
+  if (v.find("utl_file.file_type") != std::string::npos)
+    return "utl_file.file_type" + suffix;
+
   size_t dot = v.rfind('.');
   if (dot != std::string::npos)
     v = v.substr(dot + 1);
   v = strip_quotes(v);
-  size_t paren = v.find('(');
-  if (paren != std::string::npos)
-    v = v.substr(0, paren);
   v = lower_copy(trim(v));
+
+  // Remove precision/scale/length specifiers but keep words after them
+  // (e.g. timestamp(6) with time zone -> timestamp with time zone).
+  std::string no_paren;
+  int depth = 0;
+  for (char c : v) {
+    if (c == '(') {
+      ++depth;
+      continue;
+    }
+    if (c == ')') {
+      if (depth > 0)
+        --depth;
+      continue;
+    }
+    if (depth == 0)
+      no_paren += c;
+  }
+  v = no_paren;
+  std::string collapsed;
+  bool prev_space = false;
+  for (char c : v) {
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      if (!prev_space)
+        collapsed += ' ';
+      prev_space = true;
+    } else {
+      collapsed += c;
+      prev_space = false;
+    }
+  }
+  v = trim(collapsed);
 
   static const std::unordered_map<std::string, const char *> synonyms = {
     {"smallint", "int2"},
@@ -120,29 +522,45 @@ std::string canonical_type_name(const std::string &oracle_type)
     {"int4", "int4"},
     {"bigint", "int8"},
     {"int8", "int8"},
+    {"real", "float4"},
+    {"float", "float4"},
+    {"binary_float", "float4"},
+    {"double", "float8"},
+    {"double precision", "float8"},
+    {"binary_double", "float8"},
     {"varchar2", "varchar"},
     {"nvarchar2", "varchar"},
     {"nchar", "varchar"},
     {"varchar", "varchar"},
     {"char", "varchar"},
     {"character", "varchar"},
+    {"character varying", "varchar"},
+    {"char varying", "varchar"},
+    {"text", "text"},
+    {"clob", "text"},
+    {"long", "text"},
+    {"nclob", "text"},
     {"number", "numeric"},
     {"numeric", "numeric"},
     {"decimal", "numeric"},
     {"dec", "numeric"},
-    {"binary_float", "float4"},
-    {"float", "float4"},
-    {"binary_double", "float8"},
-    {"double", "float8"},
-    {"clob", "text"},
-    {"long", "text"},
     {"boolean", "bool"},
-    {"bool", "bool"}
+    {"bool", "bool"},
+    {"timestamp with time zone", "timestamptz"},
+    {"timestamp with local time zone", "timestamptz"},
+    {"timestamp without time zone", "timestamp"},
+    {"timestamp", "timestamp"},
+    {"time with time zone", "timetz"},
+    {"time without time zone", "time"},
+    {"time", "time"},
+    {"raw", "raw"},
+    {"bytea", "bytea"},
+    {"blob", "blob"}
   };
   auto it = synonyms.find(v);
   if (it != synonyms.end())
-    return it->second;
-  return v;
+    return std::string(it->second) + suffix;
+  return v + suffix;
 }
 
 package_spec parse_source(const std::string &pkgsrc,
@@ -153,17 +571,17 @@ package_spec parse_source(const std::string &pkgsrc,
   spec.package_name = package_name;
   spec.schema_name = schema_name;
 
-  static const std::regex member_re(
-    R"(^\s*(function|procedure)\s+("?[A-Za-z_][A-Za-z0-9_$]*"?)\s*(?:\(([^)]*)\))?\s*(?:return\s+(.+?))?\s*$)",
-    std::regex::icase);
-
-  for (const auto &raw : split(pkgsrc, ';')) {
+  std::string clean = strip_comments(pkgsrc);
+  std::map<std::pair<std::string, bool>, int> name_counts;
+  std::map<std::string, int> signature_counts;
+  for (const auto &raw : split_top_level(clean, ';')) {
     std::string piece = trim(raw);
     if (piece.empty())
       continue;
 
     size_t sep = piece.find_first_of(" \t(");
-    std::string head = lower_copy(trim(piece.substr(0, sep == std::string::npos ? piece.size() : sep)));
+    std::string head = lower_copy(trim(piece.substr(
+        0, sep == std::string::npos ? piece.size() : sep)));
     if (head == "end" || head == "endpackage") {
       member m;
       m.name = "end";
@@ -173,28 +591,17 @@ package_spec parse_source(const std::string &pkgsrc,
       continue;
     }
 
-    std::smatch what;
-    if (!std::regex_match(piece, what, member_re)) {
-      member m;
-      m.parsed = false;
-      m.diagnostic = "declaration ignored: " + piece;
-      spec.members.push_back(m);
-      continue;
-    }
-
     member m;
-    m.is_procedure = (lower_copy(what[1].str()) == "procedure");
-    m.name = strip_quotes(what[2].str());
-    if (what[3].matched)
-      m.params = parse_params(what[3].str());
-    if (what[4].matched)
-      m.restype = trim(what[4].str());
-    m.parsed = true;
-    if (m.is_procedure && !m.restype.empty())
-      m.diagnostic = "procedure with stray return clause";
+    m.parsed = parse_member_decl(piece, m);
+    if (m.parsed) {
+      auto key = std::make_pair(lower_copy(m.name), m.is_procedure);
+      m.overload_index = ++name_counts[key];
+      std::string base = m.name + "(" + signature_type_list(m) + ")";
+      int dup = ++signature_counts[base];
+      m.signature = dup == 1 ? base : base + "#" + std::to_string(dup);
+    }
     spec.members.push_back(m);
   }
-
   return spec;
 }
 

@@ -817,15 +817,13 @@ FROM (
   SELECT DISTINCT n.nspname AS scope, p.proname AS name
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
   WHERE {scope_filter}
-    AND p.proname NOT LIKE '\\_%'
+    AND p.proname !~ '^_'
     AND p.oid NOT IN (SELECT oid FROM impl)
     AND p.prorettype NOT IN ('internal'::regtype, 'trigger'::regtype,
       'event_trigger'::regtype, 'language_handler'::regtype,
       'fdw_handler'::regtype, 'index_am_handler'::regtype,
       'table_am_handler'::regtype, 'tsm_handler'::regtype)
-    AND p.proname NOT LIKE 'ora\\_%'
-    AND p.proname NOT LIKE 'dbms\\_%'
-    AND p.proname NOT LIKE 'utl\\_%'
+    AND p.proname !~ '^(ora_|dbms_|utl_)'
 ) x;
 """
     functions = run_psql_json(psql, target, fn_sql)
@@ -841,7 +839,7 @@ FROM (
   WHERE {type_scope}
     AND t.typtype IN ('b', 'd', 'e', 'r', 'm')
     AND t.typelem = 0
-    AND t.typname NOT LIKE '\\_%'
+    AND t.typname !~ '^_'
 ) x;
 """
     types = run_psql_json(psql, target, type_sql)
@@ -1227,6 +1225,395 @@ def compute_report(dialect, generator, records, manifest, snapshot):
     }
 
 
+INVENTORY_FORMAT = "sqlsmith-builtin-inventory-v1"
+INVENTORY_REPORT_FORMAT = "sqlsmith-builtin-coverage-v1"
+ORDINARY_FUNCTION_KINDS = (
+    "function", "aggregate", "window_function", "set_returning")
+PACKAGE_FUNCTION_KIND = "package_function"
+PACKAGE_PROCEDURE_KIND = "package_procedure"
+RISK_LABELS = {
+    "pure": "A",
+    "session_state": "B",
+    "transaction": "C",
+    "resource": "D",
+    "needs_review": "E",
+    "unsupported": "E",
+}
+
+
+def load_inventory(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("format") != INVENTORY_FORMAT:
+        raise SystemExit(f"{path}: not a {INVENTORY_FORMAT} inventory")
+    if not isinstance(data.get("targets"), list):
+        raise SystemExit(f"{path}: inventory lacks targets list")
+    return data
+
+
+def _target_cov(targets, executed, verified):
+    ids = {t["id"] for t in targets}
+    ex = ids & executed
+    ver = ids & verified
+    return {
+        "covered": len(ver),
+        "denominator": len(ids),
+        "rate": _rate(len(ver), len(ids)),
+        "executed_covered": len(ex),
+        "executed_rate": _rate(len(ex), len(ids)),
+        "covered_names": sorted(ver),
+        "executed_names": sorted(ex),
+        "missing": sorted(ids - ver),
+        "executed_unverified": sorted(ex - ver),
+    }
+
+
+def _target_brief(t):
+    return {
+        "id": t["id"],
+        "kind": t.get("kind"),
+        "schema": t.get("schema"),
+        "package": t.get("package") or "",
+        "name": t.get("name"),
+        "signature": t.get("signature"),
+        "restype": t.get("restype") or "",
+        "risk": t.get("risk"),
+        "risk_label": RISK_LABELS.get(t.get("risk", ""), "?"),
+        "filter_reason": t.get("filter_reason") or "",
+    }
+
+
+def inventory_coverage(inventory, records):
+    """Measure built-in coverage strictly from evidence target_ids.
+
+    status ok + result_checked + a meaningful check_kind counts as verified;
+    any executed record carrying the target id counts as execution coverage.
+    SQL token matches are intentionally not used as evidence here.
+    """
+    targets = inventory.get("targets", [])
+    by_id = {t["id"]: t for t in targets}
+    executed = set()
+    verified = set()
+    target_statuses = defaultdict(Counter)
+    target_check_kinds = defaultdict(set)
+    target_records = Counter()
+    unknown_ids = set()
+
+    for rec in records:
+        ids = rec.get("target_ids") or []
+        if not ids:
+            continue
+        status = str(rec.get("status", "unknown"))
+        check_kind = str(rec.get("check_kind", "") or "")
+        executed_flag = rec.get("executed", True) is not False and \
+            status != "skipped"
+        checked = bool(rec.get("result_checked", False))
+        meaningful_check = check_kind not in ("", "none", "execution_only")
+        for tid in ids:
+            if tid not in by_id:
+                unknown_ids.add(tid)
+                continue
+            target_records[tid] += 1
+            target_statuses[tid][status] += 1
+            if not executed_flag:
+                continue
+            executed.add(tid)
+            if check_kind:
+                target_check_kinds[tid].add(check_kind)
+            if status == "ok" and checked and meaningful_check:
+                verified.add(tid)
+
+    def group(kinds=None, package=None):
+        selected = []
+        for t in targets:
+            if kinds is not None and t.get("kind") not in kinds:
+                continue
+            if package is not None and (t.get("package") or "") != package:
+                continue
+            selected.append(t)
+        return selected
+
+    ordinary_all = group(ORDINARY_FUNCTION_KINDS)
+    ordinary_targetable = [t for t in ordinary_all if t.get("targetable", True)]
+    pkg_func_all = group((PACKAGE_FUNCTION_KIND,))
+    pkg_func_targetable = [t for t in pkg_func_all if t.get("targetable", True)]
+    pkg_proc_all = group((PACKAGE_PROCEDURE_KIND,))
+    pkg_proc_targetable = [t for t in pkg_proc_all if t.get("targetable", True)]
+    pkg_members_all = pkg_func_all + pkg_proc_all
+    pkg_members_targetable = pkg_func_targetable + pkg_proc_targetable
+    standalone_all = group(("standalone_procedure",))
+    standalone_targetable = [t for t in standalone_all if t.get("targetable", True)]
+
+    by_kind = Counter(t.get("kind", "unknown") for t in targets)
+    targetable_by_kind = Counter(t.get("kind", "unknown")
+                                 for t in targets if t.get("targetable", True))
+    non_targetable = [t for t in targets if not t.get("targetable", True)]
+    non_targetable_reasons = Counter(
+        (t.get("filter_reason") or "unspecified") for t in non_targetable)
+    non_targetable_by_kind = Counter(
+        (t.get("kind", "unknown"), t.get("filter_reason") or "unspecified")
+        for t in non_targetable)
+    by_schema = Counter(t.get("schema") or "" for t in targets)
+
+    risk_summary = {}
+    for risk in sorted({t.get("risk", "") for t in targets}):
+        all_r = [t for t in targets if t.get("risk") == risk]
+        tar_r = [t for t in all_r if t.get("targetable", True)]
+        risk_summary[risk] = {
+            "label": RISK_LABELS.get(risk, "?"),
+            "catalog": len(all_r),
+            "targetable": len(tar_r),
+            "executed": len({t["id"] for t in tar_r} & executed),
+            "verified": len({t["id"] for t in tar_r} & verified),
+        }
+
+    package_names = sorted({t.get("package") or ""
+                            for t in pkg_members_all if t.get("package")})
+    by_package = {}
+    verified_packages = 0
+    fully_verified_packages = 0
+    executed_packages = 0
+    for pkg in package_names:
+        members = [t for t in pkg_members_all if t.get("package") == pkg]
+        members_t = [t for t in members if t.get("targetable", True)]
+        m_cov = _target_cov(members_t, executed, verified)
+        pkg_ver_ids = {t["id"] for t in members_t} & verified
+        pkg_ex_ids = {t["id"] for t in members_t} & executed
+        covered = bool(pkg_ver_ids)
+        if covered:
+            verified_packages += 1
+        if members_t and len(pkg_ver_ids) == len(members_t):
+            fully_verified_packages += 1
+        if pkg_ex_ids:
+            executed_packages += 1
+        filtered = [t for t in members if not t.get("targetable", True)]
+        by_package[pkg] = {
+            "covered": covered,
+            "executed": bool(pkg_ex_ids),
+            "fully_verified": bool(members_t and len(pkg_ver_ids) == len(members_t)),
+            "members_total": len(members),
+            "members_targetable": len(members_t),
+            "members_executed": len(pkg_ex_ids),
+            "members_verified": len(pkg_ver_ids),
+            "members_missing": m_cov["missing"],
+            "members_executed_unverified": m_cov["executed_unverified"],
+            "non_targetable": [_target_brief(t) for t in filtered],
+            "non_targetable_reasons": dict(sorted(Counter(
+                t.get("filter_reason") or "unspecified"
+                for t in filtered).items())),
+            "package_functions": _target_cov(
+                [t for t in members_t if t.get("kind") == PACKAGE_FUNCTION_KIND],
+                executed, verified),
+            "package_procedures": _target_cov(
+                [t for t in members_t if t.get("kind") == PACKAGE_PROCEDURE_KIND],
+                executed, verified),
+        }
+
+    all_targetable = [t for t in targets if t.get("targetable", True)]
+    missing_targetable = [
+        _target_brief(t) for t in all_targetable if t["id"] not in verified]
+    executed_unverified = [
+        _target_brief(t) for t in all_targetable
+        if t["id"] in executed and t["id"] not in verified]
+    non_targetable_detail = []
+    for t in non_targetable:
+        brief = _target_brief(t)
+        non_targetable_detail.append(brief)
+
+    check_kind_counts = Counter()
+    for tid in verified:
+        for ck in target_check_kinds.get(tid, set()):
+            check_kind_counts[ck] += 1
+
+    ordinary_cov = _target_cov(ordinary_targetable, executed, verified)
+    pkg_func_cov = _target_cov(pkg_func_targetable, executed, verified)
+    pkg_proc_cov = _target_cov(pkg_proc_targetable, executed, verified)
+    pkg_members_cov = _target_cov(pkg_members_targetable, executed, verified)
+    standalone_cov = _target_cov(standalone_targetable, executed, verified)
+
+    catalog_surface = {
+        "total_targets": len(targets),
+        "by_kind": dict(sorted(by_kind.items())),
+        "targetable_by_kind": dict(sorted(targetable_by_kind.items())),
+        "targetable": len(all_targetable),
+        "non_targetable": len(non_targetable),
+        "by_schema": dict(sorted(by_schema.items())),
+        "has_sys_package_table": inventory.get("has_sys_package_table"),
+        "sys_packages_loaded": inventory.get("sys_packages_loaded"),
+        "server_version": inventory.get("server_version"),
+        "compatible_mode": inventory.get("compatible_mode"),
+    }
+
+    return {
+        "format": INVENTORY_REPORT_FORMAT,
+        "measurement": "evidence target_ids from live built-in inventory",
+        "catalog_surface": catalog_surface,
+        "explicit_function_matrix": {
+            **ordinary_cov,
+            "scope": "targetable scalar/aggregate/window/set-returning "
+                     "built-in functions (pg_catalog + sys)",
+            "non_targetable": [_target_brief(t) for t in ordinary_all
+                               if not t.get("targetable", True)],
+        },
+        "package_functions": pkg_func_cov,
+        "package_procedures": pkg_proc_cov,
+        "package_members": pkg_members_cov,
+        "standalone_procedures": standalone_cov,
+        "packages": {
+            "supported": bool(package_names),
+            "denominator": len(package_names),
+            "covered": verified_packages,
+            "rate": _rate(verified_packages, len(package_names)),
+            "executed_covered": executed_packages,
+            "executed_rate": _rate(executed_packages, len(package_names)),
+            "fully_verified": fully_verified_packages,
+            "fully_verified_rate": _rate(fully_verified_packages,
+                                         len(package_names)),
+            "covered_names": sorted(p for p, d in by_package.items() if d["covered"]),
+            "executed_names": sorted(p for p, d in by_package.items() if d["executed"]),
+            "fully_verified_names": sorted(
+                p for p, d in by_package.items() if d["fully_verified"]),
+            "missing": sorted(p for p, d in by_package.items()
+                              if not d["covered"]),
+            "by_package": by_package,
+        },
+        "risk_classes": risk_summary,
+        "check_kinds": dict(sorted(check_kind_counts.items())),
+        "missing_targetable": missing_targetable,
+        "executed_unverified": executed_unverified,
+        "non_targetable": non_targetable_detail,
+        "non_targetable_reasons": dict(sorted(non_targetable_reasons.items())),
+        "non_targetable_by_kind": [
+            {"kind": k[0], "reason": k[1], "count": v}
+            for k, v in sorted(non_targetable_by_kind.items())
+        ],
+        "unknown_target_ids": sorted(unknown_ids),
+    }
+
+
+def _group_summary(cov):
+    return {
+        "covered": cov["covered"],
+        "denominator": cov["denominator"],
+        "rate": cov["rate"],
+        "executed_covered": cov["executed_covered"],
+        "executed_rate": cov["executed_rate"],
+    }
+
+
+def attach_inventory(report, inventory, records):
+    """Overlay inventory/evidence-based built-in coverage onto a report."""
+    ic = inventory_coverage(inventory, records)
+    report.setdefault("dimensions", {})["builtin_catalog"] = ic
+
+    old_functions = report["dimensions"].get("functions", {})
+    fm = ic["explicit_function_matrix"]
+    report["dimensions"]["functions"] = {
+        **_group_summary(fm),
+        "catalog_surface": ic["catalog_surface"],
+        "explicit_function_matrix": fm,
+        "measurement": "inventory_target_evidence",
+        "check_kinds": ic["check_kinds"],
+        "missing": fm["missing"],
+        "executed_unverified": fm["executed_unverified"],
+        "non_targetable": fm["non_targetable"],
+        "tokenizer_measurement": old_functions,
+        "scope_note": "inventory target ids are matched against executed "
+                      "evidence; verified requires status=ok, result_checked "
+                      "and a meaningful check_kind",
+    }
+
+    old_packages = report["dimensions"].get("packages", {})
+    pkg = ic["packages"]
+    report["dimensions"]["packages"] = {
+        "supported": pkg["supported"],
+        "measurement": "inventory_target_evidence",
+        "scope": "built-in sys.pg_package members from the live inventory; "
+                 "verified requires status=ok + result_checked + check_kind",
+        "packages": {
+            "covered": pkg["covered"],
+            "denominator": pkg["denominator"],
+            "rate": pkg["rate"],
+            "executed_covered": pkg["executed_covered"],
+            "executed_rate": pkg["executed_rate"],
+            "fully_verified": pkg["fully_verified"],
+            "fully_verified_rate": pkg["fully_verified_rate"],
+            "covered_names": pkg["covered_names"],
+            "executed_names": pkg["executed_names"],
+            "fully_verified_names": pkg["fully_verified_names"],
+            "missing": pkg["missing"],
+        },
+        "members": {
+            **_group_summary(ic["package_members"]),
+            "covered_names": ic["package_members"]["covered_names"],
+            "executed_names": ic["package_members"]["executed_names"],
+            "missing": ic["package_members"]["missing"],
+            "executed_unverified": ic["package_members"]["executed_unverified"],
+        },
+        "package_functions": {
+            **_group_summary(ic["package_functions"]),
+            "covered_names": ic["package_functions"]["covered_names"],
+            "missing": ic["package_functions"]["missing"],
+        },
+        "package_procedures": {
+            **_group_summary(ic["package_procedures"]),
+            "covered_names": ic["package_procedures"]["covered_names"],
+            "missing": ic["package_procedures"]["missing"],
+        },
+        "by_package": pkg["by_package"],
+        "risk_classes": ic["risk_classes"],
+        "non_targetable_reasons": ic["non_targetable_reasons"],
+        "non_targetable": ic["non_targetable"],
+        "tokenizer_measurement": old_packages,
+    }
+
+    summary = report.setdefault("summary", {})
+    summary["functions"] = {
+        **_group_summary(fm),
+        "catalog_surface": ic["catalog_surface"]["total_targets"],
+        "measurement": "inventory_target_evidence",
+    }
+    summary["packages"] = {
+        "supported": pkg["supported"],
+        "packages": {
+            "covered": pkg["covered"],
+            "denominator": pkg["denominator"],
+            "rate": pkg["rate"],
+            "executed_covered": pkg["executed_covered"],
+            "fully_verified": pkg["fully_verified"],
+        },
+        "members": {
+            **_group_summary(ic["package_members"]),
+        },
+        "package_functions": _group_summary(ic["package_functions"]),
+        "package_procedures": _group_summary(ic["package_procedures"]),
+        "risk_classes": ic["risk_classes"],
+    }
+
+    semantics = report.setdefault("semantics", {})
+    semantics["builtin_target_matching"] = (
+        "evidence records carry target_ids from the live built-in inventory; "
+        "executed means any executed record references the id; verified means "
+        "status=ok with result_checked=true and check_kind not in "
+        "none/execution_only")
+    semantics["legacy_function_matching"] = (
+        "tokenizer-based identifier coverage is preserved under "
+        "dimensions.functions.tokenizer_measurement")
+    semantics["inventory_verified_check_kinds"] = sorted(ic["check_kinds"])
+
+    report["queries"]["executed_target_ids"] = len({
+        tid for rec in records for tid in (rec.get("target_ids") or [])
+        if rec.get("status") != "skipped" and rec.get("executed", True) is not False})
+    report["queries"]["verified_target_ids"] = len({
+        tid for rec in records for tid in (rec.get("target_ids") or [])
+        if rec.get("status") == "ok" and rec.get("result_checked")
+        and str(rec.get("check_kind", "") or "") not in ("", "none",
+                                                         "execution_only")})
+    report["inputs"] = report.get("inputs", {})
+    report["inputs"]["inventory_format"] = inventory.get("format")
+    report["inputs"]["inventory_counts"] = ic["catalog_surface"]
+    return report
+
+
 def format_summary(report):
     s = report["summary"]
     lines = [
@@ -1256,6 +1643,38 @@ def format_summary(report):
             f"{pm['covered']}/{pm['denominator']} members")
     else:
         lines.append("Packages: not applicable for PostgreSQL")
+    bc = report.get("dimensions", {}).get("builtin_catalog")
+    if bc:
+        cs = bc["catalog_surface"]
+        fm = bc["explicit_function_matrix"]
+        lines.append(
+            f"Built-in catalog: {cs['targetable']}/{cs['total_targets']} "
+            f"targetable ({cs['non_targetable']} filtered); "
+            f"function matrix verified={fm['covered']}/{fm['denominator']}, "
+            f"executed={fm['executed_covered']}/{fm['denominator']}")
+        pf = bc["package_functions"]
+        pp = bc["package_procedures"]
+        lines.append(
+            f"Built-in package calls: functions verified={pf['covered']}/"
+            f"{pf['denominator']} executed={pf['executed_covered']}/"
+            f"{pf['denominator']}; procedures verified={pp['covered']}/"
+            f"{pp['denominator']} executed={pp['executed_covered']}/"
+            f"{pp['denominator']}")
+        if bc["risk_classes"]:
+            parts = []
+            for risk, d in sorted(bc["risk_classes"].items()):
+                parts.append(
+                    f"{d['label']}={risk}: verified {d['verified']}/"
+                    f"{d['targetable']} (executed {d['executed']})")
+            lines.append("Risk classes: " + "; ".join(parts))
+        if bc.get("executed_unverified"):
+            lines.append(
+                f"Executed but unverified targetable entries: "
+                f"{len(bc['executed_unverified'])}")
+        if bc.get("unknown_target_ids"):
+            lines.append(
+                f"Unknown target ids in evidence: "
+                f"{len(bc['unknown_target_ids'])}")
     return "\n".join(lines)
 
 
@@ -1273,6 +1692,9 @@ def main(argv=None):
     ap.add_argument("--psql", help="psql executable for live catalog snapshot")
     ap.add_argument("--target", help="psql conninfo string for live catalog snapshot")
     ap.add_argument("--catalog-out", help="write live catalog snapshot to this path")
+    ap.add_argument("--inventory",
+                    help="builtin_inventory.json emitted by sqlsmith; "
+                         "auto-detected beside queries.jsonl when omitted")
     ap.add_argument("--report", help="write full JSON report to this path")
     ap.add_argument("--quiet", action="store_true", help="suppress summary stdout")
     args = ap.parse_args(argv)
@@ -1281,6 +1703,19 @@ def main(argv=None):
     manifest, manifest_source = load_manifest(args)
     query_files = resolve_query_files(args.queries)
     records = load_queries(query_files)
+
+    inventory = None
+    inventory_source = None
+    if args.inventory:
+        inventory = load_inventory(args.inventory)
+        inventory_source = str(Path(args.inventory))
+    else:
+        for qf in query_files:
+            cand = qf.parent / "builtin_inventory.json"
+            if cand.is_file():
+                inventory = load_inventory(cand)
+                inventory_source = str(cand)
+                break
 
     if args.catalog_snapshot:
         snapshot = load_catalog_snapshot(args.catalog_snapshot, args.dialect)
@@ -1313,7 +1748,10 @@ def main(argv=None):
             "types": len(snapshot.get("types", [])),
             "packages": len(snapshot.get("packages", [])),
         },
+        "inventory": inventory_source,
     }
+    if inventory is not None:
+        attach_inventory(report, inventory, records)
     if args.report:
         Path(args.report).write_text(
             json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n",

@@ -2,11 +2,13 @@
 /// @brief Pure unit tests for package spec parsing and deterministic pre-test
 /// plan generation.  No database connection is required.
 
+#include "builtin_catalog.hh"
 #include "live_pretest.hh"
 #include "package_meta.hh"
 
 #include <algorithm>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -230,7 +232,70 @@ try {
   char *argv_other[] = {(char *)"sqlsmith", (char *)"--seed=1"};
   require(!live_pretest::requested(2, argv_other), "other option not pre-test");
 
-  std::cout << "PASS package parsing, type normalization, pre-test DDL and seed determinism\n";
+  // --- built-in catalog inventory ----------------------------------------
+  require(builtin_catalog::make_target_id(
+              builtin_catalog::kind::scalar, "pg_catalog", "",
+              "length", "length(text)", 1, {"text"}) ==
+          "fn:pg_catalog.length(text)",
+          "builtin scalar target id");
+  require(builtin_catalog::make_target_id(
+              builtin_catalog::kind::package_function, "sys", "utl_raw",
+              "cast_to_raw", "cast_to_raw(text)", 1, {"text"}) ==
+          "pkgfn:sys.utl_raw.cast_to_raw(text)",
+          "builtin package target id");
+  require(builtin_catalog::classify_package_member(
+              "dbms_transaction", "commit") ==
+          builtin_catalog::risk::transaction,
+          "package transaction risk");
+  require(builtin_catalog::classify_package_member(
+              "dbms_scheduler", "create_job") ==
+          builtin_catalog::risk::resource,
+          "package scheduler risk");
+  require(builtin_catalog::classify_package_member(
+              "utl_match", "edit_distance") == builtin_catalog::risk::pure,
+          "package pure risk");
+  require(builtin_catalog::classify_package_member(
+              "unknown_pkg", "f") == builtin_catalog::risk::needs_review,
+          "unknown package requires review");
+  require(builtin_catalog::package_type_supported("int4") &&
+          builtin_catalog::package_type_supported("varchar[]") &&
+          !builtin_catalog::package_type_supported("record"),
+          "package type support matrix");
+
+  builtin_catalog::catalog cat;
+  builtin_catalog::target t1;
+  t1.id = "fn:pg_catalog.length(text)";
+  t1.target_kind = builtin_catalog::kind::scalar;
+  t1.schema = "pg_catalog";
+  t1.name = "length";
+  t1.signature = "length(text)";
+  t1.restype = "int4";
+  t1.risk_class = builtin_catalog::risk::pure;
+  t1.targetable = true;
+  cat.add(t1);
+  cat.add(t1);
+  require(cat.targets.size() == 2 && cat.targets[0].id == t1.id &&
+          cat.targets[1].id == t1.id + "#2",
+          "duplicate inventory target id disambiguated");
+  require(cat.find(t1.id) && cat.find(t1.id + "#2") &&
+          !cat.find("fn:pg_catalog.missing()"),
+          "inventory id lookup");
+
+  builtin_catalog::target filtered;
+  filtered.id = "fn:pg_catalog.blocked()";
+  filtered.targetable = false;
+  filtered.filter_reason = "requires_config:track_commit_timestamp";
+  cat.add(filtered);
+  std::ostringstream inv;
+  builtin_catalog::write_inventory_json(inv, cat, "ivorysql_oracle",
+                                        "19.0", "oracle");
+  require(contains(inv.str(), "\"format\": \"sqlsmith-builtin-inventory-v1\"") &&
+          contains(inv.str(), "\"targetable\": false") &&
+          contains(inv.str(), "requires_config:track_commit_timestamp"),
+          "inventory JSON carries targetability and filter reason");
+
+  std::cout << "PASS package parsing, type normalization, pre-test DDL, "
+               "built-in inventory and seed determinism\n";
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

@@ -328,6 +328,15 @@ void reporter::query(const query_record &record)
                  << json_escape(record.result_digest)
                  << ", \"result_preview\": "
                  << json_escape(record.result_preview)
+                 << ", \"target_ids\": [";
+    for (size_t ti = 0; ti < record.target_ids.size(); ++ti) {
+      if (ti)
+        queries_out_ << ", ";
+      queries_out_ << json_escape(record.target_ids[ti]);
+    }
+    queries_out_ << "], \"check_kind\": "
+                 << json_escape(record.check_kind)
+                 << ", \"sweep\": " << (record.sweep ? "true" : "false")
                  << ", \"sql\": " << json_escape(record.sql) << "}\n";
     queries_out_.flush();
   }

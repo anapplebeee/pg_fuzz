@@ -8,6 +8,8 @@
 #include <memory>
 #include <vector>
 
+#include "builtin_catalog.hh"
+
 struct prod;
 struct scope;
 struct table_ref;
@@ -44,6 +46,15 @@ bool last_statement_autocommit();
 bool last_statement_safe_only();
 
 std::shared_ptr<prod> native_statement_factory(struct scope *s);
+/// Build a production that calls one specific built-in catalog target
+/// (function, package member or standalone procedure) with its own result
+/// check.  Used by the target-directed built-in sweep.
+std::shared_ptr<prod> make_builtin_target_production(
+    struct scope *s, const builtin_catalog::target &target,
+    bool typical_inputs = false);
+/// Update the execution metadata for a directly constructed production.
+void set_last_statement_meta(const std::string &family, bool autocommit,
+                             bool safe_only);
 /// Oracle families in oracle_grammar.cc are the Oracle-compatible subset.
 std::vector<statement_family> oracle_statement_families();
 /// Oracle families that IvorySQL's SQL/PLiSQL grammars and built-in packages

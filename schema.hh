@@ -13,6 +13,7 @@
 #include "relmodel.hh"
 #include "random.hh"
 #include "dialect.hh"
+#include "builtin_catalog.hh"
 
 /// Package procedure discovered in Oracle mode: a callable member with no
 /// scalar result.  Kept separate from scalar routines because CALL syntax
@@ -50,6 +51,10 @@ struct schema {
   // call syntax is different.
   std::vector<routine> window_functions;
   std::vector<routine> set_routines;
+
+  /// Live built-in catalog inventory (functions, aggregates, window/set
+  /// functions, built-in package members and standalone procedures).
+  builtin_catalog::catalog builtin;
 
   std::shared_ptr<grammar_generator> generator =
       std::make_shared<pg_generator>();

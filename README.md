@@ -152,7 +152,7 @@ python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.j
 
 ## Project layout and license
 
-- [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc), [`oracle_official.hh`](oracle_official.hh): dialect generator hierarchy and generator selection.
+- [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc), [`oracle_official.hh`](oracle_official.hh), [`oracle_official.cc`](oracle_official.cc): dialect generator hierarchy and generator selection; `ivory_oracle_generator` and `oracle_official_generator` are implemented independently.
 - [`grammar_ext.cc`](grammar_ext.cc), [`oracle_grammar.cc`](oracle_grammar.cc), [`oracle_official_grammar.cc`](oracle_official_grammar.cc): statement-family implementations, shared Oracle families and Oracle-official-only families.
 - [`live_pretest.*`](live_pretest.cc), [`live_verify.*`](live_verify.cc), [`run_report.*`](run_report.cc), [`sql_minimizer.*`](sql_minimizer.cc), [`package_meta.*`](package_meta.cc), [`query_depth.*`](query_depth.cc), [`keyword_manifest.*`](keyword_manifest.cc), [`coverage_report.py`](coverage_report.py), [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live three-mode matrix and baseline regression comparison.

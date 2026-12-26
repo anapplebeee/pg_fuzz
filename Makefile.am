@@ -17,6 +17,7 @@ endif
 
 sqlsmith_SOURCES = relmodel.cc schema.cc $(DUT)	 			\
     dialect.cc dialect.hh ivory_oracle.cc ivory_oracle.hh \
+    oracle_official.cc oracle_official.hh \
     random.cc prod.cc query_depth.cc query_depth.hh expr.cc grammar.cc grammar_ext.cc grammar_ext.hh grammar_manifest.hh \
     keyword_manifest.cc keyword_manifest.hh package_meta.cc package_meta.hh live_pretest.cc live_pretest.hh \
     run_report.cc run_report.hh live_verify.cc live_verify.hh sql_minimizer.cc sql_minimizer.hh \
@@ -30,6 +31,7 @@ AM_CPPFLAGS = $(BOOST_CPPFLAGS) $(LIBPQXX_CFLAGS) $(POSTGRESQL_CPPFLAGS) $(MONET
 
 EXTRA_DIST = gitrev.h dump.hh expr.hh grammar.hh log.hh prod.hh		\
     dialect.hh dialect.cc ivory_oracle.hh ivory_oracle.cc \
+    oracle_official.hh oracle_official.cc \
     random.hh relmodel.hh schema.hh impedance.hh known.txt known_re.txt log.sql	\
     README.org TODO.org ast.png logo.png dump.xsl util.hh sqlite.hh	\
     dut.hh postgres.hh monetdb.hh log-v1.0-to-v1.2.sql boring_sqlstates.txt \

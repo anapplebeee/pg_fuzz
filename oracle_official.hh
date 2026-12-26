@@ -9,13 +9,36 @@
 #ifndef ORACLE_OFFICIAL_HH
 #define ORACLE_OFFICIAL_HH
 
-#include "ivory_oracle.hh"
+#include "dialect.hh"
 
-struct oracle_official_generator : ivory_oracle_generator {
-  generator_kind kind() const override { return generator_kind::oracle; }
-  bool include_base_families() const override { return false; }
-  bool supports_ivory_family() const override { return false; }
-  bool supports_oracle_family() const override { return true; }
+struct oracle_official_generator : pg_generator {
+  generator_kind kind() const override;
+  bool include_base_families() const override;
+  bool oracle_mode() const override;
+  bool supports_oracle_family() const override;
+  bool supports_ivory_family() const override;
+  bool statement_allowed(bool oracle_ok) const override;
+
+  bool allow_cast(sqltype *from, sqltype *to) const override;
+  bool allow_coalesce(sqltype *type) const override;
+  bool allow_operator(const op &o) const override;
+  std::string render_column_name(const std::string &name) const override;
+
+  bool allow_distinct_on() const override;
+  bool allow_truncate_options() const override;
+  bool allow_unlogged_table() const override;
+  bool allow_temp_table_as() const override;
+  bool allow_plpgsql_language() const override;
+  bool use_oracle_procedure_syntax() const override;
+  bool allow_multiple_merge_when() const override;
+  bool allow_merge_when_condition() const override;
+  bool allow_merge_delete_or_nothing() const override;
+  bool merge_avoids_all_on_columns() const override;
+  bool special_constant_needs_text_cast() const override;
+
+  std::string type_load_query() const override;
+  std::string routine_filter_sql() const override;
+  std::string sequence_restart_clause() const override;
 };
 
 #endif

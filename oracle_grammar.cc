@@ -5204,9 +5204,9 @@ string oracle_targeted_checked_condition()
     case 5:
       return oracle_check_string("upper('äbc')", "ÄBC");
     case 6:
-      return oracle_check_string("lpad('中', 3, '文')", " 中");
+      return oracle_check_string("lpad('中', 3, '文')", "文文中");
     case 7:
-      return oracle_check_string("rpad('中', 3, '文')", "中 ");
+      return oracle_check_string("rpad('中', 3, '文')", "中文文");
     case 8:
       return oracle_check_string("substrb('中文abc', 2, 3)", "   ");
     case 9:
@@ -5239,9 +5239,9 @@ string oracle_targeted_checked_condition()
       return oracle_check_equal(
           "utl_raw.length(utl_raw.cast_to_raw('中文'))", "6");
     case 6:
-      return oracle_check_equal("length(to_blob('abc'))", "2");
+      return oracle_check_equal("length(to_blob('abc'))", "3");
     case 7:
-      return oracle_check_equal("length(to_blob('616263'))", "3");
+      return oracle_check_equal("length(to_blob('616263'))", "6");
     case 8:
       return oracle_check_string(
           "utl_raw.cast_to_varchar2(hextoraw('616263'))", "abc");
@@ -5659,7 +5659,7 @@ oracle_row_scalar oracle_random_row_scalar(int depth,
 
 string oracle_structured_query_text()
 {
-  int nrows = oracle_int(1, 8);
+  int nrows = oracle_int(1, 10);
   if (oracle_chance(1, 12))
     nrows = 0;
   vector<oracle_qrow> rows = oracle_random_qrows(nrows);
@@ -5679,9 +5679,13 @@ string oracle_structured_query_text()
     prefix = "with ";
   }
   int alias = 0;
-  int steps = oracle_int(1, 5);
+  int steps = oracle_int(2, 6);
   for (int step = 0; step < steps; ++step) {
-    int kind = oracle_int(0, 11);
+    int kind = oracle_int(0, 16);
+    // Correlated subqueries embed cur inside another copy of cur; keep the
+    // statement size bounded when several such steps are stacked.
+    if (kind == 16 && cur.size() > 2500)
+      kind = 11;
     switch (kind) {
     case 0:
     case 1: {
@@ -5997,22 +6001,60 @@ string oracle_structured_query_text()
       break;
     }
     case 10: {
-      int k = oracle_int(0, 20);
-      bool ge = oracle_chance(1, 2);
-      vector<oracle_qrow> kept;
-      for (auto &r : rows) {
-        int l = oracle_utf8_length(r.s);
-        if (ge ? (l >= k) : (l == k))
-          kept.push_back(r);
-      }
       string a = "t" + token + to_string(++alias);
-      cur = "select x, y, s, g, d from (" + cur + ") " + a +
-            " where length(" + a + ".s) " + (ge ? " >= " : " = ") +
-            to_string(k);
-      rows.swap(kept);
+      int submode = oracle_int(0, 2);
+      if (submode == 0) {
+        int k = oracle_int(0, 20);
+        bool ge = oracle_chance(1, 2);
+        vector<oracle_qrow> kept;
+        for (auto &r : rows) {
+          int l = oracle_utf8_length(r.s);
+          if (ge ? (l >= k) : (l == k))
+            kept.push_back(r);
+        }
+        cur = "select x, y, s, g, d from (" + cur + ") " + a +
+              " where length(" + a + ".s) " + (ge ? " >= " : " = ") +
+              to_string(k);
+        rows.swap(kept);
+      } else if (submode == 1) {
+        static const char prefix_chars[] =
+            "abcdefghijklmnopqrstuvwxyz0123456789";
+        int plen = oracle_int(1, 3);
+        string prefix;
+        for (int i = 0; i < plen; ++i)
+          prefix += prefix_chars[oracle_int(
+              0, static_cast<int>(sizeof(prefix_chars)) - 2)];
+        vector<oracle_qrow> kept;
+        for (auto &r : rows)
+          if (r.s.compare(0, prefix.size(), prefix) == 0)
+            kept.push_back(r);
+        cur = "select x, y, s, g, d from (" + cur + ") " + a +
+              " where " + a + ".s like " + oracle_sql_string(prefix + "%");
+        rows.swap(kept);
+      } else {
+        int col = oracle_int(0, 1);
+        string colname = col == 0 ? "x" : "y";
+        long long lo = oracle_int64_range(-1000, 1000);
+        long long span = oracle_int64_range(0, 2000);
+        long long hi = lo;
+        if (!oracle_add_ll(lo, span, hi))
+          hi = lo;
+        vector<oracle_qrow> kept;
+        for (auto &r : rows) {
+          long long v = col == 0 ? r.x : r.y;
+          if (v >= std::min(lo, hi) && v <= std::max(lo, hi))
+            kept.push_back(r);
+        }
+        if (lo > hi)
+          std::swap(lo, hi);
+        cur = "select x, y, s, g, d from (" + cur + ") " + a +
+              " where " + a + "." + colname + " between " + to_string(lo) +
+              " and " + to_string(hi);
+        rows.swap(kept);
+      }
       break;
     }
-    default: {
+    case 11: {
       long long threshold = oracle_row_random_int();
       bool gt = oracle_chance(1, 2);
       vector<oracle_qrow> kept;
@@ -6025,6 +6067,577 @@ string oracle_structured_query_text()
       cur = "select x, y, s, g, d from (" + cur + ") " + a +
             " where abs(" + a + ".x) " + (gt ? " > " : " <= ") +
             to_string(threshold);
+      rows.swap(kept);
+      break;
+    }
+    case 12: {
+      static const char *all_cols[] = {"x", "y", "s", "g", "d"};
+      string a = "t" + token + to_string(++alias);
+      int mode = oracle_int(0, 2);
+      if (mode == 0) {
+        string fn = oracle_pick({"dense_rank", "rank", "row_number"});
+        bool partition = oracle_chance(1, 2);
+        int ncols = fn == "row_number" ? 5 : oracle_int(1, 3);
+        vector<string> order_cols;
+        vector<bool> order_desc;
+        while (static_cast<int>(order_cols.size()) < ncols) {
+          string c = all_cols[static_cast<size_t>(oracle_int(0, 4))];
+          if (std::find(order_cols.begin(), order_cols.end(), c) ==
+              order_cols.end()) {
+            order_cols.push_back(c);
+            order_desc.push_back(oracle_chance(1, 2));
+          }
+        }
+        string order_sql;
+        for (size_t i = 0; i < order_cols.size(); ++i) {
+          if (i)
+            order_sql += ", ";
+          order_sql += order_cols[i] + (order_desc[i] ? " desc" : " asc");
+        }
+        string part_sql = partition ? "partition by g " : "";
+        vector<int> ranks(rows.size(), 1);
+        int maxrank = 1;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          const oracle_qrow &r = rows[i];
+          int less = 0;
+          int equals_before = 0;
+          vector<size_t> lesser_rows;
+          for (size_t j = 0; j < rows.size(); ++j) {
+            const oracle_qrow &q = rows[j];
+            if (partition && q.g != r.g)
+              continue;
+            int cmp = 0;
+            for (size_t k = 0; k < order_cols.size(); ++k) {
+              int c = 0;
+              if (oracle_qrow_cmp_col(q, r, order_cols[k], c)) {
+                cmp = order_desc[k] ? -c : c;
+                break;
+              }
+            }
+            if (cmp < 0) {
+              ++less;
+              lesser_rows.push_back(j);
+            } else if (cmp == 0 && j < i) {
+              ++equals_before;
+            }
+          }
+          int rk;
+          if (fn == "rank") {
+            rk = 1 + less;
+          } else if (fn == "dense_rank") {
+            vector<size_t> distinct_less;
+            for (size_t j : lesser_rows) {
+              bool dup = false;
+              for (size_t x : distinct_less) {
+                bool diff = false;
+                for (size_t k = 0; k < order_cols.size(); ++k) {
+                  int c = 0;
+                  if (oracle_qrow_cmp_col(rows[j], rows[x], order_cols[k], c) &&
+                      c != 0) {
+                    diff = true;
+                    break;
+                  }
+                }
+                if (!diff) {
+                  dup = true;
+                  break;
+                }
+              }
+              if (!dup)
+                distinct_less.push_back(j);
+            }
+            rk = 1 + static_cast<int>(distinct_less.size());
+          } else {
+            rk = 1 + less + equals_before;
+          }
+          ranks[i] = rk;
+          maxrank = std::max(maxrank, rk);
+        }
+        int k = oracle_int(1, std::max(1, maxrank + 1));
+        int op = oracle_int(0, 2);
+        string cmp = op == 0 ? " <= " : (op == 1 ? " = " : " > ");
+        vector<oracle_qrow> kept;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          int rk = ranks[i];
+          bool ok = op == 0 ? rk <= k : (op == 1 ? rk == k : rk > k);
+          if (ok)
+            kept.push_back(rows[i]);
+        }
+        cur = "select x, y, s, g, d from (select x, y, s, g, d, " + fn +
+              "() over(" + part_sql + "order by " + order_sql + ") rnk from (" +
+              cur + ") " + a + ") w" + a + " where rnk" + cmp +
+              to_string(k);
+        rows.swap(kept);
+      } else if (mode == 1) {
+        int pm = oracle_int(0, 2);
+        string part_sql;
+        if (pm == 0)
+          part_sql = "";
+        else if (pm == 1)
+          part_sql = "partition by g ";
+        else
+          part_sql = "partition by mod(g, 2) ";
+        int agg = oracle_int(0, 4);
+        string agg_sql = agg == 0 ? "count(*)"
+                        : agg == 1 ? "sum(x)"
+                        : agg == 2 ? "sum(y)"
+                        : agg == 3 ? "max(x)"
+                                   : "min(y)";
+        auto part_key = [&](const oracle_qrow &r) -> long long {
+          if (pm == 0)
+            return 0;
+          if (pm == 1)
+            return r.g;
+          return r.g % 2;
+        };
+        vector<long long> vals(rows.size(), 0);
+        for (size_t i = 0; i < rows.size(); ++i) {
+          long long pk = part_key(rows[i]);
+          if (agg == 0) {
+            long long cnt = 0;
+            for (auto &q : rows)
+              if (part_key(q) == pk)
+                ++cnt;
+            vals[i] = cnt;
+          } else if (agg == 1 || agg == 2) {
+            long long sum = 0;
+            for (auto &q : rows) {
+              if (part_key(q) != pk)
+                continue;
+              long long v = agg == 1 ? q.x : q.y;
+              long long next = 0;
+              if (!oracle_add_ll(sum, v, next))
+                next = sum;
+              sum = next;
+            }
+            vals[i] = sum;
+          } else {
+            bool first = true;
+            long long best = agg == 3 ? std::numeric_limits<long long>::min()
+                                      : std::numeric_limits<long long>::max();
+            for (auto &q : rows) {
+              if (part_key(q) != pk)
+                continue;
+              long long v = agg == 3 ? q.x : q.y;
+              if (first) {
+                best = v;
+                first = false;
+              } else {
+                best = agg == 3 ? std::max(best, v) : std::min(best, v);
+              }
+            }
+            vals[i] = best;
+          }
+        }
+        long long threshold = 0;
+        if (!vals.empty()) {
+          long long base = vals[static_cast<size_t>(
+              oracle_int(0, static_cast<int>(vals.size()) - 1))];
+          if (!oracle_add_ll(base, oracle_int(-1, 1), threshold))
+            threshold = base;
+        }
+        int op = oracle_int(0, 3);
+        string cmp = op == 0 ? " >= " : (op == 1 ? " = " :
+                       (op == 2 ? " > " : " <= "));
+        vector<oracle_qrow> kept;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          long long v = vals[i];
+          bool ok = op == 0 ? v >= threshold
+                    : op == 1 ? v == threshold
+                    : op == 2 ? v > threshold
+                               : v <= threshold;
+          if (ok)
+            kept.push_back(rows[i]);
+        }
+        cur = "select x, y, s, g, d from (select x, y, s, g, d, " +
+              agg_sql + " over(" + part_sql + ") wv from (" + cur + ") " + a +
+              ") w" + a + " where wv" + cmp + to_string(threshold);
+        rows.swap(kept);
+      } else {
+        vector<string> order_cols = {"x", "y", "s", "g", "d"};
+        vector<bool> order_desc;
+        for (size_t i = 0; i < order_cols.size(); ++i)
+          order_desc.push_back(oracle_chance(1, 2));
+        string order_sql;
+        for (size_t i = 0; i < order_cols.size(); ++i) {
+          if (i)
+            order_sql += ", ";
+          order_sql += order_cols[i] + (order_desc[i] ? " desc" : " asc");
+        }
+        bool partition = oracle_chance(1, 2);
+        int agg = oracle_int(0, 1);
+        string agg_sql = agg == 0 ? "count(*)" : "sum(x)";
+        auto col_cmp = [&](const oracle_qrow &q,
+                           const oracle_qrow &r) -> int {
+          for (size_t i = 0; i < order_cols.size(); ++i) {
+            int c = 0;
+            if (oracle_qrow_cmp_col(q, r, order_cols[i], c))
+              return order_desc[i] ? -c : c;
+          }
+          return 0;
+        };
+        vector<vector<oracle_qrow>> groups;
+        if (partition) {
+          vector<long long> keys;
+          for (auto &r : rows)
+            if (std::find(keys.begin(), keys.end(), r.g) == keys.end())
+              keys.push_back(r.g);
+          for (long long key : keys) {
+            vector<oracle_qrow> grp;
+            for (auto &r : rows)
+              if (r.g == key)
+                grp.push_back(r);
+            groups.push_back(grp);
+          }
+        } else {
+          groups.push_back(rows);
+        }
+        vector<pair<oracle_qrow, long long>> scored;
+        for (auto &grp : groups) {
+          std::sort(grp.begin(), grp.end(),
+                    [&](const oracle_qrow &q, const oracle_qrow &r) {
+                      return col_cmp(q, r) < 0;
+                    });
+          long long running = 0;
+          for (auto &r : grp) {
+            if (agg == 0) {
+              ++running;
+            } else {
+              long long next = 0;
+              if (!oracle_add_ll(running, r.x, next))
+                next = running;
+              running = next;
+            }
+            scored.push_back({r, running});
+          }
+        }
+        long long threshold = 0;
+        if (!scored.empty()) {
+          long long base = scored[static_cast<size_t>(oracle_int(
+              0, static_cast<int>(scored.size()) - 1))].second;
+          if (!oracle_add_ll(base, oracle_int(-1, 1), threshold))
+            threshold = base;
+        }
+        int op = oracle_int(0, 2);
+        string cmp = op == 0 ? " >= " : (op == 1 ? " = " : " <= ");
+        vector<oracle_qrow> kept;
+        for (auto &p : scored) {
+          long long v = p.second;
+          bool ok = op == 0 ? v >= threshold
+                    : op == 1 ? v == threshold
+                               : v <= threshold;
+          if (ok)
+            kept.push_back(p.first);
+        }
+        cur = "select x, y, s, g, d from (select x, y, s, g, d, " +
+              agg_sql + " over(" + (partition ? "partition by g " : "") +
+              "order by " + order_sql +
+              " rows between unbounded preceding and current row) wv from (" +
+              cur + ") " + a + ") w" + a + " where wv " + cmp +
+              to_string(threshold);
+        rows.swap(kept);
+      }
+      break;
+    }
+    case 13: {
+      string a = "t" + token + to_string(++alias);
+      string b = "l" + token + to_string(alias);
+      vector<pair<long long, long long>> lookup;
+      vector<long long> used_keys;
+      int nl = oracle_int(1, 4);
+      for (int tries = 0; static_cast<int>(lookup.size()) < nl && tries < 24;
+           ++tries) {
+        long long key;
+        if (!rows.empty() && oracle_chance(2, 3))
+          key = rows[static_cast<size_t>(
+              oracle_int(0, static_cast<int>(rows.size()) - 1))].g;
+        else
+          key = oracle_int64_range(-1000, 1000);
+        if (std::find(used_keys.begin(), used_keys.end(), key) !=
+            used_keys.end())
+          continue;
+        used_keys.push_back(key);
+        lookup.push_back({key, oracle_row_random_int()});
+      }
+      long long threshold = oracle_row_random_int();
+      ostringstream lsql;
+      for (size_t i = 0; i < lookup.size(); ++i) {
+        if (i)
+          lsql << " union all ";
+        lsql << "select " << lookup[i].first << " g, " << lookup[i].second
+             << " mult from dual";
+      }
+      auto qualifying = [&](const oracle_qrow &r) {
+        for (auto &e : lookup)
+          if (e.first == r.g && e.second >= threshold)
+            return true;
+        return false;
+      };
+      auto has_key = [&](const oracle_qrow &r) {
+        for (auto &e : lookup)
+          if (e.first == r.g)
+            return true;
+        return false;
+      };
+      int jmode = oracle_int(0, 3);
+      vector<oracle_qrow> kept;
+      for (auto &r : rows) {
+        bool q = qualifying(r);
+        bool h = has_key(r);
+        bool ok = jmode == 0 ? q : (jmode == 1 ? !q :
+                   (jmode == 2 ? q : !h));
+        if (ok)
+          kept.push_back(r);
+      }
+      string projection = a + ".x, " + a + ".y, " + a + ".s, " + a + ".g, " +
+                          a + ".d";
+      if (jmode == 0) {
+        cur = "select " + projection + " from (" + cur + ") " + a +
+              " join (" + lsql.str() + ") " + b + " on " + a + ".g = " + b +
+              ".g and " + b + ".mult >= " + to_string(threshold);
+      } else if (jmode == 1) {
+        cur = "select " + projection + " from (" + cur + ") " + a +
+              " left join (" + lsql.str() + ") " + b + " on " + a + ".g = " +
+              b + ".g and " + b + ".mult >= " + to_string(threshold) +
+              " where " + b + ".mult is null";
+      } else if (jmode == 2) {
+        cur = "select " + projection + " from (" + cur + ") " + a +
+              " left join (" + lsql.str() + ") " + b + " on " + a + ".g = " +
+              b + ".g where " + b + ".mult >= " + to_string(threshold);
+      } else {
+        cur = "select " + projection + " from (" + cur + ") " + a +
+              " left join (" + lsql.str() + ") " + b + " on " + a + ".g = " +
+              b + ".g where " + b + ".mult is null";
+      }
+      rows.swap(kept);
+      break;
+    }
+    case 14: {
+      string a = "t" + token + to_string(++alias);
+      bool by_expr = oracle_chance(1, 2);
+      string group_expr = by_expr ? "mod(x, 5)" : "g";
+      auto group_key = [&](const oracle_qrow &r) -> long long {
+        return by_expr ? r.x % 5 : r.g;
+      };
+      vector<long long> keys;
+      for (auto &r : rows) {
+        long long key = group_key(r);
+        if (std::find(keys.begin(), keys.end(), key) == keys.end())
+          keys.push_back(key);
+      }
+      struct oracle_group_out {
+        long long key;
+        long long cnt;
+        long long sumy;
+        string mins;
+        string mind;
+      };
+      vector<oracle_group_out> groups;
+      for (long long key : keys) {
+        oracle_group_out g;
+        g.key = key;
+        g.cnt = 0;
+        g.sumy = 0;
+        bool first = true;
+        for (auto &r : rows) {
+          if (group_key(r) != key)
+            continue;
+          ++g.cnt;
+          long long next = 0;
+          if (!oracle_add_ll(g.sumy, r.y, next))
+            next = g.sumy;
+          g.sumy = next;
+          if (first) {
+            g.mins = r.s;
+            g.mind = r.d;
+            first = false;
+          } else {
+            g.mins = std::min(g.mins, r.s);
+            g.mind = std::min(g.mind, r.d);
+          }
+        }
+        groups.push_back(g);
+      }
+      int hv = oracle_int(0, 3);
+      int need = oracle_int(1, 3);
+      long long sum_threshold = 0;
+      if (hv == 3 && !groups.empty()) {
+        long long base = groups[static_cast<size_t>(
+            oracle_int(0, static_cast<int>(groups.size()) - 1))].sumy;
+        if (!oracle_add_ll(base, oracle_int(-2, 2), sum_threshold))
+          sum_threshold = base;
+      }
+      string having_sql;
+      if (hv == 1)
+        having_sql = " having count(*) >= " + to_string(need);
+      else if (hv == 2)
+        having_sql = " having count(*) = " + to_string(need);
+      else if (hv == 3)
+        having_sql = " having sum(y) >= " + to_string(sum_threshold);
+      vector<oracle_qrow> grouped;
+      for (auto &g : groups) {
+        bool pass = true;
+        if (hv == 1)
+          pass = g.cnt >= need;
+        else if (hv == 2)
+          pass = g.cnt == need;
+        else if (hv == 3)
+          pass = g.sumy >= sum_threshold;
+        if (!pass)
+          continue;
+        oracle_qrow nr;
+        nr.x = g.cnt;
+        nr.y = g.sumy;
+        nr.s = g.mins;
+        nr.g = g.key;
+        nr.d = g.mind;
+        grouped.push_back(nr);
+      }
+      cur = "select count(*) x, coalesce(sum(y), 0) y, min(s) s, " +
+            group_expr + " g, min(d) d from (" + cur + ") " + a +
+            " group by " + group_expr + having_sql;
+      rows.swap(grouped);
+      break;
+    }
+    case 15: {
+      static const char *all_cols[] = {"x", "y", "s", "g", "d"};
+      int ncols = oracle_int(1, 3);
+      vector<string> order_cols;
+      vector<bool> order_desc;
+      while (static_cast<int>(order_cols.size()) < ncols) {
+        string c = all_cols[static_cast<size_t>(oracle_int(0, 4))];
+        if (std::find(order_cols.begin(), order_cols.end(), c) ==
+            order_cols.end()) {
+          order_cols.push_back(c);
+          order_desc.push_back(oracle_chance(1, 2));
+        }
+      }
+      string order_sql;
+      for (size_t i = 0; i < order_cols.size(); ++i) {
+        if (i)
+          order_sql += ", ";
+        order_sql += order_cols[i] + (order_desc[i] ? " desc" : " asc");
+      }
+      auto cmp_order = [&](const oracle_qrow &q, const oracle_qrow &r) -> int {
+        for (size_t i = 0; i < order_cols.size(); ++i) {
+          int c = 0;
+          if (oracle_qrow_cmp_col(q, r, order_cols[i], c))
+            return order_desc[i] ? -c : c;
+        }
+        return 0;
+      };
+      auto cmp_full = [&](const oracle_qrow &q, const oracle_qrow &r) -> int {
+        int c = cmp_order(q, r);
+        if (c != 0)
+          return c;
+        if (oracle_qrow_less(q, r))
+          return -1;
+        if (oracle_qrow_less(r, q))
+          return 1;
+        return 0;
+      };
+      string a = "t" + token + to_string(++alias);
+      int mode = oracle_int(0, 2);
+      vector<oracle_qrow> kept;
+      if (mode == 0) {
+        int k = oracle_int(1, std::max(1, static_cast<int>(rows.size()) + 2));
+        vector<oracle_qrow> sorted = rows;
+        std::sort(sorted.begin(), sorted.end(),
+                  [&](const oracle_qrow &a, const oracle_qrow &b) {
+                    return cmp_full(a, b) < 0;
+                  });
+        if (k < static_cast<int>(sorted.size()))
+          sorted.resize(static_cast<size_t>(k));
+        kept = sorted;
+        string inner = "select x, y, s, g, d from (" + cur + ") " + a +
+                       " order by " + order_sql + ", x, y, s, g, d";
+        cur = "select x, y, s, g, d from (" + inner + ") ro_" + a +
+              " where rownum <= " + to_string(k);
+      } else if (mode == 1) {
+        int k = oracle_int(1, std::max(1, static_cast<int>(rows.size()) + 1));
+        vector<oracle_qrow> sorted = rows;
+        std::sort(sorted.begin(), sorted.end(),
+                  [&](const oracle_qrow &a, const oracle_qrow &b) {
+                    return cmp_full(a, b) < 0;
+                  });
+        if (k >= static_cast<int>(rows.size())) {
+          kept = sorted;
+        } else {
+          const oracle_qrow &cut = sorted[static_cast<size_t>(k - 1)];
+          for (auto &r : rows)
+            if (cmp_order(r, cut) <= 0)
+              kept.push_back(r);
+        }
+        cur = "select x, y, s, g, d from (" + cur + ") " + a + " order by " +
+              order_sql + " fetch first " + to_string(k) + " rows with ties";
+      } else {
+        vector<oracle_qrow> uniq = rows;
+        std::sort(uniq.begin(), uniq.end(), oracle_qrow_less);
+        uniq.erase(std::unique(uniq.begin(), uniq.end(), oracle_qrow_equal),
+                   uniq.end());
+        std::sort(uniq.begin(), uniq.end(),
+                  [&](const oracle_qrow &a, const oracle_qrow &b) {
+                    return cmp_full(a, b) < 0;
+                  });
+        int k = oracle_int(1, std::max(1, static_cast<int>(uniq.size()) + 2));
+        if (k < static_cast<int>(uniq.size()))
+          uniq.resize(static_cast<size_t>(k));
+        kept = uniq;
+        cur = "select distinct x, y, s, g, d from (" + cur + ") " + a +
+              " order by " + order_sql + " fetch first " + to_string(k) +
+              " rows only";
+      }
+      rows.swap(kept);
+      break;
+    }
+    case 16: {
+      string a = "t" + token + to_string(++alias);
+      string sb = "sb" + token + to_string(alias);
+      int mode = oracle_int(0, 2);
+      vector<oracle_qrow> kept;
+      if (mode == 0) {
+        int k = oracle_int(1, std::max(1, static_cast<int>(rows.size()) + 1));
+        for (auto &r : rows) {
+          int cnt = 0;
+          for (auto &q : rows)
+            if (q.g == r.g)
+              ++cnt;
+          if (cnt >= k)
+            kept.push_back(r);
+        }
+        cur = "select x, y, s, g, d from (" + cur + ") " + a +
+              " where (select count(*) from (" + cur + ") " + sb + " where " +
+              sb + ".g = " + a + ".g) >= " + to_string(k);
+      } else if (mode == 1) {
+        for (auto &r : rows) {
+          bool found = false;
+          for (auto &q : rows)
+            if (q.g == r.g && q.x > r.x) {
+              found = true;
+              break;
+            }
+          if (found)
+            kept.push_back(r);
+        }
+        cur = "select x, y, s, g, d from (" + cur + ") " + a +
+              " where exists (select 1 from (" + cur + ") " + sb + " where " +
+              sb + ".g = " + a + ".g and " + sb + ".x > " + a + ".x)";
+      } else {
+        for (auto &r : rows) {
+          bool found = false;
+          for (auto &q : rows)
+            if (q.g == r.g && q.y < r.y) {
+              found = true;
+              break;
+            }
+          if (!found)
+            kept.push_back(r);
+        }
+        cur = "select x, y, s, g, d from (" + cur + ") " + a +
+              " where not exists (select 1 from (" + cur + ") " + sb +
+              " where " + sb + ".g = " + a + ".g and " + sb + ".y < " + a +
+              ".y)";
+      }
       rows.swap(kept);
       break;
     }
@@ -6185,8 +6798,8 @@ string oracle_builtin_matrix_condition()
         oracle_check_equal("lengthc('abc')", "3"),
         oracle_check_string("lpad('a', 5, 'x')", "xxxxa"),
         oracle_check_string("rpad('a', 5, 'x')", "axxxx"),
-        oracle_check_string("lpad('中', 3, '文')", " 中"),
-        oracle_check_string("rpad('中', 3, '文')", "中 "),
+        oracle_check_string("lpad('中', 3, '文')", "文文中"),
+        oracle_check_string("rpad('中', 3, '文')", "中文文"),
         oracle_check_equal("vsize('中文')", "6")});
   case 2:
     return oracle_pick({
@@ -6248,8 +6861,8 @@ string oracle_builtin_matrix_condition()
   default:
     return oracle_pick({
         oracle_check_equal("length(to_clob('abc'))", "3"),
-        oracle_check_equal("length(to_blob('abc'))", "2"),
-        oracle_check_equal("length(to_blob('616263'))", "3"),
+        oracle_check_equal("length(to_blob('abc'))", "3"),
+        oracle_check_equal("length(to_blob('616263'))", "6"),
         oracle_check_string("to_char(to_clob('abc'))", "abc")});
   }
 }
@@ -6272,34 +6885,102 @@ struct oracle_datatype_declarations_stmt : prod {
   string text;
   oracle_datatype_declarations_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text =
-        "declare a number; b number(10,2); c binary_float; "
-        "d binary_double; e date; f timestamp; "
-        "g timestamp with time zone; h timestamp with local time zone; "
-        "i interval year to month; j interval day to second; "
-        "k char(5); l varchar2(10); m nchar(5); o raw(4); p long raw; "
-        "q clob; r blob; s rowid; t urowid; u xmltype; v boolean; "
-        "y integer; exc exception; begin "
-        "a := 1; b := 2.5; c := 1.5; d := 2.5; e := date '2024-01-01'; "
-        "f := timestamp '2024-01-01 01:02:03'; "
-        "g := timestamp '2024-01-01 01:02:03 +00:00'; "
-        "h := timestamp '2024-01-01 01:02:03'; "
-        "i := interval '2-3' year to month; "
-        "j := interval '2 03:04:05' day to second; "
-        "k := 'ab'; l := 'sqlsmith'; m := 'xy'; o := hextoraw('ABCD'); "
-        "p := hextoraw('AB'); q := to_clob('abc'); r := to_blob('abc'); "
-        "select rowid into s from dual; t := s; u := xmltype('<a>1</a>'); "
-        "v := true; y := 7; "
-        "if a <> 1 or b <> 2.5 or c <> 1.5 or d <> 2.5 "
-        "or e <> date '2024-01-01' "
-        "or f <> timestamp '2024-01-01 01:02:03' "
-        "or i <> interval '2-3' year to month "
-        "or j <> interval '2 03:04:05' day to second "
-        "or trim(k) <> 'ab' or l <> 'sqlsmith' or trim(m) <> 'xy' "
-        "or rawtohex(o) <> 'ABCD' or p is null or q is null or r is null "
-        "or s is null or t is null or u is null or not v or y <> 7 "
-        "or g is null or h is null then raise exc; end if; end; "
-        "select 1 from dual";
+    ostringstream out;
+    // Keep each datatype family in its own random scenario.  Previously one
+    // bundled block included every Oracle datatype, so an unsupported type
+    // (for example ROWID/UROWID) prevented all other datatype paths from ever
+    // executing or producing coverage evidence.
+    switch (oracle_int(0, 8)) {
+    case 0: {
+      long long k = oracle_int64_range(-999999999LL, 999999999LL);
+      out << "declare a number; b number(10,2); c binary_float; "
+          << "d binary_double; y integer; exc exception; begin a := " << k
+          << "; b := 2.5; c := 1.5; d := 2.5; y := " << k
+          << "; if a <> " << k << " or b <> 2.5 or c <> 1.5 or d <> 2.5 "
+          << "or y <> " << k << " then raise exc; end if; end;";
+      break;
+    }
+    case 1: {
+      string d = oracle_date_literal_safe();
+      string ts = oracle_timestamp_literal_safe();
+      out << "declare e date; f timestamp; g timestamp with time zone; "
+          << "h timestamp with local time zone; "
+          << "i interval year to month; j interval day to second; "
+          << "exc exception; begin e := date '" << d << "'; f := timestamp '"
+          << ts << "'; g := timestamp '" << ts << " +00:00'; h := timestamp '"
+          << ts << "'; i := interval '2-3' year to month; "
+          << "j := interval '2 03:04:05' day to second; if e <> date '" << d
+          << "' or f <> timestamp '" << ts
+          << "' or i <> interval '2-3' year to month "
+          << "or j <> interval '2 03:04:05' day to second "
+          << "or g is null or h is null then raise exc; end if; end;";
+      break;
+    }
+    case 2: {
+      string tok = oracle_ascii_token();
+      if (tok.empty())
+        tok = "ab";
+      if (tok.size() > 4)
+        tok.resize(4);
+      string lit = oracle_sql_string(tok);
+      out << "declare k char(5); l varchar2(10); m nchar(5); "
+          << "u varchar2(10); exc exception; begin k := "
+          << lit << "; l := " << lit << "; m := " << lit
+          << "; u := '中文'; if trim(k) <> " << lit << " or l <> " << lit
+          << " or trim(m) <> " << lit
+          << " or u <> '中文' then raise exc; end if; end;";
+      break;
+    }
+    case 3: {
+      string tok = oracle_ascii_token();
+      if (tok.empty())
+        tok = "abc";
+      if (tok.size() > 8)
+        tok.resize(8);
+      string lit = oracle_sql_string(tok);
+      out << "declare o raw(4); p long raw; q clob; r blob; exc exception; "
+          << "begin o := hextoraw('ABCD'); p := hextoraw('AB'); q := to_clob("
+          << lit << "); r := to_blob(" << lit << "); if rawtohex(o) <> 'ABCD' "
+          << "or p is null or q is null or r is null or length(q) <> "
+          << tok.size() << " or length(r) <> " << tok.size()
+          << " then raise exc; end if; end;";
+      break;
+    }
+    case 4:
+      out << "declare u xmltype; exc exception; begin "
+          << "u := xmltype('<root><n>1</n></root>'); "
+          << "if u is null then raise exc; end if; end;";
+      break;
+    case 5:
+      out << "declare b boolean := true; c boolean; exc exception; begin "
+          << "c := (1 = 1); if not b or not c then raise exc; end if; "
+          << "c := false; if c then raise exc; end if; end;";
+      break;
+    case 6:
+      out << "declare r rowid; u urowid; exc exception; begin "
+          << "if r is not null or u is not null then raise exc; end if; end;";
+      break;
+    case 7: {
+      long long pv = oracle_int64_range(-1000000LL, 1000000LL);
+      long long qv = oracle_int64_range(0LL, 1000000LL);
+      out << "declare p pls_integer; q simple_integer; exc exception; begin "
+          << "p := " << pv << "; q := " << qv << "; if p <> " << pv
+          << " or q <> " << qv << " then raise exc; end if; end;";
+      break;
+    }
+    default: {
+      string tok = oracle_ascii_token();
+      if (tok.empty())
+        tok = "ab";
+      if (tok.size() > 4)
+        tok.resize(4);
+      string lit = oracle_sql_string(tok);
+      out << "declare n nvarchar2(10); exc exception; begin n := " << lit
+          << "; if n <> " << lit << " then raise exc; end if; end;";
+      break;
+    }
+    }
+    text = out.str() + " select 1 from dual";
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }

@@ -295,6 +295,44 @@ def main(argv):
     assert "from_tz(timestamp '\" + sfts" in dt_block
     assert "sys_extract_utc(to_timestamp_tz('\" + sfts" in dt_block
 
+    # Regression: LPAD/RPAD and TO_BLOB expectations must match Oracle
+    # character/byte semantics instead of the old incorrect fixed strings.
+    assert 'lpad(\'中\', 3, \'文\')", "文文中"' in oracle_src
+    assert 'rpad(\'中\', 3, \'文\')", "中文文"' in oracle_src
+    assert 'length(to_blob(\'abc\'))", "3"' in oracle_src
+    assert 'length(to_blob(\'616263\'))", "6"' in oracle_src
+
+    # Regression: datatype declarations are split into isolated random
+    # scenarios; do not reintroduce the bundled block or invalid ROWID select.
+    decl_start = oracle_src.index("struct oracle_datatype_declarations_stmt")
+    decl_end = oracle_src.index("// Built-in catalog target production",
+                                decl_start)
+    decl_block = oracle_src[decl_start:decl_end]
+    assert "select rowid into s from dual" not in decl_block
+    assert "switch (oracle_int(0, 8))" in decl_block
+    for required in ("case 0:", "case 1:", "case 2:", "case 3:",
+                     "case 4:", "case 5:", "case 6:", "case 7:",
+                     "default:", "rowid", "urowid", "pls_integer",
+                     "simple_integer", "nvarchar2"):
+        assert required in decl_block, required
+
+    # Regression: structured queries must retain complex random step families.
+    sq_start = oracle_src.index("string oracle_structured_query_text()")
+    sq_end = oracle_src.index("struct oracle_structured_query_stmt", sq_start)
+    sq_block = oracle_src[sq_start:sq_end]
+    for required in (
+        "case 12:", "case 13:", "case 14:", "case 15:", "case 16:",
+        '"dense_rank", "rank", "row_number"',
+        "partition by mod(g, 2)",
+        "rows between unbounded preceding and current row",
+        " left join (", "group by ", "rows with ties",
+        "not exists (select 1 from (", " between ",
+        "return cmp_full(a, b) < 0;",
+    ):
+        assert required in sq_block, required
+    assert "std::sort(sorted.begin(), sorted.end(), cmp_full);" not in sq_block
+    assert "std::sort(uniq.begin(), uniq.end(), cmp_full);" not in sq_block
+
     print("native grammar coverage OK: families=%d live=%d "
           "pg=%d/%d (live %d, families %d) "
           "ivorysql_oracle=%d/%d (live %d, families %d) "

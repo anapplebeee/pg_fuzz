@@ -275,7 +275,8 @@ def main(argv):
     sel_start = oracle_src.index("string oracle_select(")
     sel_end = oracle_src.index("string oracle_vary_select(", sel_start)
     sel_block = oracle_src[sel_start:sel_end]
-    assert '<< " as c" << i' in sel_block
+    assert 'gt::text(" as c" + std::to_string(i))' in sel_block
+    assert "gt::choice(" in sel_block
     sys_start = oracle_src.index("struct oracle_sys_function_matrix_stmt")
     sys_end = oracle_src.index("struct oracle_func_sys_extra_stmt", sys_start)
     sys_block = oracle_src[sys_start:sys_end]
@@ -309,10 +310,9 @@ def main(argv):
                                 decl_start)
     decl_block = oracle_src[decl_start:decl_end]
     assert "select rowid into s from dual" not in decl_block
-    assert "switch (oracle_int(0, 8))" in decl_block
-    for required in ("case 0:", "case 1:", "case 2:", "case 3:",
-                     "case 4:", "case 5:", "case 6:", "case 7:",
-                     "default:", "rowid", "urowid", "pls_integer",
+    assert "vector<gt::node_ptr> blocks;" in decl_block
+    assert "gt::choice(std::move(blocks))" in decl_block
+    for required in ("rowid", "urowid", "pls_integer",
                      "simple_integer", "nvarchar2"):
         assert required in decl_block, required
 
@@ -332,6 +332,29 @@ def main(argv):
         assert required in sq_block, required
     assert "std::sort(sorted.begin(), sorted.end(), cmp_full);" not in sq_block
     assert "std::sort(uniq.begin(), uniq.end(), cmp_full);" not in sq_block
+
+    # Regression: Oracle statement families must stay grammar-tree random
+    # productions instead of reverting to literal string-concatenation skeletons.
+    tree_header = Path(__file__).with_name("grammar_tree.hh").read_text(
+        encoding="utf-8")
+    for symbol in ("text(", "seq(", "choice(", "optional(", "repeat(",
+                   "identifier(", "quoted_text(", "int_literal("):
+        assert symbol in tree_header, symbol
+    for family_struct in (
+        "oracle_minus_stmt", "oracle_connect_by_stmt", "oracle_pivot_stmt",
+        "oracle_keep_dense_rank_stmt", "oracle_xmlagg_getclobval_stmt",
+        "oracle_utl_raw_cast_varchar2_stmt", "oracle_create_synonym_stmt",
+        "oracle_insert_all_stmt", "oracle_outer_join_stmt",
+        "oracle_bulk_collect_stmt", "oracle_forall_stmt",
+        "oracle_varray_stmt", "oracle_nested_table_stmt",
+        "oracle_execute_immediate_stmt", "oracle_goto_stmt",
+        "oracle_autonomous_tx_stmt", "oracle_object_constructor_stmt",
+        "oracle_package_state_stmt", "oracle_datatype_declarations_stmt",
+    ):
+        start = oracle_src.index("struct " + family_struct)
+        next_struct = oracle_src.find("\nstruct ", start + 1)
+        block = oracle_src[start:next_struct if next_struct != -1 else None]
+        assert "gt::" in block, family_struct
 
     print("native grammar coverage OK: families=%d live=%d "
           "pg=%d/%d (live %d, families %d) "

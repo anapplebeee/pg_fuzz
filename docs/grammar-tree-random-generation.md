@@ -1,0 +1,135 @@
+# 语法树随机 SQL 生成设计
+
+## 1. 背景与原则
+
+`pg_fuzz` 的目标是按数据库方言语法随机组合 SQL，而不是把某条 SQL 作为固定骨架、只替换其中的常量或标识符。早期部分生成器存在如下写法：
+
+```cpp
+q = "select " + a + " from dual minus select " + b + " from dual";
+```
+
+这类写法的结构是固定的，随机性只体现在参数上，容易造成：
+
+- 结构覆盖单一，长期只命中少数语法路径；
+- 生成器回避高风险子句，难以发现兼容性 bug；
+- 参数值退化成固定范围，无法覆盖边界值和失败值；
+- 不同实验之间结构不可比较，无法度量真实语法覆盖。
+
+因此当前实现统一采用 `grammar_tree` 语法树：
+
+- 终端（关键字、标识符、字面量）是可复用的最小节点；
+- 序列节点按语法顺序组合子节点；
+- 选择节点在备选语法分支间随机构造；
+- 可选节点按概率决定是否生成子句；
+- 重复节点按随机次数生成列表，并随机选用分隔符；
+- 语句在构建时一次性 `render` 为文本，保证过滤、去重、执行看到同一条 SQL。
+
+## 2. `grammar_tree` API
+
+头文件：`grammar_tree.hh`，实现：`grammar_tree.cc`。
+
+| API | 作用 |
+| --- | --- |
+| `gt::text(s)` | 语法终端，如关键字片段、已渲染的子查询 |
+| `gt::seq({...})` | 序列组合，严格按顺序拼接 |
+| `gt::choice({...})` | 随机选择一条产生式分支 |
+| `gt::optional(child, percent)` | 按百分比生成可选子句 |
+| `gt::repeat(child, sep, min, max)` | 随机次数、随机分隔符重复 |
+| `gt::render(node)` | 将语法树渲染成一条 SQL |
+| `gt::identifier(prefix, max_length)` | 生成唯一随机标识符 |
+| `gt::quoted_text(min, max, allow_empty)` | 按长度范围生成随机字符串字面量 |
+| `gt::int_literal(low, high)` | 按类型范围生成随机整数 |
+| `gt::bool_literal()` | 随机布尔字面量 |
+
+语法树节点可以在多个分支间共享，`choice` 只渲染被选中的分支；生成器中的随机名称通过
+`gt::identifier` 获取，避免依赖全局固定名称。
+
+## 3. 生成器接入情况
+
+### 3.1 PostgreSQL 生成器
+
+`grammar_ext.cc` 中的 PG 语句家族已经统一使用 `grammar_tree` 构造：
+
+- 查询族：`grouped_select`、`set_query`、`recursive_cte_stmt`、`values_stmt`、
+  `insert_select_stmt`、`delete_using_stmt`、`explain_stmt` 等；
+- 事务/DDL/维护命令：`truncate_stmt`、`insert_default_stmt` 等；
+- 原生扩展语法：CTE、窗口函数、GROUPING SETS、集合操作、INSERT/UPDATE/DELETE
+  RETURNING、COPY、LISTEN/NOTIFY、扩展/物化视图/文本搜索等 45+ 家族；
+- 低结构命令（如 `CHECKPOINT`、`LOAD`、`CREATE TRANSFORM`）已按 gram 的单产生式
+  用 `gt::text/seq/choice` 构造；它们只有语法本身允许的选择，不再使用字符串拼接骨架。
+
+### 3.2 IvorySQL Oracle 兼容生成器
+
+`oracle_grammar.cc` 中语句家族结构全部由 `grammar_tree` 递归构造，包含但不限于：
+
+- 查询族：`oracle_minus_stmt`、`oracle_connect_by_stmt`、`oracle_outer_join_stmt`、
+  `oracle_pivot_stmt`、`oracle_keep_dense_rank_stmt`、`oracle_xmlagg_getclobval_stmt`、
+  `oracle_structured_query_stmt`；
+- PL/SQL 族：package 状态块、类型声明、记录类型、异常块、控制流、`FORALL`、
+  `BULK COLLECT`、`EXECUTE IMMEDIATE`、`GOTO`、自治事务、`RAISE`、
+  `RAISE_APPLICATION_ERROR`；
+- 函数族：日期时间、正则表达式、转换函数、`UTL_RAW`/`UTL_MATCH`/`UTL_ENCODE` 系统函数矩阵；
+- DDL/DML 族：`CREATE SYNONYM`、`INSERT ALL`、对象构造器、DBMS 事务保存点等。
+
+每个家族都会随机组合以下维度：
+
+- 查询形态：基础 SELECT、`SELECT * FROM (...)` 派生表、嵌套派生表、
+  `WITH` CTE、`WHERE ROWNUM <= N`、`UNION ALL` 等；
+- 子句组合：`WHERE`、`GROUP BY`（含 `ROLLUP`/`CUBE`/`GROUPING SETS`）、
+  `HAVING`、`ORDER BY`、`LIMIT/FETCH`、`FOR UPDATE` 等；
+- 标识符与参数：按调用点生成随机标识符，参数按类型范围/长度随机；
+- 语句包装：检查语句通过 `oracle_condition_tree`/`oracle_check_query_varied`
+  随机选择直接查询、派生表包装、CTE 包装等，但不会产生重复的 `WITH`。
+
+### 3.3 Oracle 官方语法生成器
+
+`oracle_official_grammar.cc` 中的 14 个 `oracle_official_*` 家族从 Oracle 21c 官方
+语法类别出发，使用独立 `grammar_tree` 构造（集合运算、递归子查询因子、层次查询、
+分组扩展、分析函数、行限制、SQL/JSON、XMLTABLE、MODEL、DDL、MERGE 等）。
+该生成器与 `ivorysql_oracle` 分离，支持 `--skip-ivory-unsupported` 跳过 IvorySQL
+未实现的功能。
+
+## 4. 语义断言与定向覆盖的边界
+
+以下部分不是“随机 SQL 语句骨架”，因此保留确定性片段：
+
+- `oracle_targeted_checked_condition`、`oracle_builtin_matrix_condition`
+  是根据 Oracle 函数语义生成断言表达式，期望值必须精确对应输入；函数参数由
+  类型/长度/边界随机函数产生，外层语句仍由语法树随机包装；
+- `oracle_bc_*` 家族是内置目录/package 目标生成器，必须按目标函数签名构造合法调用
+  并验证返回值，调用名与参数类型由目录元数据驱动，值来自类型随机生成器；外层
+  执行/检查包装使用随机语法树；
+- `CHECKPOINT` 等单产生式语法在 gram 中只有一个合法结构，无法再增加子句选择，
+  但仍通过 `grammar_tree` 构造。
+
+## 5. 验证方法与结果
+
+### 5.1 单元/源码回归
+
+`test_native_grammar.py` 增加了语法树回归检查：
+
+- 验证 `grammar_tree` 的 text/seq/choice/optional/repeat/identifier/quoted_text/int_literal API；
+- 验证 Oracle 关键语句家族源码含 `gt::` 构造，防止回退为固定字符串拼接；
+- 验证 datatype 声明、结构化查询等复杂家族保留随机场景。
+
+### 5.2 真实数据库 smoke 与骨架多样性
+
+远端 IvorySQL 6.0 Oracle 模式及 PostgreSQL 16 构建后执行：
+
+- `cmake --build . -j4`：通过；
+- `ctest --output-on-failure`：8/8 通过；
+- PG16 smoke：生成 4817 条，unexpected=0；
+- IvorySQL Oracle 模式 smoke：生成 6336 条，unexpected 为已知不支持语法/功能类别；
+- 归一化常量与随机标识符后统计唯一骨架：Oracle 家族均不再是单一骨架；
+  只有 PostgreSQL gram 本身只有单一结构的命令（如 `CHECKPOINT`、`LOAD`、
+  `DROP TABLESPACE` 等）保持 1-2 个归一化骨架，它们使用语法树终端产生式。
+
+### 5.3 复现命令
+
+```bash
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
+
+远端 smoke 脚本使用 `/tmp/run_smoke.sh`、`/tmp/run_ivora_smoke.sh`；骨架统计使用
+`/tmp/analyze_skel.py <run_dir>`。

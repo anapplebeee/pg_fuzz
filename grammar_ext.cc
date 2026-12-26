@@ -22,6 +22,7 @@
 #include "grammar.hh"
 #include "grammar_ext.hh"
 #include "grammar_manifest.hh"
+#include "grammar_tree.hh"
 #include "keyword_manifest.hh"
 #include "schema.hh"
 #include "expr.hh"
@@ -31,6 +32,8 @@
 using namespace std;
 
 namespace {
+
+namespace gt = grammar_tree;
 
 sqltype *pick_ddl_type(prod *p)
 {
@@ -96,12 +99,17 @@ struct fixed_column_ref : column_reference {
 struct agg_having_pred : bool_expr {
   shared_ptr<value_expr> lhs, rhs;
   op *oper;
+  string text;
   agg_having_pred(prod *p, shared_ptr<value_expr> l, op *o,
                   shared_ptr<value_expr> r)
-    : bool_expr(p), lhs(l), rhs(r), oper(o) { }
-  virtual void out(ostream &out) {
-    out << "(" << *lhs << " " << oper->name << " " << *rhs << ")";
+    : bool_expr(p), lhs(l), rhs(r), oper(o) {
+    text = gt::render(gt::seq({
+      gt::text("("), gt::text(render_prod(*lhs)), gt::text(" "),
+      gt::text(oper->name),
+      gt::text(" "), gt::text(render_prod(*rhs)), gt::text(")"),
+    }));
   }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     lhs->accept(v);
@@ -155,7 +163,7 @@ table_func_ref::table_func_ref(prod *p) : table_ref(p)
   for (auto argtype : proc->argtypes)
     args.push_back(make_shared<const_expr>(this, argtype));
   rel.columns().push_back(column("v", proc->restype));
-  refs.push_back(make_shared<aliased_relation>(scope->stmt_uid("tf"), &rel));
+  refs.push_back(make_shared<aliased_relation>(gt::identifier("tf"), &rel));
 }
 
 struct values_table_ref : table_ref {
@@ -206,7 +214,7 @@ values_table_ref::values_table_ref(prod *p) : table_ref(p)
       row.push_back(make_shared<const_expr>(this, types[c]));
     rows.push_back(row);
   }
-  refs.push_back(make_shared<aliased_relation>(scope->stmt_uid("vals"), &rel));
+  refs.push_back(make_shared<aliased_relation>(gt::identifier("vals"), &rel));
 }
 
 /* ------------------------------------------------------------------ */
@@ -223,8 +231,9 @@ struct grouped_select : prod {
   string group_clause;
   vector<sort_item> order_by;
   string limit_clause;
+  string text;
   grouped_select(prod *p, struct scope *s);
-  virtual void out(ostream &out);
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     proj->accept(v);
@@ -281,26 +290,29 @@ grouped_select::grouped_select(prod *p, struct scope *s) : prod(p), myscope(s)
   for (auto &gc : group_cols)
     group_names.push_back(render_prod(*gc));
 
-  if (group_names.size() >= 2 && d6() > 2) {
-    switch (d6() % 3) {
-    case 0:
-      group_clause = "group by rollup(" + group_names[0] + ", " + group_names[1] + ")";
-      break;
-    case 1:
-      group_clause = "group by cube(" + group_names[0] + ", " + group_names[1] + ")";
-      break;
-    default:
-      group_clause = "group by grouping sets ((" + group_names[0] + "), (" +
-                     group_names[1] + "))";
-      break;
-    }
-  } else if (group_names.size() == 1 && d6() > 4) {
-    group_clause = "group by rollup(" + group_names[0] + ")";
-  } else {
-    group_clause = "group by " + group_names[0];
-    for (size_t i = 1; i < group_names.size(); ++i)
-      group_clause += ", " + group_names[i];
+  vector<gt::node_ptr> group_variants;
+  if (group_names.size() >= 2) {
+    group_variants.push_back(gt::seq({
+      gt::text("group by rollup("), gt::text(group_names[0]), gt::text(", "),
+      gt::text(group_names[1]), gt::text(")") }));
+    group_variants.push_back(gt::seq({
+      gt::text("group by cube("), gt::text(group_names[0]), gt::text(", "),
+      gt::text(group_names[1]), gt::text(")") }));
+    group_variants.push_back(gt::seq({
+      gt::text("group by grouping sets (("), gt::text(group_names[0]),
+      gt::text("), ("), gt::text(group_names[1]), gt::text("))") }));
   }
+  vector<gt::node_ptr> plain_group = { gt::text("group by "),
+                                       gt::text(group_names[0]) };
+  for (size_t i = 1; i < group_names.size(); ++i) {
+    plain_group.push_back(gt::text(", "));
+    plain_group.push_back(gt::text(group_names[i]));
+  }
+  group_variants.push_back(gt::seq(std::move(plain_group)));
+  if (group_names.size() == 1)
+    group_variants.push_back(gt::seq({
+      gt::text("group by rollup("), gt::text(group_names[0]), gt::text(")") }));
+  group_clause = gt::render(gt::choice(std::move(group_variants)));
 
   if (d6() > 2) {
     auto agg = make_shared<funcall>(this, nullptr, true);
@@ -347,54 +359,59 @@ grouped_select::grouped_select(prod *p, struct scope *s) : prod(p), myscope(s)
   }
   if (d6() > 2)
     limit_clause = make_limit_clause(!order_by.empty());
-}
-
-void grouped_select::out(ostream &out)
-{
-  out << "select " << *proj;
-  indent(out);
-  out << *from;
-  if (search) {
-    indent(out);
-    out << "where " << *search;
-  }
-  indent(out);
-  out << group_clause;
-  if (having) {
-    indent(out);
-    out << "having " << *having;
-  }
+  vector<gt::node_ptr> parts = {
+    gt::text("select "), gt::text(render_prod(*proj)),
+    gt::text(" "), gt::text(render_prod(*from)),
+  };
+  if (search)
+    parts.push_back(gt::seq({ gt::text(" where "),
+                              gt::text(render_prod(*search)) }));
+  parts.push_back(gt::text(" "));
+  parts.push_back(gt::text(group_clause));
+  if (having)
+    parts.push_back(gt::seq({ gt::text(" having "),
+                              gt::text(render_prod(*having)) }));
   if (!order_by.empty()) {
-    indent(out);
-    out << "order by ";
+    vector<gt::node_ptr> ob = { gt::text(" order by ") };
     for (size_t i = 0; i < order_by.size(); ++i) {
-      if (i) out << ", ";
+      if (i)
+        ob.push_back(gt::text(", "));
       if (order_by[i].ordinal > 0)
-        out << order_by[i].ordinal;
+        ob.push_back(gt::text(std::to_string(order_by[i].ordinal)));
       else
-        out << *order_by[i].expr;
-      if (!order_by[i].direction.empty())
-        out << " " << order_by[i].direction;
-      if (!order_by[i].nulls.empty())
-        out << " nulls " << order_by[i].nulls;
+        ob.push_back(gt::text(render_prod(*order_by[i].expr)));
+      if (!order_by[i].direction.empty()) {
+        ob.push_back(gt::text(" "));
+        ob.push_back(gt::text(order_by[i].direction));
+      }
+      if (!order_by[i].nulls.empty()) {
+        ob.push_back(gt::text(" nulls "));
+        ob.push_back(gt::text(order_by[i].nulls));
+      }
     }
+    parts.push_back(gt::seq(std::move(ob)));
   }
   if (!limit_clause.empty()) {
-    indent(out);
-    out << limit_clause;
+    parts.push_back(gt::text(" "));
+    parts.push_back(gt::text(limit_clause));
   }
+  gt::node_ptr base = gt::seq(std::move(parts));
+  text = gt::render(gt::choice({
+    base,
+    gt::seq({ gt::text("select * from ("), base,
+              gt::text(") grp_") }),
+    gt::seq({ gt::text("select * from (select * from ("), base,
+              gt::text(") g0) g1") }),
+  }));
 }
 
 struct set_query : prod {
   shared_ptr<query_spec> lhs, rhs;
   string oper;
   string tail;
+  string text;
   set_query(prod *p, struct scope *s);
-  virtual void out(ostream &out) {
-    out << "(" << *lhs << ") " << oper << " (" << *rhs << ")";
-    if (!tail.empty())
-      out << " " << tail;
-  }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     lhs->accept(v);
@@ -419,14 +436,11 @@ set_query::set_query(prod *p, struct scope *s) : prod(p)
   if (!all_orderable) {
     oper = "union all";
   } else {
-    switch (d6() % 6) {
-    case 0: oper = "union"; break;
-    case 1: oper = "union all"; break;
-    case 2: oper = "intersect"; break;
-    case 3: oper = "intersect all"; break;
-    case 4: oper = "except"; break;
-    default: oper = "except all"; break;
-    }
+    oper = gt::render(gt::choice({
+      gt::text("union"), gt::text("union all"),
+      gt::text("intersect"), gt::text("intersect all"),
+      gt::text("except"), gt::text("except all"),
+    }));
   }
   bool have_order = false;
   if (all_orderable && d6() > 2) {
@@ -440,6 +454,21 @@ set_query::set_query(prod *p, struct scope *s) : prod(p)
     if (!tail.empty()) tail += " ";
     tail += make_limit_clause(have_order);
   }
+  vector<gt::node_ptr> parts = {
+    gt::text("("), gt::text(render_prod(*lhs)), gt::text(") "),
+    gt::text(oper), gt::text(" ("), gt::text(render_prod(*rhs)), gt::text(")"),
+  };
+  if (!tail.empty()) {
+    parts.push_back(gt::text(" "));
+    parts.push_back(gt::text(tail));
+  }
+  gt::node_ptr base = gt::seq(std::move(parts));
+  text = gt::render(gt::choice({
+    base,
+    gt::seq({ gt::text("select * from ("), base, gt::text(") sq") }),
+    gt::seq({ gt::text("select * from (select * from ("), base,
+              gt::text(") s0) s1") }),
+  }));
 }
 
 struct recursive_cte_stmt : prod {
@@ -448,12 +477,9 @@ struct recursive_cte_stmt : prod {
   shared_ptr<aliased_relation> cte_alias;
   shared_ptr<query_spec> query;
   int bound = 5;
+  string text;
   recursive_cte_stmt(prod *p, struct scope *s);
-  virtual void out(ostream &out) {
-    out << "with recursive rec(n) as (select cast(1 as int4) union all "
-           "select rec.n + 1 from rec where rec.n < " << bound << ") "
-        << *query;
-  }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     query->accept(v);
@@ -474,27 +500,30 @@ recursive_cte_stmt::recursive_cte_stmt(prod *p, struct scope *s)
   myscope.tables.push_back(&*cte_alias);
   bound = 1 + (d6() % 10);
   query = make_shared<query_spec>(this, scope);
+  gt::node_ptr cte = gt::seq({
+    gt::text("with recursive rec(n) as ("),
+    gt::choice({
+      gt::text("select cast(1 as int4)"),
+      gt::text("select 1::int4"),
+      gt::text("select cast(1 as bigint)"),
+    }),
+    gt::text(" union all select rec.n + 1 from rec where rec.n < "),
+    gt::text(std::to_string(bound)), gt::text(") "),
+    gt::text(render_prod(*query)),
+  });
+  text = gt::render(gt::choice({
+    cte,
+    gt::seq({ gt::text("select * from ("), cte, gt::text(") recq") }),
+  }));
 }
 
 struct values_stmt : prod {
   vector<vector<shared_ptr<value_expr> > > rows;
   bool have_order = false;
   string tail;
+  string text;
   values_stmt(prod *p, struct scope *s);
-  virtual void out(ostream &out) {
-    out << "values ";
-    for (size_t r = 0; r < rows.size(); ++r) {
-      if (r) out << ", ";
-      out << "(";
-      for (size_t c = 0; c < rows[r].size(); ++c) {
-        if (c) out << ", ";
-        out << *rows[r][c];
-      }
-      out << ")";
-    }
-    if (!tail.empty())
-      out << " " << tail;
-  }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     for (auto &row : rows)
@@ -525,23 +554,40 @@ values_stmt::values_stmt(prod *p, struct scope *s) : prod(p)
     if (!tail.empty()) tail += " ";
     tail += make_limit_clause(have_order);
   }
+  vector<gt::node_ptr> row_nodes;
+  for (size_t r = 0; r < rows.size(); ++r) {
+    if (r)
+      row_nodes.push_back(gt::text(", "));
+    vector<gt::node_ptr> cols = { gt::text("(") };
+    for (size_t c = 0; c < rows[r].size(); ++c) {
+      if (c)
+        cols.push_back(gt::text(", "));
+      cols.push_back(gt::text(render_prod(*rows[r][c])));
+    }
+    cols.push_back(gt::text(")"));
+    row_nodes.push_back(gt::seq(std::move(cols)));
+  }
+  vector<gt::node_ptr> base_parts = {
+    gt::text("values "), gt::seq(std::move(row_nodes)),
+  };
+  if (!tail.empty()) {
+    base_parts.push_back(gt::text(" "));
+    base_parts.push_back(gt::text(tail));
+  }
+  gt::node_ptr base = gt::seq(std::move(base_parts));
+  text = gt::render(gt::choice({
+    base,
+    gt::seq({ gt::text("select * from ("), base, gt::text(") vrows") }),
+  }));
 }
 
 struct insert_select_stmt : modifying_stmt {
   vector<string> columns;
   shared_ptr<query_spec> query;
   bool returning = false;
+  string text;
   insert_select_stmt(prod *p, struct scope *s, table *v = 0);
-  virtual void out(ostream &out) {
-    out << "insert into " << victim->ident() << " (";
-    for (size_t i = 0; i < columns.size(); ++i) {
-      if (i) out << ", ";
-      out << columns[i];
-    }
-    out << ") " << *query;
-    if (returning)
-      out << " returning *";
-  }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     query->accept(v);
@@ -610,6 +656,20 @@ insert_select_stmt::insert_select_stmt(prod *p, struct scope *s, table *v)
   // fixture rows are rolled back independently per generated statement.
   query->limit_clause = " limit 1";
   returning = (d6() > 5);
+  vector<gt::node_ptr> col_nodes;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    if (i)
+      col_nodes.push_back(gt::text(", "));
+    col_nodes.push_back(gt::text(columns[i]));
+  }
+  vector<gt::node_ptr> parts = {
+    gt::text("insert into "), gt::text(victim->ident()),
+    gt::text(" ("), gt::seq(std::move(col_nodes)), gt::text(") "),
+    gt::text(render_prod(*query)),
+  };
+  if (returning)
+    parts.push_back(gt::text(" returning *"));
+  text = gt::render(gt::seq(std::move(parts)));
 }
 
 struct insert_default_stmt : insert_stmt {
@@ -638,6 +698,7 @@ struct insert_default_stmt : insert_stmt {
     if (candidates.empty())
       fail("no table accepts DEFAULT VALUES");
     victim = random_pick(candidates);
+    returning = (d6() > 5);
   }
 };
 
@@ -648,14 +709,9 @@ struct insert_default_stmt : insert_stmt {
 struct delete_using_stmt : modifying_stmt {
   shared_ptr<bool_expr> search;
   shared_ptr<table_ref> using_table;
+  string text;
   delete_using_stmt(prod *p, struct scope *s, table *v = 0);
-  virtual void out(ostream &out) {
-    out << "delete from " << victim->ident();
-    if (using_table)
-      out << " using " << *using_table;
-    indent(out);
-    out << "where " << *search;
-  }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     if (using_table) using_table->accept(v);
@@ -677,20 +733,29 @@ delete_using_stmt::delete_using_stmt(prod *p, struct scope *s, table *v)
     }
   }
   search = bool_expr::factory(this);
+  vector<gt::node_ptr> parts = {
+    gt::text("delete from "), gt::text(victim->ident()),
+  };
+  if (using_table)
+    parts.push_back(gt::seq({
+      gt::text(" using "), gt::text(render_prod(*using_table)),
+    }));
+  parts.push_back(gt::text(" where "));
+  parts.push_back(gt::text(render_prod(*search)));
+  gt::node_ptr base = gt::seq(std::move(parts));
+  text = gt::render(gt::choice({
+    base,
+    gt::seq({ gt::text("with target as (select 1 as k) "), base }),
+  }));
 }
 
 struct truncate_stmt : modifying_stmt {
   bool restart = false;
   bool cascade = false;
   bool only = false;
+  string text;
   truncate_stmt(prod *p, struct scope *s, table *v = 0);
-  virtual void out(ostream &out) {
-    out << "truncate table ";
-    if (only) out << "only ";
-    out << victim->ident();
-    if (restart) out << " restart identity";
-    if (cascade) out << " cascade";
-  }
+  virtual void out(ostream &out) { out << text; }
 };
 
 truncate_stmt::truncate_stmt(prod *p, struct scope *s, table *v)
@@ -701,6 +766,15 @@ truncate_stmt::truncate_stmt(prod *p, struct scope *s, table *v)
     cascade = (d6() > 3);
     only = (d6() > 5);
   }
+  vector<gt::node_ptr> parts = { gt::text("truncate table ") };
+  if (only)
+    parts.push_back(gt::text("only "));
+  parts.push_back(gt::text(victim->ident()));
+  if (restart)
+    parts.push_back(gt::text(" restart identity"));
+  if (cascade)
+    parts.push_back(gt::text(" cascade"));
+  text = gt::render(gt::seq(std::move(parts)));
 }
 
 /* ------------------------------------------------------------------ */
@@ -749,7 +823,7 @@ create_table_stmt::create_table_stmt(prod *p, struct scope *s) : prod(p)
     modifier = "temp ";
   else if (d6() == 1 && s->schema->generator->allow_unlogged_table())
     modifier = "unlogged ";
-  name = scope->stmt_uid("sqlsmith_tbl");
+  name = gt::identifier("sqlsmith_tbl");
   if_not_exists = (d6() > 4);
   int ncols = 1 + (d6() % 4);
   for (int i = 0; i < ncols; ++i) {
@@ -801,7 +875,7 @@ create_table_as_stmt::create_table_as_stmt(prod *p, struct scope *s) : prod(p)
   scope = s;
   if (s->schema->generator->allow_temp_table_as() && d6() == 1)
     modifier = "temp ";
-  name = scope->stmt_uid("sqlsmith_ctas");
+  name = gt::identifier("sqlsmith_ctas");
   query = make_shared<query_spec>(this, s);
   no_data = (d6() > 4);
 }
@@ -826,7 +900,7 @@ struct create_view_stmt : prod {
 create_view_stmt::create_view_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  name = scope->stmt_uid("sqlsmith_view");
+  name = gt::identifier("sqlsmith_view");
   or_replace = (d6() > 4);
   query = make_shared<query_spec>(this, s);
 }
@@ -863,7 +937,7 @@ create_index_stmt::create_index_stmt(prod *p, struct scope *s)
   myscope.tables = s->tables;
   myscope.refs.clear();
   tab = pick_user_base_table(s);
-  name = scope->stmt_uid("sqlsmith_idx");
+  name = gt::identifier("sqlsmith_idx");
   unique = (d6() > 4);
   int n = 1 + (d6() % 2);
   static const char *dirs[] = { "", " asc", " desc" };
@@ -906,7 +980,7 @@ alter_table_stmt::alter_table_stmt(prod *p, struct scope *s) : prod(p)
     sqltype *t = pick_ddl_type(this);
     out << "alter table " << tname << " add column ";
     if (d6() > 4) out << "if not exists ";
-    out << scope->stmt_uid("c") << " " << t->name;
+    out << gt::identifier("c") << " " << t->name;
     if (d6() > 3) {
       auto def = make_shared<const_expr>(this, t);
       exprs.push_back(def);
@@ -917,7 +991,7 @@ alter_table_stmt::alter_table_stmt(prod *p, struct scope *s) : prod(p)
   case 2:
     // Do not destructively alter the shared fixture schema.
     out << "alter table " << tname << " drop column if exists "
-        << scope->stmt_uid("sqlsmith_missing");
+        << gt::identifier("sqlsmith_missing");
     break;
   case 3:
     out << "alter table " << tname << " alter column " << col.name
@@ -951,7 +1025,7 @@ alter_table_stmt::alter_table_stmt(prod *p, struct scope *s) : prod(p)
           << " set statistics " << (1 + d6() % 100);
     else
       out << "alter table " << tname << " add constraint "
-          << scope->stmt_uid("sqlsmith_chk") << " check ("
+          << gt::identifier("sqlsmith_chk") << " check ("
           << col.name << " is null or " << col.name << " is not null)";
     break;
   }
@@ -968,13 +1042,66 @@ struct drop_stmt : prod {
 drop_stmt::drop_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  static const char *kinds[] = { "table", "view", "index", "sequence", "schema", "type" };
-  string kind = kinds[d6() % 6];
-  ostringstream out;
-  out << "drop " << kind << " if exists " << scope->stmt_uid("sqlsmith_drop");
-  if (d6() > 3)
-    out << (d6() > 3 ? " cascade" : " restrict");
-  text = out.str();
+  auto prefixed_drop = [](const string &kind, const string &name,
+                          const string &create_sql) -> gt::node_ptr {
+    return gt::choice({
+      gt::seq({
+        gt::text("drop "), gt::text(kind), gt::text(" if exists "),
+        gt::text(name),
+        gt::optional(gt::choice({ gt::text(" cascade"),
+                                  gt::text(" restrict") }), 45),
+      }),
+      gt::seq({
+        gt::text(create_sql), gt::text("; drop "), gt::text(kind),
+        gt::text(" "), gt::optional(gt::text("if exists "), 35),
+        gt::text(name),
+        gt::optional(gt::choice({ gt::text(" cascade"),
+                                  gt::text(" restrict") }), 45),
+      }),
+    });
+  };
+  int kind = gt::random_int(0, 5);
+  if (kind == 0 || kind == 1 || kind == 2) {
+    table *tab = pick_user_base_table(s);
+    column *col = 0;
+    for (auto &c : tab->columns())
+      if (c.type && type_supports_ordering(c.type)) {
+        col = &c;
+        break;
+      }
+    if (!col)
+      col = &tab->columns()[0];
+    string name = gt::identifier("sqlsmith_drop");
+    if (kind == 0) {
+      text = gt::render(prefixed_drop("table", name,
+        "create table " + name + " (c integer)"));
+    } else if (kind == 1) {
+      text = gt::render(prefixed_drop("view", name,
+        "create view " + name + " as select 1 as c"));
+    } else {
+      text = gt::render(gt::seq({
+        gt::text("create index "), gt::text(name), gt::text(" on "),
+        gt::text(tab->ident()), gt::text(" ("),
+        gt::text(s->schema->generator->render_column_name(col->name)),
+        gt::text("); drop index "), gt::optional(gt::text("if exists "), 35),
+        gt::text(tab->schema + "." + name),
+        gt::optional(gt::choice({ gt::text(" cascade"),
+                                  gt::text(" restrict") }), 45),
+      }));
+    }
+  } else {
+    string name = gt::identifier("sqlsmith_drop");
+    if (kind == 3) {
+      text = gt::render(prefixed_drop("sequence", name,
+        "create sequence " + name));
+    } else if (kind == 4) {
+      text = gt::render(prefixed_drop("schema", name,
+        "create schema " + name));
+    } else {
+      text = gt::render(prefixed_drop("type", name,
+        "create type " + name + " as enum ('x')"));
+    }
+  }
 }
 
 struct create_sequence_stmt : prod {
@@ -986,21 +1113,38 @@ struct create_sequence_stmt : prod {
 create_sequence_stmt::create_sequence_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  ostringstream out;
-  out << "create sequence " << scope->stmt_uid("sqlsmith_seq")
-      << " start with 1 increment by 1 minvalue 1 maxvalue 1000";
-  if (d6() > 3)
-    out << " cache 2";
-  if (d6() > 4)
-    out << " cycle";
-  text = out.str();
+  text = gt::render(gt::seq({
+    gt::text("create sequence "), gt::text(gt::identifier("sqlsmith_seq")),
+    gt::optional(gt::seq({ gt::text(" start with "),
+                           gt::text(gt::int_literal(1, 500)) }), 70),
+    gt::optional(gt::seq({ gt::text(" increment by "),
+                           gt::text(gt::int_literal(1, 10)) }), 75),
+    gt::optional(gt::seq({ gt::text(" minvalue "),
+                           gt::text(gt::int_literal(-100, 1)) }), 45),
+    gt::optional(gt::seq({ gt::text(" maxvalue "),
+                           gt::text(gt::int_literal(500, 10000)) }), 45),
+    gt::optional(gt::seq({ gt::text(" cache "),
+                           gt::text(gt::int_literal(2, 20)) }), 50),
+    gt::optional(gt::text(" cycle"), 40),
+  }));
 }
 
 struct create_schema_stmt : prod {
   string text;
   create_schema_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = "create schema " + scope->stmt_uid("sqlsmith_schema");
+    text = gt::render(gt::seq({
+      gt::text("create schema "), gt::text(gt::identifier("sqlsmith_schema")),
+      gt::optional(gt::seq({
+        gt::text(" authorization "),
+        gt::choice({ gt::text("current_user"), gt::text("current_role"),
+                     gt::text("session_user") }),
+      }), 45),
+      gt::optional(gt::seq({
+        gt::text(" create table "), gt::text(gt::identifier("sqlsmith_sc_t")),
+        gt::text(" (c integer)"),
+      }), 35),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1009,8 +1153,17 @@ struct create_enum_stmt : prod {
   string text;
   create_enum_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = "create type " + scope->stmt_uid("sqlsmith_enum") +
-           " as enum ('a', 'b', 'c')";
+    int n = gt::random_int(2, 5);
+    vector<gt::node_ptr> labels;
+    for (int i = 0; i < n; ++i) {
+      if (i)
+        labels.push_back(gt::text(", "));
+      labels.push_back(gt::text(gt::quoted_text(1, 8, false)));
+    }
+    text = gt::render(gt::seq({
+      gt::text("create type "), gt::text(gt::identifier("sqlsmith_enum")),
+      gt::text(" as enum ("), gt::seq(std::move(labels)), gt::text(")"),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1025,15 +1178,22 @@ comment_stmt::comment_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
   table *tab = pick_user_base_table(s);
-  ostringstream out;
-  if (d6() > 3 && !tab->columns().empty()) {
+  vector<gt::node_ptr> targets = {
+    gt::seq({ gt::text("table "), gt::text(tab->ident()) }),
+    gt::text("schema public"),
+    gt::seq({ gt::text("database "), gt::text("postgres") }),
+  };
+  if (!tab->columns().empty()) {
     column &col = random_pick(tab->columns());
-    out << "comment on column " << tab->ident() << "." << col.name
-        << " is 'sqlsmith comment'";
-  } else {
-    out << "comment on table " << tab->ident() << " is 'sqlsmith comment'";
+    targets.push_back(gt::seq({ gt::text("column "), gt::text(tab->ident()),
+                                gt::text("."), gt::text(col.name) }));
   }
-  text = out.str();
+  text = gt::render(gt::seq({
+    gt::text("comment on "), gt::choice(std::move(targets)),
+    gt::text(" is "),
+    gt::choice({ gt::text(gt::quoted_text(0, 24, true)),
+                 gt::text("null") }),
+  }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1043,8 +1203,9 @@ comment_stmt::comment_stmt(prod *p, struct scope *s) : prod(p)
 struct explain_stmt : prod {
   string prefix;
   shared_ptr<query_spec> query;
+  string text;
   explain_stmt(prod *p, struct scope *s);
-  virtual void out(ostream &out) { out << prefix << *query; }
+  virtual void out(ostream &out) { out << text; }
   virtual void accept(prod_visitor *v) {
     v->visit(this);
     query->accept(v);
@@ -1054,13 +1215,18 @@ struct explain_stmt : prod {
 explain_stmt::explain_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  switch (d6() % 4) {
-  case 0: prefix = "explain "; break;
-  case 1: prefix = "explain (analyze, verbose) "; break;
-  case 2: prefix = "explain (format json) "; break;
-  default: prefix = "explain (costs off) "; break;
-  }
+  prefix = gt::render(gt::choice({
+    gt::text("explain "),
+    gt::text("explain (analyze, verbose) "),
+    gt::text("explain (format json) "),
+    gt::text("explain (costs off) "),
+  }));
   query = make_shared<query_spec>(this, s);
+  text = gt::render(gt::choice({
+    gt::seq({ gt::text(prefix), gt::text(render_prod(*query)) }),
+    gt::seq({ gt::text("explain (format yaml) "),
+              gt::text(render_prod(*query)) }),
+  }));
 }
 
 struct do_stmt : prod {
@@ -1073,23 +1239,30 @@ do_stmt::do_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
   bool plpgsql = s->schema->generator->allow_plpgsql_language();
-  switch (d6() % 4) {
-  case 0:
-    text = "do $$ begin null; end; $$";
-    break;
-  case 1:
-    if (!plpgsql)
-      text = "do $$ begin null; end; $$";
-    else
-      text = "do language plpgsql $$ begin null; end; $$";
-    break;
-  case 2:
-    text = "do $$ declare x int := 0; begin x := x + 1; end; $$";
-    break;
-  default:
-    text = "do $$ begin for i in 1..3 loop null; end loop; end; $$";
-    break;
-  }
+  vector<gt::node_ptr> bodies = {
+    gt::seq({ gt::text("begin "),
+              gt::choice({ gt::text("null;"), gt::text("perform 1;"),
+                           gt::text("raise notice 'sqlsmith';") }),
+              gt::text(" end;") }),
+    gt::seq({ gt::text("declare x integer := "),
+              gt::text(gt::int_literal(-100, 100)),
+              gt::text("; begin x := x + "),
+              gt::text(gt::int_literal(-10, 10)),
+              gt::text("; end;") }),
+    gt::seq({ gt::text("begin for i in 1.."),
+              gt::text(gt::int_literal(1, 8)),
+              gt::text(" loop "),
+              gt::choice({ gt::text("null;"), gt::text("perform 1;") }),
+              gt::text(" end loop; end;") }),
+  };
+  vector<gt::node_ptr> forms = {
+    gt::seq({ gt::text("do $$ "), gt::choice(bodies), gt::text(" $$") }),
+  };
+  if (plpgsql)
+    forms.push_back(gt::seq({
+      gt::text("do language plpgsql $$ "), gt::choice(bodies), gt::text(" $$"),
+    }));
+  text = gt::render(gt::choice(std::move(forms)));
 }
 
 struct create_function_stmt : prod {
@@ -1102,18 +1275,25 @@ create_function_stmt::create_function_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
   sqltype *t = pick_ddl_type(this);
-  string name = scope->stmt_uid("sqlsmith_fn");
+  string name = gt::identifier("sqlsmith_fn");
   string tname = t->name;
-  ostringstream out;
-  out << "create ";
-  if (d6() > 4) out << "or replace ";
-  out << "function " << name << "(x " << tname << ") returns " << tname << " ";
-  if (s->schema->generator->allow_plpgsql_language() && d6() > 3) {
-    out << "language plpgsql as $$ begin return x; end; $$";
-  } else {
-    out << "language sql as $$ select x $$";
+  bool plpgsql = s->schema->generator->allow_plpgsql_language();
+  vector<gt::node_ptr> bodies = {
+    gt::text("language sql as $$ select x $$"),
+    gt::seq({ gt::text("language sql immutable as $$ select x $$") }),
+    gt::seq({ gt::text("language sql strict as $$ select x $$") }),
+  };
+  if (plpgsql) {
+    bodies.push_back(gt::text("language plpgsql as $$ begin return x; end; $$"));
+    bodies.push_back(gt::text("language plpgsql immutable as $$ begin return x; end; $$"));
   }
-  text = out.str();
+  text = gt::render(gt::seq({
+    gt::text("create "), gt::optional(gt::text("or replace "), 45),
+    gt::text("function "), gt::text(name),
+    gt::text("("), gt::text("x "), gt::text(tname),
+    gt::text(") returns "), gt::text(tname), gt::text(" "),
+    gt::choice(std::move(bodies)),
+  }));
 }
 
 struct set_local_stmt : prod {
@@ -1123,16 +1303,27 @@ struct set_local_stmt : prod {
     struct setting { const char *name; const char *value; };
     static const setting settings[] = {
       { "work_mem", "'4MB'" }, { "work_mem", "'8MB'" },
-      { "statement_timeout", "0" }, { "statement_timeout", "1000" },
+      { "work_mem", "'16MB'" }, { "statement_timeout", "0" },
+      { "statement_timeout", "1000" }, { "statement_timeout", "'2s'" },
       { "lock_timeout", "0" }, { "lock_timeout", "100" },
-      { "client_min_messages", "warning" }, { "extra_float_digits", "0" },
+      { "client_min_messages", "warning" },
+      { "client_min_messages", "notice" },
+      { "extra_float_digits", "0" }, { "extra_float_digits", "1" },
       { "application_name", "'sqlsmith_native'" },
+      { "application_name", "''" },
       { "enable_seqscan", "on" }, { "enable_seqscan", "off" },
-      { "enable_indexscan", "off" }, { "enable_hashjoin", "off" },
-      { "enable_nestloop", "off" }, { "enable_mergejoin", "off" }
+      { "enable_indexscan", "off" }, { "enable_indexscan", "on" },
+      { "enable_hashjoin", "off" }, { "enable_hashjoin", "on" },
+      { "enable_nestloop", "off" }, { "enable_nestloop", "on" },
+      { "enable_mergejoin", "off" }, { "enable_mergejoin", "on" },
+      { "search_path", "public" }, { "search_path", "pg_catalog, public" },
     };
-    const setting &pick = settings[d6() % 15];
-    text = string("set local ") + pick.name + " to " + pick.value;
+    const setting &pick = settings[d6() % 26];
+    text = gt::render(gt::seq({
+      gt::text("set local "), gt::text(pick.name), gt::text(" "),
+      gt::choice({ gt::text("to "), gt::text("= ") }),
+      gt::text(pick.value),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1147,7 +1338,13 @@ struct show_stmt : prod {
       "timezone", "client_min_messages", "standard_conforming_strings",
       "server_encoding", "max_connections", "all"
     };
-    text = string("show ") + params[d6() % 12];
+    string p1 = params[d6() % 12];
+    vector<gt::node_ptr> parts = {
+      gt::text("show "), gt::text(p1),
+    };
+    if (d6() > 4 && string(p1) != "all")
+      parts.push_back(gt::seq({ gt::text("; show "), gt::text(p1) }));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1157,15 +1354,19 @@ struct lock_stmt : prod {
   lock_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    static const char *modes[] = {
-      "access share", "row share", "row exclusive", "share"
-    };
-    ostringstream out;
-    out << "lock table " << tab->ident() << " in "
-        << modes[d6() % 4] << " mode";
-    if (d6() > 4)
-      out << " nowait";
-    text = out.str();
+    text = gt::render(gt::seq({
+      gt::text("lock table "),
+      gt::optional(gt::text("only "), 35),
+      gt::text(tab->ident()),
+      gt::text(" in "),
+      gt::choice({
+        gt::text("access share"), gt::text("row share"),
+        gt::text("row exclusive"), gt::text("share"),
+        gt::text("share row exclusive"), gt::text("exclusive"),
+        gt::text("access exclusive"),
+      }),
+      gt::text(" mode"), gt::optional(gt::text(" nowait"), 55),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1175,12 +1376,17 @@ struct analyze_stmt : prod {
   analyze_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    ostringstream out;
-    out << "analyze ";
-    if (d6() > 4)
-      out << "verbose ";
-    out << tab->ident();
-    text = out.str();
+    vector<gt::node_ptr> opt = {
+      gt::text("verbose"), gt::text("skip_locked"),
+    };
+    vector<gt::node_ptr> parts = { gt::text("analyze ") };
+    if (d6() > 3) {
+      parts.push_back(gt::text("("));
+      parts.push_back(gt::choice(opt));
+      parts.push_back(gt::text(") "));
+    }
+    parts.push_back(gt::text(tab->ident()));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1190,12 +1396,18 @@ struct vacuum_stmt : prod {
   vacuum_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    ostringstream out;
-    out << "vacuum ";
-    if (d6() > 4)
-      out << "(analyze) ";
-    out << tab->ident();
-    text = out.str();
+    vector<gt::node_ptr> parts = { gt::text("vacuum ") };
+    if (d6() > 3) {
+      vector<gt::node_ptr> opt = {
+        gt::text("analyze"), gt::text("verbose"), gt::text("freeze"),
+        gt::text("disable_page_skipping"), gt::text("full"),
+      };
+      parts.push_back(gt::text("("));
+      parts.push_back(gt::choice(std::move(opt)));
+      parts.push_back(gt::text(") "));
+    }
+    parts.push_back(gt::text(tab->ident()));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1206,11 +1418,23 @@ struct privilege_stmt : prod {
     scope = s;
     table *tab = pick_user_base_table(s);
     bool grant = (d6() > 3);
-    ostringstream out;
-    out << (grant ? "grant " : "revoke ")
-        << "select on table " << tab->ident()
-        << (grant ? " to public" : " from public");
-    text = out.str();
+    string target = gt::render(gt::choice({
+      gt::text("public"), gt::text("current_user"),
+      gt::text("session_user"),
+    }));
+    vector<gt::node_ptr> parts = {
+      gt::text(grant ? "grant " : "revoke "),
+      gt::choice({
+        gt::text("select"), gt::text("insert"), gt::text("update"),
+        gt::text("delete"), gt::text("all privileges"),
+        gt::text("select, insert"),
+      }),
+      gt::text(" on table "), gt::text(tab->ident()),
+      gt::text(grant ? " to " : " from "), gt::text(target),
+    };
+    if (grant && target != "public" && gt::probability(20))
+      parts.push_back(gt::text(" with grant option"));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1223,7 +1447,15 @@ struct listen_stmt : prod {
   string text;
   listen_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = "listen " + scope->stmt_uid("sqlsmith_chan");
+    string chan = gt::identifier("sqlsmith_chan");
+    text = gt::render(gt::seq({
+      gt::text("listen "), gt::text(chan),
+      gt::optional(gt::seq({ gt::text("; notify "), gt::text(chan),
+                             gt::optional(gt::seq({
+                               gt::text(", "),
+                               gt::text(gt::quoted_text(0, 12, true)),
+                             }), 5) }), 45),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1232,10 +1464,13 @@ struct unlisten_stmt : prod {
   string text;
   unlisten_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    if (d6() > 2)
-      text = "unlisten " + scope->stmt_uid("sqlsmith_chan");
-    else
-      text = "unlisten *";
+    string chan = gt::identifier("sqlsmith_chan");
+    text = gt::render(gt::choice({
+      gt::seq({ gt::text("unlisten "), gt::text(chan) }),
+      gt::seq({ gt::text("unlisten *") }),
+      gt::seq({ gt::text("listen "), gt::text(chan),
+                gt::text("; unlisten "), gt::text(chan) }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1244,9 +1479,15 @@ struct notify_stmt : prod {
   string text;
   notify_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = "notify " + scope->stmt_uid("sqlsmith_chan");
-    if (d6() > 2)
-      text += ", 'sqlsmith'";
+    string chan = gt::identifier("sqlsmith_chan");
+    text = gt::render(gt::seq({
+      gt::optional(gt::seq({ gt::text("listen "), gt::text(chan),
+                             gt::text("; ") }), 35),
+      gt::text("notify "), gt::text(chan),
+      gt::optional(gt::seq({
+        gt::text(", "), gt::text(gt::quoted_text(0, 20, true)),
+      }), 65),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1255,7 +1496,17 @@ struct deallocate_stmt : prod {
   string text;
   deallocate_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = (d6() > 2) ? "deallocate all" : "deallocate prepare all";
+    string name = gt::identifier("sqlsmith_prep");
+    text = gt::render(gt::choice({
+      gt::text("deallocate all"),
+      gt::text("deallocate prepare all"),
+      gt::seq({ gt::text("prepare "), gt::text(name),
+                gt::text(" as select 1; deallocate prepare "),
+                gt::text(name) }),
+      gt::seq({ gt::text("prepare "), gt::text(name),
+                gt::text(" as select 1; deallocate "),
+                gt::text(name) }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1264,8 +1515,11 @@ struct discard_stmt : prod {
   string text;
   discard_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    static const char *what[] = { "plans", "sequences", "temp" };
-    text = string("discard ") + what[d6() % 3];
+    text = gt::render(gt::seq({
+      gt::text("discard "),
+      gt::choice({ gt::text("plans"), gt::text("sequences"),
+                   gt::text("temp") }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1276,9 +1530,14 @@ struct variable_reset_stmt : prod {
     scope = s;
     static const char *params[] = {
       "work_mem", "statement_timeout", "lock_timeout",
-      "enable_seqscan", "enable_indexscan", "application_name"
+      "enable_seqscan", "enable_indexscan", "application_name",
+      "all", "search_path", "client_min_messages"
     };
-    text = string("reset ") + params[d6() % 6];
+    string p1 = params[d6() % 9];
+    text = gt::render(gt::seq({
+      gt::text("reset "), gt::text(p1),
+      gt::optional(gt::seq({ gt::text("; show "), gt::text(p1) }), 35),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1287,8 +1546,19 @@ struct constraints_set_stmt : prod {
   string text;
   constraints_set_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    static const char *modes[] = { "deferred", "immediate" };
-    text = string("set constraints all ") + modes[d6() % 2];
+    auto one = []() -> gt::node_ptr {
+      return gt::seq({
+        gt::text("set constraints "),
+        gt::choice({ gt::text("all") }),
+        gt::text(" "),
+        gt::choice({ gt::text("deferred"), gt::text("immediate") }),
+      });
+    };
+    text = gt::render(gt::choice({
+      one(),
+      gt::seq({ one(), gt::text("; "), one() }),
+      gt::seq({ one(), gt::text("; "), one(), gt::text("; "), one() }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1297,14 +1567,17 @@ struct create_domain_stmt : prod {
   string text;
   create_domain_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    ostringstream out;
-    out << "create domain " << scope->stmt_uid("sqlsmith_dom")
-        << " as integer";
-    if (d6() > 2)
-      out << " check (value > -1000000)";
-    if (d6() > 4)
-      out << " not null";
-    text = out.str();
+    text = gt::render(gt::seq({
+      gt::text("create domain "), gt::text(gt::identifier("sqlsmith_dom")),
+      gt::text(" as "),
+      gt::choice({ gt::text("integer"), gt::text("bigint"),
+                   gt::text("text"), gt::text("numeric(8,2)") }),
+      gt::optional(gt::seq({
+        gt::text(" constraint "), gt::text(gt::identifier("sqlsmith_dom_chk")),
+        gt::text(" check (value is not null)"),
+      }), 35),
+      gt::optional(gt::text(" not null"), 35),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1315,20 +1588,46 @@ struct create_policy_stmt : prod {
     scope = s;
     table *tab = pick_user_base_table(s);
     column &col = random_pick(tab->columns());
-    ostringstream out;
-    out << "create policy " << scope->stmt_uid("sqlsmith_pol")
-        << " on " << tab->ident();
-    switch (d6() % 4) {
-    case 0: out << " for select to public using (true)"; break;
-    case 1: out << " for insert to public with check (true)"; break;
-    case 2: out << " for update to public using ("
-                << s->schema->generator->render_column_name(col.name)
-                << " is not null)"; break;
-    default: out << " for delete to public using ("
-                 << s->schema->generator->render_column_name(col.name)
-                 << " is not null or true)"; break;
+    string cname = s->schema->generator->render_column_name(col.name);
+    auto using_expr = [cname]() -> gt::node_ptr {
+      return gt::choice({
+        gt::text("true"), gt::text("false"),
+        gt::seq({ gt::text(cname), gt::text(" is not null") }),
+        gt::seq({ gt::text(cname), gt::text(" is null") }),
+        gt::seq({ gt::text(cname), gt::text(" = "), gt::text(cname) }),
+      });
+    };
+    int mode = d6() % 5;
+    vector<gt::node_ptr> parts = {
+      gt::text("create policy "), gt::text(gt::identifier("sqlsmith_pol")),
+      gt::text(" on "), gt::text(tab->ident()),
+      gt::optional(gt::text(" as restrictive"), 35),
+      gt::text(" for "),
+    };
+    if (mode == 0) {
+      parts.push_back(gt::text("all"));
+    } else if (mode == 1) {
+      parts.push_back(gt::text("select"));
+    } else if (mode == 2) {
+      parts.push_back(gt::text("insert"));
+    } else if (mode == 3) {
+      parts.push_back(gt::text("update"));
+    } else {
+      parts.push_back(gt::text("delete"));
     }
-    text = out.str();
+    if (mode != 2) {
+      parts.push_back(gt::text(" using ("));
+      parts.push_back(using_expr());
+      parts.push_back(gt::text(")"));
+    }
+    if (mode == 0 || mode == 2 || mode == 3) {
+      if (gt::probability(55)) {
+        parts.push_back(gt::text(" with check ("));
+        parts.push_back(using_expr());
+        parts.push_back(gt::text(")"));
+      }
+    }
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1339,7 +1638,7 @@ struct create_matview_stmt : prod {
   bool with_no_data;
   create_matview_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    name = s->stmt_uid("sqlsmith_mv");
+    name = gt::identifier("sqlsmith_mv");
     query = make_shared<query_spec>(this, s);
     with_no_data = (d6() > 3);
   }
@@ -1358,13 +1657,22 @@ struct refresh_matview_stmt : prod {
   string text;
   refresh_matview_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = s->stmt_uid("sqlsmith_mv_ref");
-    ostringstream out;
-    out << "create materialized view " << name << " as select 1 as x";
-    if (d6() > 3)
-      out << " with no data";
-    out << "; refresh materialized view " << name;
-    text = out.str();
+    string name = gt::identifier("sqlsmith_mv_ref");
+    vector<gt::node_ptr> body = {
+      gt::text("create materialized view "), gt::text(name),
+      gt::text(" as "),
+      gt::choice({ gt::text("select 1 as x"),
+                   gt::text("select 1 as x, 2 as y"),
+                   gt::text("select 1 as x where false") }),
+      gt::optional(gt::text(" with no data"), 45),
+      gt::text("; refresh materialized view "),
+      gt::text(name),
+      gt::optional(gt::seq({
+        gt::text(" with "),
+        gt::choice({ gt::text("no data"), gt::text("data") }),
+      }), 40),
+    };
+    text = gt::render(gt::seq(std::move(body)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1381,14 +1689,30 @@ struct create_stats_stmt : prod {
     if (candidates.empty())
       fail("no table with two columns for CREATE STATISTICS");
     table *tab = random_pick(candidates);
-    ostringstream out;
-    out << "create statistics " << s->stmt_uid("sqlsmith_stats")
-        << " (ndistinct, dependencies) on "
-        << s->schema->generator->render_column_name(tab->columns()[0].name)
-        << ", "
-        << s->schema->generator->render_column_name(tab->columns()[1].name)
-        << " from " << tab->ident();
-    text = out.str();
+    int ncol = static_cast<int>(tab->columns().size());
+    int c0 = d6() % ncol;
+    int c1 = (c0 + 1 + (d6() % (ncol - 1))) % ncol;
+    text = gt::render(gt::seq({
+      gt::text("create statistics "),
+      gt::optional(gt::text("if not exists "), 40),
+      gt::text(gt::identifier("sqlsmith_stats")), gt::text(" "),
+      gt::optional(gt::seq({
+        gt::text(" ("),
+        gt::choice({
+          gt::text("ndistinct"), gt::text("dependencies"), gt::text("mcv"),
+          gt::text("ndistinct, dependencies"),
+          gt::text("ndistinct, dependencies, mcv"),
+        }),
+        gt::text(")"),
+      }), 70),
+      gt::text(" on "),
+      gt::text(s->schema->generator->render_column_name(
+          tab->columns()[c0].name)),
+      gt::text(", "),
+      gt::text(s->schema->generator->render_column_name(
+          tab->columns()[c1].name)),
+      gt::text(" from "), gt::text(tab->ident()),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1398,14 +1722,25 @@ struct create_trigger_stmt : prod {
   create_trigger_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    string fn = s->stmt_uid("sqlsmith_trg_fn");
-    string trg = s->stmt_uid("sqlsmith_trg");
-    ostringstream out;
-    out << "create function " << fn
-        << "() returns trigger language plpgsql as $$ begin return new; end $$;"
-        << " create trigger " << trg << " before insert on " << tab->ident()
-        << " for each row execute function " << fn << "()";
-    text = out.str();
+    string fn = gt::identifier("sqlsmith_trg_fn");
+    string trg = gt::identifier("sqlsmith_trg");
+    text = gt::render(gt::seq({
+      gt::text("create "), gt::optional(gt::text("or replace "), 45),
+      gt::text("function "), gt::text(fn),
+      gt::text("() returns trigger language plpgsql as $$ begin return "),
+      gt::choice({ gt::text("new"), gt::text("old") }),
+      gt::text("; end $$; create trigger "), gt::text(trg), gt::text(" "),
+      gt::choice({ gt::text("before"), gt::text("after") }),
+      gt::text(" "),
+      gt::choice({
+        gt::text("insert"), gt::text("update"), gt::text("delete"),
+        gt::text("insert or update"), gt::text("update or delete"),
+        gt::text("insert or update or delete"),
+      }),
+      gt::text(" on "), gt::text(tab->ident()),
+      gt::optional(gt::text(" for each row"), 70),
+      gt::text(" execute function "), gt::text(fn), gt::text("()"),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1414,16 +1749,23 @@ struct call_stmt : prod {
   string text;
   call_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string fn = s->stmt_uid("sqlsmith_proc");
-    ostringstream out;
-    if (s->schema->generator->use_oracle_procedure_syntax())
-      out << "create or replace procedure " << fn
-          << " as begin null; end;";
-    else
-      out << "create procedure " << fn
-          << "() language plpgsql as $$ begin null; end $$;";
-    out << "; call " << fn << "()";
-    text = out.str();
+    string fn = gt::identifier("sqlsmith_proc");
+    vector<gt::node_ptr> parts = { gt::text("create ") };
+    if (s->schema->generator->use_oracle_procedure_syntax()) {
+      parts.push_back(gt::optional(gt::text("or replace "), 45));
+      parts.push_back(gt::text("procedure "));
+      parts.push_back(gt::text(fn));
+      parts.push_back(gt::text(" as begin null; end;"));
+    } else {
+      parts.push_back(gt::optional(gt::text("or replace "), 45));
+      parts.push_back(gt::text("procedure "));
+      parts.push_back(gt::text(fn));
+      parts.push_back(gt::text("() language plpgsql as $$ begin null; end $$;"));
+    }
+    parts.push_back(gt::text("; call "));
+    parts.push_back(gt::text(fn));
+    parts.push_back(gt::text("()"));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1441,13 +1783,19 @@ struct reindex_stmt : prod {
       }
     if (!col)
       fail("no btree-indexable column for REINDEX");
-    string idx = s->stmt_uid("sqlsmith_idx_re");
+    string idx = gt::identifier("sqlsmith_idx_re");
     string qualified_idx = tab->schema + "." + idx;
-    ostringstream out;
-    out << "create index " << idx << " on " << tab->ident() << " ("
-        << s->schema->generator->render_column_name(col->name)
-        << "); reindex index " << qualified_idx;
-    text = out.str();
+    text = gt::render(gt::seq({
+      gt::text("create "), gt::optional(gt::text("unique "), 30),
+      gt::text("index "), gt::text(idx), gt::text(" on "),
+      gt::text(tab->ident()), gt::text(" ("),
+      gt::text(s->schema->generator->render_column_name(col->name)),
+      gt::text("); "),
+      gt::choice({
+        gt::seq({ gt::text("reindex index "), gt::text(qualified_idx) }),
+        gt::seq({ gt::text("reindex table "), gt::text(tab->ident()) }),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1456,15 +1804,27 @@ struct alter_sequence_stmt : prod {
   string text;
   alter_sequence_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string seq = s->stmt_uid("sqlsmith_seq_alt");
-    ostringstream out;
-    out << "create sequence " << seq << "; alter sequence " << seq;
-    switch (d6() % 3) {
-    case 0: out << " " << s->schema->generator->sequence_restart_clause(); break;
-    case 1: out << " increment by 2"; break;
-    default: out << " minvalue 1 maxvalue 500"; break;
-    }
-    text = out.str();
+    string seq = gt::identifier("sqlsmith_seq_alt");
+    text = gt::render(gt::seq({
+      gt::text("create sequence "), gt::text(seq),
+      gt::optional(gt::seq({
+        gt::text(" start with "), gt::text(std::to_string(gt::random_int(1, 50))),
+        gt::text(" increment by "), gt::text(std::to_string(gt::random_int(1, 7))),
+      }), 45),
+      gt::text("; alter sequence "), gt::text(seq),
+      gt::text(" "),
+      gt::choice({
+        gt::text(s->schema->generator->sequence_restart_clause()),
+        gt::seq({ gt::text("increment by "),
+                  gt::text(std::to_string(gt::random_int(1, 9))) }),
+        gt::seq({ gt::text("minvalue "),
+                  gt::text(std::to_string(gt::random_int(-20, 0))),
+                  gt::text(" maxvalue "),
+                  gt::text(std::to_string(gt::random_int(10, 1000))) }),
+        gt::text("cycle"),
+        gt::text("no cycle"),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1474,22 +1834,26 @@ struct transaction_stmt : prod {
   string text;
   transaction_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string sp = s->stmt_uid("sqlsmith_sp");
-    switch (d6() % 4) {
-    case 0:
-      text = "savepoint " + sp;
-      break;
-    case 1:
-      text = "savepoint " + sp + "; release savepoint " + sp;
-      break;
-    case 2:
-      text = "savepoint " + sp + "; rollback to savepoint " + sp +
-             "; release savepoint " + sp;
-      break;
-    default:
-      text = "set transaction isolation level read committed";
-      break;
-    }
+    string sp = gt::identifier("sqlsmith_sp");
+    text = gt::render(gt::choice({
+      gt::seq({ gt::text("savepoint "), gt::text(sp) }),
+      gt::seq({ gt::text("savepoint "), gt::text(sp),
+                gt::text("; release savepoint "), gt::text(sp) }),
+      gt::seq({ gt::text("savepoint "), gt::text(sp),
+                gt::text("; rollback to savepoint "), gt::text(sp),
+                gt::text("; release savepoint "), gt::text(sp) }),
+      gt::seq({
+        gt::text("set transaction isolation level "),
+        gt::choice({ gt::text("read committed"),
+                     gt::text("repeatable read"),
+                     gt::text("serializable"),
+                     gt::text("read uncommitted") }),
+      }),
+      gt::seq({
+        gt::text("set transaction "),
+        gt::choice({ gt::text("read only"), gt::text("read write") }),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1514,7 +1878,7 @@ struct declare_cursor_stmt : prod {
 declare_cursor_stmt::declare_cursor_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  name = s->stmt_uid("sqlsmith_cur");
+  name = gt::identifier("sqlsmith_cur");
   query = make_shared<query_spec>(this, s);
   with_hold = d6() > 3;
 }
@@ -1538,7 +1902,7 @@ struct fetch_cursor_stmt : prod {
 fetch_cursor_stmt::fetch_cursor_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  name = s->stmt_uid("sqlsmith_cur");
+  name = gt::identifier("sqlsmith_cur");
   query = make_shared<query_spec>(this, s);
   static const char *directions[] = {
     "next", "first", "forward 1"
@@ -1563,14 +1927,12 @@ struct close_portal_stmt : prod {
 close_portal_stmt::close_portal_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  name = s->stmt_uid("sqlsmith_cur");
+  name = gt::identifier("sqlsmith_cur");
   query = make_shared<query_spec>(this, s);
 }
 
 struct execute_prepared_stmt : prod {
   string name;
-  static long seq;
-  long id;
   shared_ptr<query_spec> query;
   execute_prepared_stmt(prod *p, struct scope *s);
   virtual void out(ostream &out) {
@@ -1587,26 +1949,36 @@ execute_prepared_stmt::execute_prepared_stmt(prod *p, struct scope *s)
   : prod(p)
 {
   scope = s;
-  id = seq++;
-  name = "sqlsmith_prep_" + to_string(id);
+  name = gt::identifier("sqlsmith_prep");
   query = make_shared<query_spec>(this, s);
 }
-
-long execute_prepared_stmt::seq;
 
 struct rename_stmt : prod {
   string text;
   rename_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string old_name = s->stmt_uid("sqlsmith_ren");
-    string new_name = s->stmt_uid("sqlsmith_ren2");
-    ostringstream out;
-    out << "create table " << old_name << " (a integer, b text);";
-    if (d6() > 3)
-      out << " alter table " << old_name << " rename to " << new_name;
-    else
-      out << " alter table " << old_name << " rename column a to a2";
-    text = out.str();
+    string old_name = gt::identifier("sqlsmith_ren");
+    string new_name = gt::identifier("sqlsmith_ren2");
+    string col_a = gt::identifier("a");
+    string col_b = gt::identifier("b");
+    string col_a2 = gt::identifier("a2");
+    text = gt::render(gt::seq({
+      gt::text("create table "), gt::text(old_name), gt::text(" ("),
+      gt::text(col_a), gt::text(" "),
+      gt::choice({ gt::text("integer"), gt::text("bigint"),
+                   gt::text("text"), gt::text("numeric(6,2)") }),
+      gt::text(", "), gt::text(col_b), gt::text(" "),
+      gt::choice({ gt::text("text"), gt::text("integer"),
+                   gt::text("varchar(16)"), gt::text("boolean") }),
+      gt::text("); alter table "), gt::text(old_name),
+      gt::choice({
+        gt::seq({ gt::text(" rename to "), gt::text(new_name) }),
+        gt::seq({ gt::text(" rename column "), gt::text(col_a),
+                  gt::text(" to "), gt::text(col_a2) }),
+        gt::seq({ gt::text(" rename column "), gt::text(col_b),
+                  gt::text(" to "), gt::text(gt::identifier("b2")) }),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1615,26 +1987,32 @@ struct alter_domain_stmt : prod {
   string text;
   alter_domain_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string dom = s->stmt_uid("sqlsmith_dom_alt");
-    string ck = s->stmt_uid("sqlsmith_dom_ck");
-    ostringstream out;
-    out << "create domain " << dom
-        << " as integer check (value > -1000000);";
-    switch (d6() % 3) {
-    case 0:
-      out << " alter domain " << dom << " set default 1";
-      break;
-    case 1:
-      out << " alter domain " << dom << " add constraint " << ck
-          << " check (value > -100); alter domain " << dom
-          << " drop constraint " << ck;
-      break;
-    default:
-      out << " alter domain " << dom << " set not null; alter domain "
-          << dom << " drop not null";
-      break;
-    }
-    text = out.str();
+    string dom = gt::identifier("sqlsmith_dom_alt");
+    string ck = gt::identifier("sqlsmith_dom_ck");
+    string base = gt::render(gt::choice({
+      gt::text("integer"), gt::text("bigint"), gt::text("numeric(10,2)"),
+    }));
+    text = gt::render(gt::seq({
+      gt::text("create domain "), gt::text(dom), gt::text(" as "),
+      gt::text(base),
+      gt::optional(gt::text(" check (value > -1000000)"), 45),
+      gt::text("; alter domain "), gt::text(dom),
+      gt::choice({
+        gt::seq({
+          gt::text(" set default "),
+          gt::text(std::to_string(gt::random_int(-20, 100))),
+        }),
+        gt::seq({
+          gt::text(" add constraint "), gt::text(ck),
+          gt::text(" check (value is not null); alter domain "),
+          gt::text(dom), gt::text(" drop constraint "), gt::text(ck),
+        }),
+        gt::seq({
+          gt::text(" set not null; alter domain "), gt::text(dom),
+          gt::text(" drop not null"),
+        }),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1643,14 +2021,23 @@ struct alter_enum_stmt : prod {
   string text;
   alter_enum_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string en = s->stmt_uid("sqlsmith_enum_alt");
-    ostringstream out;
-    out << "create type " << en << " as enum ('a', 'b');";
-    if (d6() > 3)
-      out << " alter type " << en << " rename value 'a' to 'aa'";
-    else
-      out << " alter type " << en << " add value 'c'";
-    text = out.str();
+    string en = gt::identifier("sqlsmith_enum_alt");
+    string v1 = gt::identifier("v");
+    string v2 = gt::identifier("v");
+    string v3 = gt::identifier("v");
+    text = gt::render(gt::seq({
+      gt::text("create type "), gt::text(en), gt::text(" as enum ('"),
+      gt::text(v1), gt::text("', '"), gt::text(v2), gt::text("');"),
+      gt::text(" alter type "), gt::text(en), gt::text(" "),
+      gt::choice({
+        gt::seq({ gt::text("rename value '"), gt::text(v1),
+                  gt::text("' to '"), gt::text(gt::identifier("renamed")),
+                  gt::text("'") }),
+        gt::seq({ gt::text("add value '"), gt::text(v3), gt::text("'") }),
+        gt::seq({ gt::text("add value if not exists '"), gt::text(v3),
+                  gt::text("'") }),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1659,14 +2046,26 @@ struct alter_composite_type_stmt : prod {
   string text;
   alter_composite_type_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string t = s->stmt_uid("sqlsmith_comp_alt");
-    ostringstream out;
-    out << "create type " << t << " as (a integer); alter type " << t;
-    if (d6() > 3)
-      out << " alter attribute a type bigint";
-    else
-      out << " add attribute b text";
-    text = out.str();
+    string t = gt::identifier("sqlsmith_comp_alt");
+    string a = gt::identifier("a");
+    string b = gt::identifier("b");
+    text = gt::render(gt::seq({
+      gt::text("create type "), gt::text(t), gt::text(" as ("),
+      gt::text(a), gt::text(" "),
+      gt::choice({ gt::text("integer"), gt::text("text"),
+                   gt::text("numeric(8,2)") }),
+      gt::text("); alter type "), gt::text(t), gt::text(" "),
+      gt::choice({
+        gt::seq({ gt::text("alter attribute "), gt::text(a),
+                  gt::text(" type "),
+                  gt::choice({ gt::text("bigint"), gt::text("text"),
+                               gt::text("double precision") }) }),
+        gt::seq({ gt::text("add attribute "), gt::text(b),
+                  gt::text(" "),
+                  gt::choice({ gt::text("text"), gt::text("integer"),
+                               gt::text("boolean") }) }),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1675,23 +2074,18 @@ struct alter_function_stmt : prod {
   string text;
   alter_function_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string fn = s->stmt_uid("sqlsmith_fn_alt");
-    ostringstream out;
-    out << "create function " << fn
-        << "(x integer) returns integer language sql as $$ select x $$;"
-        << " alter function " << fn << "(integer) ";
-    switch (d6() % 3) {
-    case 0:
-      out << "strict";
-      break;
-    case 1:
-      out << "immutable";
-      break;
-    default:
-      out << "cost 100";
-      break;
-    }
-    text = out.str();
+    string fn = gt::identifier("sqlsmith_fn_alt");
+    text = gt::render(gt::seq({
+      gt::text("create function "), gt::text(fn),
+      gt::text("(x integer) returns integer language sql as $$ select x $$;"),
+      gt::text(" alter function "), gt::text(fn), gt::text("(integer) "),
+      gt::choice({
+        gt::text("strict"), gt::text("immutable"), gt::text("stable"),
+        gt::text("volatile"), gt::seq({ gt::text("cost "),
+          gt::text(std::to_string(gt::random_int(1, 500))) }),
+        gt::text("leakproof"),
+      }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1700,12 +2094,13 @@ struct drop_function_stmt : prod {
   string text;
   drop_function_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string fn = s->stmt_uid("sqlsmith_fn_drop");
-    ostringstream out;
-    out << "create function " << fn
-        << "(x integer) returns integer language sql as $$ select x $$;"
-        << " drop function " << fn << "(integer)";
-    text = out.str();
+    string fn = gt::identifier("sqlsmith_fn_drop");
+    text = gt::render(gt::seq({
+      gt::text("create function "), gt::text(fn),
+      gt::text("(x integer) returns integer language sql as $$ select x $$;"),
+      gt::text(" drop function "), gt::text(fn), gt::text("(integer)"),
+      gt::optional(gt::text(" cascade"), 30),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1714,17 +2109,25 @@ struct drop_aggregate_stmt : prod {
   string text;
   drop_aggregate_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string sf = s->stmt_uid("sqlsmith_ag_sf");
-    string ag = s->stmt_uid("sqlsmith_ag");
-    ostringstream out;
-    out << "create function " << sf
-        << "(x integer, y integer) returns integer language sql as $$ select x + y $$;"
-        << " create aggregate " << ag
-        << "(integer) (sfunc = " << sf
-        << ", stype = integer, initcond = '0');"
-        << " drop aggregate " << ag << "(integer);"
-        << " drop function " << sf << "(integer, integer)";
-    text = out.str();
+    string sf = gt::identifier("sqlsmith_ag_sf");
+    string ag = gt::identifier("sqlsmith_ag");
+    string ty = gt::render(gt::choice({
+      gt::text("integer"), gt::text("bigint"), gt::text("numeric"),
+    }));
+    text = gt::render(gt::seq({
+      gt::text("create function "), gt::text(sf),
+      gt::text("(x "), gt::text(ty), gt::text(", y "), gt::text(ty),
+      gt::text(") returns "), gt::text(ty),
+      gt::text(" language sql as $$ select x + y $$;"),
+      gt::text(" create aggregate "), gt::text(ag),
+      gt::text("("), gt::text(ty), gt::text(") (sfunc = "), gt::text(sf),
+      gt::text(", stype = "), gt::text(ty),
+      gt::text(", initcond = '0'); drop aggregate "),
+      gt::text(ag), gt::text("("), gt::text(ty),
+      gt::text("); drop function "), gt::text(sf),
+      gt::text("("), gt::text(ty), gt::text(", "), gt::text(ty),
+      gt::text(")"),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1734,11 +2137,14 @@ struct create_rule_stmt : prod {
   create_rule_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    string rule = s->stmt_uid("sqlsmith_rule");
-    ostringstream out;
-    out << "create rule " << rule << " as on insert to " << tab->ident()
-        << " do instead nothing";
-    text = out.str();
+    string rule = gt::identifier("sqlsmith_rule");
+    text = gt::render(gt::seq({
+      gt::text("create rule "), gt::text(rule), gt::text(" as on "),
+      gt::choice({ gt::text("insert"), gt::text("update"),
+                   gt::text("delete") }),
+      gt::text(" to "), gt::text(tab->ident()), gt::text(" do "),
+      gt::choice({ gt::text("instead nothing"), gt::text("nothing") }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1748,14 +2154,62 @@ struct alter_policy_stmt : prod {
   alter_policy_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    string pol = s->stmt_uid("sqlsmith_pol_alt");
-    ostringstream out;
-    out << "create policy " << pol << " on " << tab->ident()
-        << " for select to public using (true);"
-        << " alter policy " << pol << " on " << tab->ident()
-        << " to public using (true);"
-        << " drop policy " << pol << " on " << tab->ident();
-    text = out.str();
+    string pol = gt::identifier("sqlsmith_pol_alt");
+    string ident = tab->ident();
+    int role = d6() % 5;
+    string role_sql;
+    if (role == 0) role_sql = "all";
+    else if (role == 1) role_sql = "select";
+    else if (role == 2) role_sql = "insert";
+    else if (role == 3) role_sql = "update";
+    else role_sql = "delete";
+    string cond0 = gt::render(gt::choice({
+      gt::text("true"), gt::text("false"),
+      gt::text("1 = 1"), gt::text("1 <> 1"),
+    }));
+    string cond1 = gt::render(gt::choice({
+      gt::text("true"), gt::text("false"),
+      gt::text("1 = 1"), gt::text("1 <> 1"),
+    }));
+    string role_target = gt::render(gt::choice({
+      gt::text("public"), gt::text("current_user"), gt::text("session_user"),
+    }));
+    vector<gt::node_ptr> parts = {
+      gt::text("create policy "), gt::text(pol), gt::text(" on "),
+      gt::text(ident), gt::text(" for "), gt::text(role_sql),
+      gt::text(" to "), gt::text(role_target),
+    };
+    if (role == 2) {
+      parts.push_back(gt::text(" with check ("));
+      parts.push_back(gt::text(cond0));
+      parts.push_back(gt::text(")"));
+    } else if (role == 1 || role == 4) {
+      parts.push_back(gt::text(" using ("));
+      parts.push_back(gt::text(cond0));
+      parts.push_back(gt::text(")"));
+    } else {
+      parts.push_back(gt::text(" using ("));
+      parts.push_back(gt::text(cond0));
+      parts.push_back(gt::text(") with check ("));
+      parts.push_back(gt::text(cond1));
+      parts.push_back(gt::text(")"));
+    }
+    parts.push_back(gt::text("; alter policy "));
+    parts.push_back(gt::text(pol));
+    parts.push_back(gt::text(" on "));
+    parts.push_back(gt::text(ident));
+    parts.push_back(gt::text(" to "));
+    parts.push_back(gt::text(role_target));
+    if (role == 2) {
+      parts.push_back(gt::text(" with check (true)"));
+    } else {
+      parts.push_back(gt::text(" using (true)"));
+    }
+    parts.push_back(gt::text("; drop policy "));
+    parts.push_back(gt::text(pol));
+    parts.push_back(gt::text(" on "));
+    parts.push_back(gt::text(ident));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1773,16 +2227,26 @@ struct alter_statistics_stmt : prod {
     if (candidates.empty())
       fail("no table with two columns for ALTER STATISTICS");
     table *tab = random_pick(candidates);
-    string st = s->stmt_uid("sqlsmith_stats_alt");
-    ostringstream out;
-    out << "create statistics " << st << " (ndistinct) on "
-        << s->schema->generator->render_column_name(tab->columns()[0].name)
-        << ", "
-        << s->schema->generator->render_column_name(tab->columns()[1].name)
-        << " from " << tab->ident()
-        << "; alter statistics " << st << " set statistics 50"
-        << "; drop statistics " << st;
-    text = out.str();
+    int ncol = static_cast<int>(tab->columns().size());
+    int c0 = d6() % ncol;
+    int c1 = (c0 + 1 + (d6() % (ncol - 1))) % ncol;
+    string st = gt::identifier("sqlsmith_stats_alt");
+    string c0name = s->schema->generator->render_column_name(
+        tab->columns()[c0].name);
+    string c1name = s->schema->generator->render_column_name(
+        tab->columns()[c1].name);
+    text = gt::render(gt::seq({
+      gt::text("create statistics "), gt::text(st), gt::text(" ("),
+      gt::choice({ gt::text("ndistinct"), gt::text("dependencies"),
+                   gt::text("mcv"),
+                   gt::text("ndistinct, dependencies") }),
+      gt::text(") on "), gt::text(c0name), gt::text(", "),
+      gt::text(c1name), gt::text(" from "), gt::text(tab->ident()),
+      gt::text("; alter statistics "), gt::text(st),
+      gt::text(" set statistics "),
+      gt::text(std::to_string(gt::random_int(1, 1000))),
+      gt::text("; drop statistics "), gt::text(st),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1791,11 +2255,15 @@ struct alter_owner_stmt : prod {
   string text;
   alter_owner_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string obj = s->stmt_uid("sqlsmith_owner");
-    ostringstream out;
-    out << "create table " << obj << " (c integer);"
-        << " alter table " << obj << " owner to current_user";
-    text = out.str();
+    string obj = gt::identifier("sqlsmith_owner");
+    text = gt::render(gt::seq({
+      gt::text("create table "), gt::text(obj), gt::text(" ("),
+      gt::text(gt::identifier("c")), gt::text(" "),
+      gt::choice({ gt::text("integer"), gt::text("text"),
+                   gt::text("bigint"), gt::text("boolean") }),
+      gt::text("); alter table "), gt::text(obj), gt::text(" owner to "),
+      gt::choice({ gt::text("current_user"), gt::text("session_user") }),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1804,13 +2272,20 @@ struct alter_object_schema_stmt : prod {
   string text;
   alter_object_schema_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string s1 = s->stmt_uid("sqlsmith_ns1");
-    string s2 = s->stmt_uid("sqlsmith_ns2");
-    ostringstream out;
-    out << "create schema " << s1 << "; create schema " << s2
-        << "; create table " << s1 << ".t(c integer)"
-        << "; alter table " << s1 << ".t set schema " << s2;
-    text = out.str();
+    string s1 = gt::identifier("sqlsmith_ns1");
+    string s2 = gt::identifier("sqlsmith_ns2");
+    string tbl = gt::identifier("sqlsmith_nst");
+    text = gt::render(gt::seq({
+      gt::text("create schema "), gt::text(s1),
+      gt::text("; create schema "), gt::text(s2),
+      gt::text("; create table "), gt::text(s1), gt::text("."),
+      gt::text(tbl), gt::text(" ("), gt::text(gt::identifier("c")),
+      gt::text(" "),
+      gt::choice({ gt::text("integer"), gt::text("text"),
+                   gt::text("bigint") }),
+      gt::text("); alter table "), gt::text(s1), gt::text("."),
+      gt::text(tbl), gt::text(" set schema "), gt::text(s2),
+    }));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1819,27 +2294,313 @@ struct alter_default_privileges_stmt : prod {
   string text;
   alter_default_privileges_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    if (d6() > 2)
-      text = "alter default privileges in schema public "
-             "grant select on tables to public";
-    else
-      text = "alter default privileges in schema public "
-             "revoke select on tables from public";
+    bool grant = (d6() > 2);
+    int obj_kind = d6() % 5;
+    bool use_in_schema = (obj_kind != 4);
+    vector<gt::node_ptr> privs;
+    string obj;
+    switch (obj_kind) {
+    case 0:
+      obj = "tables";
+      privs = { gt::text("select"), gt::text("insert"), gt::text("update"),
+                gt::text("delete"), gt::text("truncate"), gt::text("references"),
+                gt::text("trigger"), gt::text("all privileges"),
+                gt::text("select, insert") };
+      break;
+    case 1:
+      obj = "sequences";
+      privs = { gt::text("usage"), gt::text("select"), gt::text("update"),
+                gt::text("all privileges") };
+      break;
+    case 2:
+      obj = "functions";
+      privs = { gt::text("execute"), gt::text("all privileges") };
+      break;
+    case 3:
+      obj = "types";
+      privs = { gt::text("usage"), gt::text("all privileges") };
+      break;
+    default:
+      obj = "schemas";
+      privs = { gt::text("create"), gt::text("usage"),
+                gt::text("all privileges") };
+      break;
+    }
+    vector<gt::node_ptr> parts = {
+      gt::text("alter default privileges "),
+    };
+    if (use_in_schema)
+      parts.push_back(gt::text("in schema public "));
+    parts.push_back(gt::text(grant ? "grant " : "revoke "));
+    parts.push_back(gt::choice(std::move(privs)));
+    parts.push_back(gt::text(" on "));
+    parts.push_back(gt::text(obj));
+    parts.push_back(gt::text(grant ? " to " : " from "));
+    string target = gt::render(gt::choice({
+      gt::text("public"), gt::text("current_user"),
+      gt::text("session_user"),
+    }));
+    parts.push_back(gt::text(target));
+    if (grant && target != "public" && gt::probability(25))
+      parts.push_back(gt::text(" with grant option"));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
 
-struct text_stmt : prod {
+struct grammar_stmt : prod {
+  gt::node_ptr tree;
   string text;
-  text_stmt(prod *p, struct scope *s, const string &t) : prod(p), text(t) {
+  grammar_stmt(prod *p, struct scope *s, gt::node_ptr root)
+    : prod(p), tree(std::move(root)) {
     scope = s;
+    text = gt::render(tree);
   }
   virtual void out(ostream &out) { out << text; }
 };
 
-shared_ptr<prod> make_text_stmt(struct scope *s, const string &text)
+shared_ptr<prod> make_grammar_stmt(struct scope *s, gt::node_ptr tree)
 {
-  return make_shared<text_stmt>((prod *)0, s, text);
+  return make_shared<grammar_stmt>((prod *)0, s, std::move(tree));
+}
+
+struct random_type_desc {
+  string sql;
+  vector<string> defaults;
+};
+
+random_type_desc pick_simple_type()
+{
+  static const vector<random_type_desc> types = {
+    { "integer", { "0", "1", "-7", "2147483647" } },
+    { "bigint", { "0", "42", "-9223372036854775808" } },
+    { "text", { "''", "'alpha'", "'x y'" } },
+    { "varchar(32)", { "''", "'beta'" } },
+    { "numeric(8,2)", { "0", "12.50", "-3.25" } },
+    { "boolean", { "true", "false" } },
+    { "date", { "'2024-01-01'", "'2030-12-31'" } },
+    { "timestamp", { "'2024-01-01 12:34:56'", "'2030-06-15 00:00:00'" } },
+    { "bytea", { "'\\x00'" } },
+    { "double precision", { "0.0", "1.5", "-2.25" } },
+  };
+  return types[gt::random_int(0, (int)types.size() - 1)];
+}
+
+// Build a randomized column list production.  Each column is an independent
+// grammar subtree with a fresh identifier, randomized type, constraints and
+// default value chosen from values valid for that type.
+vector<gt::node_ptr> random_column_defs(int min_cols, int max_cols,
+                                        vector<string> *column_names = nullptr)
+{
+  int count = gt::random_int(min_cols, max_cols);
+  vector<gt::node_ptr> columns;
+  for (int i = 0; i < count; ++i) {
+    string cname = gt::identifier("c" + to_string(i), 55);
+    if (column_names)
+      column_names->push_back(cname);
+    random_type_desc td = pick_simple_type();
+    string defval = td.defaults[gt::random_int(0, (int)td.defaults.size() - 1)];
+    gt::node_ptr constraints = gt::seq({
+      gt::optional(gt::choice({ gt::text(" not null"), gt::text(" null") }), 55),
+      gt::optional(gt::seq({ gt::text(" default "), gt::text(defval) }), 65),
+    });
+    columns.push_back(gt::seq({
+      gt::text(cname), gt::text(" "), gt::text(td.sql), constraints,
+    }));
+  }
+  return columns;
+}
+
+gt::node_ptr comma_join(vector<gt::node_ptr> items)
+{
+  vector<gt::node_ptr> parts;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i)
+      parts.push_back(gt::text(", "));
+    parts.push_back(items[i]);
+  }
+  return gt::seq(std::move(parts));
+}
+
+gt::node_ptr space_join(vector<gt::node_ptr> items)
+{
+  vector<gt::node_ptr> parts;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i)
+      parts.push_back(gt::text(" "));
+    parts.push_back(items[i]);
+  }
+  return gt::seq(std::move(parts));
+}
+
+gt::node_ptr random_table_definition(const string &table_name,
+                                     int min_cols = 1, int max_cols = 4,
+                                     vector<string> *column_names = nullptr)
+{
+  vector<string> local_names;
+  auto cols = random_column_defs(min_cols, max_cols,
+                                 column_names ? column_names : &local_names);
+  const string &first_col = column_names ? column_names->front()
+                                         : local_names.front();
+  auto cols_node = comma_join(std::move(cols));
+  gt::node_ptr table_constraint = gt::seq({});
+  if (gt::probability(55)) {
+    table_constraint = gt::seq({
+      gt::text(", "),
+      gt::choice({
+        gt::seq({ gt::text("primary key ("), gt::text(first_col), gt::text(")") }),
+        gt::seq({ gt::text("unique ("), gt::text(first_col), gt::text(")") }),
+      }),
+    });
+  }
+  return gt::seq({
+    gt::text("create table "), gt::text(table_name), gt::text(" ("),
+    cols_node, table_constraint, gt::text(")"),
+  });
+}
+
+// Build a role option list production using distinct option categories so
+// contradictory alternatives (e.g. SUPERUSER NOSUPERUSER) are never combined.
+gt::node_ptr random_role_option_tail(int min_options, int max_options,
+                                     bool include_login = true)
+{
+  vector<gt::node_ptr> categories;
+  categories.push_back(gt::choice({
+    gt::text("superuser"), gt::text("nosuperuser") }));
+  categories.push_back(gt::choice({
+    gt::text("createdb"), gt::text("nocreatedb") }));
+  categories.push_back(gt::choice({
+    gt::text("createrole"), gt::text("nocreaterole") }));
+  categories.push_back(gt::choice({
+    gt::text("inherit"), gt::text("noinherit") }));
+  if (include_login)
+    categories.push_back(gt::choice({
+      gt::text("login"), gt::text("nologin") }));
+  categories.push_back(gt::choice({
+    gt::text("replication"), gt::text("noreplication") }));
+  categories.push_back(gt::choice({
+    gt::text("bypassrls"), gt::text("nobypassrls") }));
+  categories.push_back(gt::seq({
+    gt::text("connection limit "),
+    gt::choice({
+      gt::text("-1"), gt::text("0"), gt::text("1"), gt::text("5"),
+      gt::text("10"), gt::text("32"),
+    }),
+  }));
+  categories.push_back(gt::seq({
+    gt::text("valid until "),
+    gt::choice({
+      gt::text("'infinity'"),
+      gt::text("'2030-01-01'"),
+      gt::text("'2035-06-15 12:00:00+00'"),
+    }),
+  }));
+  categories.push_back(gt::seq({
+    gt::text("password "), gt::text(gt::quoted_text(4, 12, false)),
+  }));
+
+  // Fisher-Yates on production categories, then take a random prefix length.
+  for (size_t i = categories.size(); i > 1; --i) {
+    size_t j = (size_t)gt::random_int(0, (int)i - 1);
+    swap(categories[i - 1], categories[j]);
+  }
+  int count = gt::random_int(min_options,
+                             min(max_options, (int)categories.size()));
+  if (count == 0)
+    return gt::seq({});
+  vector<gt::node_ptr> selected(categories.begin(), categories.begin() + count);
+  return gt::seq({
+    gt::text(" "),
+    gt::optional(gt::text("with "), 50),
+    space_join(std::move(selected)),
+  });
+}
+
+string random_sql_string(bool allow_empty = false)
+{
+  return gt::quoted_text(allow_empty ? 0 : 1, 12, allow_empty);
+}
+
+string random_user_mapping_target()
+{
+  static const char *targets[] = {
+    "current_user", "session_user", "public", "user",
+  };
+  return targets[gt::random_int(0, 3)];
+}
+
+vector<gt::node_ptr> random_foreign_table_columns(int min_cols, int max_cols)
+{
+  int count = gt::random_int(min_cols, max_cols);
+  vector<gt::node_ptr> columns;
+  for (int i = 0; i < count; ++i) {
+    string cname = gt::identifier("c" + to_string(i), 55);
+    random_type_desc td = pick_simple_type();
+    gt::node_ptr col = gt::seq({
+      gt::text(cname), gt::text(" "), gt::text(td.sql),
+      gt::optional(gt::seq({
+        gt::text(" options ("),
+        gt::text(gt::identifier("colopt", 30)), gt::text(" "),
+        gt::text(random_sql_string()), gt::text(")"),
+      }), 45),
+    });
+    columns.push_back(col);
+  }
+  return columns;
+}
+
+gt::node_ptr random_fdw_options(int min_options, int max_options,
+                                const string &prefix = "opt")
+{
+  int count = gt::random_int(min_options, max_options);
+  vector<gt::node_ptr> opts;
+  for (int i = 0; i < count; ++i) {
+    string name = gt::identifier(prefix + to_string(i), 40);
+    opts.push_back(gt::seq({
+      gt::text(name), gt::text(" "), gt::text(random_sql_string()),
+    }));
+  }
+  return comma_join(std::move(opts));
+}
+
+string random_conversion_pair_clause()
+{
+  struct conv_info {
+    const char *src;
+    const char *dst;
+    const char *proc;
+  };
+  static const vector<conv_info> conversions = {
+    { "EUC_CN", "UTF8", "euc_cn_to_utf8" },
+    { "EUC_JP", "UTF8", "euc_jp_to_utf8" },
+    { "EUC_KR", "UTF8", "euc_kr_to_utf8" },
+    { "GBK", "UTF8", "gbk_to_utf8" },
+    { "BIG5", "UTF8", "big5_to_utf8" },
+    { "LATIN1", "UTF8", "iso8859_1_to_utf8" },
+    { "KOI8R", "UTF8", "koi8r_to_utf8" },
+    { "EUC_CN", "MULE_INTERNAL", "euc_cn_to_mic" },
+    { "GB18030", "UTF8", "gb18030_to_utf8" },
+    { "JOHAB", "UTF8", "johab_to_utf8" },
+  };
+  const auto &c = conversions[gt::random_int(0, (int)conversions.size() - 1)];
+  return string(" for '") + c.src + "' to '" + c.dst +
+         "' from pg_catalog." + c.proc;
+}
+
+gt::node_ptr random_subscription_options(bool for_create)
+{
+  vector<gt::node_ptr> opts;
+  if (for_create) {
+    opts.push_back(gt::text("connect = false"));
+    opts.push_back(gt::text("create_slot = false"));
+    opts.push_back(gt::text("enabled = false"));
+    opts.push_back(gt::text("slot_name = NONE"));
+  }
+  if (gt::probability(55))
+    opts.push_back(gt::text("copy_data = false"));
+  if (gt::probability(50))
+    opts.push_back(gt::text("synchronous_commit = off"));
+  return comma_join(std::move(opts));
 }
 
 /* ------------------------------------------------------------------ */
@@ -2179,612 +2940,1451 @@ const vector<statement_family> &base_family_table()
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_default_privileges_stmt>((prod *)0, s); } },
     { "create_role", "CreateRoleStmt",
-      "CREATE ROLE ... NOLOGIN (transactional, rolled back)",
+      "CREATE ROLE with randomized attributes (transactional, rolled back)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_role");
-        return make_text_stmt(s, "create role " + r + " nologin");
+        string r = gt::identifier("sqlsmith_role");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create role "), gt::text(r),
+          random_role_option_tail(0, 3, true),
+        }));
       } },
     { "create_user", "CreateUserStmt",
-      "CREATE USER (transactional, rolled back)",
+      "CREATE USER with randomized attribute production (transactional, rolled back)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_user");
-        return make_text_stmt(s, "create user " + r);
+        string r = gt::identifier("sqlsmith_user");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create user "), gt::text(r),
+          random_role_option_tail(0, 2, true),
+        }));
       } },
     { "create_group", "CreateGroupStmt",
-      "CREATE GROUP (transactional, rolled back)",
+      "CREATE GROUP with randomized role attributes (transactional, rolled back)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_grp");
-        return make_text_stmt(s, "create group " + r);
+        string g = gt::identifier("sqlsmith_grp");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create group "), gt::text(g),
+          random_role_option_tail(0, 2, false),
+        }));
       } },
     { "alter_role", "AlterRoleStmt",
-      "CREATE ROLE + ALTER ROLE ... CONNECTION LIMIT",
+      "CREATE ROLE + ALTER ROLE with randomized option sequence",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_role_alt");
-        return make_text_stmt(s, "create role " + r +
-                              "; alter role " + r + " connection limit 5");
+        string r = gt::identifier("sqlsmith_role_alt");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create role "), gt::text(r),
+          random_role_option_tail(0, 2, true),
+          gt::text("; alter role "), gt::text(r),
+          random_role_option_tail(1, 3, true),
+        }));
       } },
     { "alter_role_set", "AlterRoleSetStmt",
-      "CREATE ROLE + ALTER ROLE ... SET statement_timeout",
+      "CREATE ROLE + ALTER ROLE SET/RESET random configuration parameter",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_role_set");
-        return make_text_stmt(s, "create role " + r +
-                              "; alter role " + r +
-                              " set statement_timeout to 1000");
+        string r = gt::identifier("sqlsmith_role_set");
+        vector<gt::node_ptr> settings = {
+          gt::seq({ gt::text("set statement_timeout to "),
+                    gt::choice({ gt::text("0"), gt::text("100"),
+                                          gt::text("1000"), gt::text("5000") }) }),
+          gt::seq({ gt::text("set work_mem to "),
+                    gt::choice({ gt::text("'1MB'"), gt::text("'4MB'"),
+                                          gt::text("'16MB'") }) }),
+          gt::seq({ gt::text("set search_path to "),
+                    gt::choice({ gt::text("public"),
+                                          gt::text("pg_catalog, public") }) }),
+          gt::seq({ gt::text("set lock_timeout = "),
+                    gt::choice({ gt::text("0"), gt::text("1000") }) }),
+          gt::seq({ gt::text("reset statement_timeout") }),
+          gt::seq({ gt::text("reset search_path") }),
+        };
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create role "), gt::text(r),
+          random_role_option_tail(0, 2, true),
+          gt::text("; alter role "), gt::text(r), gt::text(" "),
+          gt::choice(settings),
+        }));
       } },
     { "alter_group", "AlterGroupStmt",
-      "CREATE ROLE/GROUP + ALTER GROUP ... ADD USER",
+      "CREATE ROLE/GROUP + ALTER GROUP ADD/DROP USER with random membership",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_member");
-        string g = s->stmt_uid("sqlsmith_group");
-        return make_text_stmt(s, "create role " + r + "; create group " + g +
-                              "; alter group " + g + " add user " + r);
+        string r1 = gt::identifier("sqlsmith_member");
+        string r2 = gt::identifier("sqlsmith_member2");
+        string g = gt::identifier("sqlsmith_group");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create role "), gt::text(r1),
+          random_role_option_tail(0, 2, true),
+          gt::text("; create role "), gt::text(r2),
+          random_role_option_tail(0, 1, true),
+          gt::text("; create group "), gt::text(g),
+          random_role_option_tail(0, 1, false),
+          gt::text("; alter group "), gt::text(g),
+          gt::choice({
+            gt::seq({ gt::text(" add user "), gt::text(r1) }),
+            gt::seq({ gt::text(" add user "), gt::text(r1), gt::text(", "),
+                      gt::text(r2) }),
+            gt::seq({ gt::text(" add user "), gt::text(r2) }),
+          }),
+          gt::optional(gt::seq({
+            gt::text("; alter group "), gt::text(g),
+            gt::choice({
+              gt::seq({ gt::text(" drop user "), gt::text(r1) }),
+              gt::seq({ gt::text(" add user "), gt::text(r2) }),
+            }),
+          }), 60),
+        }));
       } },
     { "drop_role", "DropRoleStmt",
-      "CREATE ROLE + DROP ROLE",
+      "CREATE ROLE list + DROP ROLE list with random role count and options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_role_drop");
-        return make_text_stmt(s, "create role " + r + "; drop role " + r);
+        int count = gt::random_int(1, 3);
+        vector<gt::node_ptr> creates;
+        vector<gt::node_ptr> drops;
+        for (int i = 0; i < count; ++i) {
+          string r = gt::identifier("sqlsmith_role_drop" + to_string(i));
+          if (i)
+            creates.push_back(gt::text("; "));
+          creates.push_back(gt::seq({
+            gt::text("create role "), gt::text(r),
+            random_role_option_tail(0, 2, true),
+          }));
+          drops.push_back(gt::text(r));
+        }
+        return make_grammar_stmt(s, gt::seq({
+          gt::seq(std::move(creates)),
+          gt::text("; drop role "),
+          gt::optional(gt::text("if exists "), 35),
+          comma_join(std::move(drops)),
+        }));
       } },
     { "grant_role", "GrantRoleStmt",
-      "CREATE ROLE x2 + GRANT role TO role [WITH ADMIN OPTION]",
+      "CREATE ROLE list + GRANT random role list TO role [WITH ADMIN OPTION]",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r1 = s->stmt_uid("sqlsmith_grantor");
-        string r2 = s->stmt_uid("sqlsmith_grantee");
-        string sql = "create role " + r1 + "; create role " + r2 +
-                     "; grant " + r1 + " to " + r2;
-        if (d6() > 3)
-          sql += " with admin option";
-        return make_text_stmt(s, sql);
+        int count = gt::random_int(3, 4);
+        vector<string> roles;
+        vector<gt::node_ptr> creates;
+        for (int i = 0; i < count; ++i) {
+          roles.push_back(gt::identifier("sqlsmith_grant" + to_string(i)));
+          if (i)
+            creates.push_back(gt::text("; "));
+          creates.push_back(gt::seq({
+            gt::text("create role "), gt::text(roles.back()),
+            random_role_option_tail(0, 1, true),
+          }));
+        }
+        int grant_count = gt::random_int(1, count - 1);
+        vector<gt::node_ptr> granted;
+        for (int i = 0; i < grant_count; ++i)
+          granted.push_back(gt::text(roles[i]));
+        return make_grammar_stmt(s, gt::seq({
+          gt::seq(std::move(creates)),
+          gt::text("; grant "), comma_join(std::move(granted)),
+          gt::text(" to "), gt::text(roles[count - 1]),
+          gt::optional(gt::text(" with admin option"), 55),
+        }));
       } },
     { "revoke_role", "RevokeRoleStmt",
-      "CREATE ROLE x2 + GRANT role + REVOKE role FROM role",
+      "CREATE ROLE list + GRANT role + REVOKE with randomized grant options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r1 = s->stmt_uid("sqlsmith_revoker");
-        string r2 = s->stmt_uid("sqlsmith_revokee");
-        return make_text_stmt(s, "create role " + r1 + "; create role " + r2 +
-                              "; grant " + r1 + " to " + r2 +
-                              "; revoke " + r1 + " from " + r2);
+        string r1 = gt::identifier("sqlsmith_revoker");
+        string r2 = gt::identifier("sqlsmith_revokee");
+        string r3 = gt::identifier("sqlsmith_revoker2");
+        bool admin = gt::probability(45);
+        gt::node_ptr grant = gt::seq({
+          gt::text("; grant "), gt::text(r1),
+          gt::optional(gt::seq({ gt::text(", "), gt::text(r3) }), 50),
+          gt::text(" to "), gt::text(r2),
+          gt::optional(gt::text(" with admin option"), admin ? 100 : 55),
+        });
+        gt::node_ptr revoke = gt::seq({
+          gt::text("; revoke "),
+          gt::optional(gt::text("admin option for "), admin ? 100 : 0),
+          gt::text(r1), gt::optional(gt::seq({ gt::text(", "),
+                                              gt::text(r3) }), 40),
+          gt::text(" from "), gt::text(r2),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 60),
+        });
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create role "), gt::text(r1),
+          random_role_option_tail(0, 1, true),
+          gt::text("; create role "), gt::text(r2),
+          random_role_option_tail(0, 1, true),
+          gt::text("; create role "), gt::text(r3),
+          random_role_option_tail(0, 1, true),
+          grant, revoke,
+        }));
       } },
     { "reassign_owned", "ReassignOwnedStmt",
-      "CREATE ROLE + table owner + REASSIGN OWNED BY role TO CURRENT_USER",
+      "CREATE ROLE + random tables owned by role + REASSIGN OWNED BY role TO role",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_owned_role");
-        string t = s->stmt_uid("sqlsmith_owned_tbl");
-        return make_text_stmt(s, "create role " + r + "; create table " + t +
-                              " (a integer); alter table " + t + " owner to " +
-                              r + "; reassign owned by " + r +
-                              " to current_user");
+        string r = gt::identifier("sqlsmith_owned_role");
+        int tables = gt::random_int(1, 2);
+        vector<gt::node_ptr> parts;
+        parts.push_back(gt::text("create role "));
+        parts.push_back(gt::text(r));
+        parts.push_back(random_role_option_tail(0, 2, true));
+        for (int i = 0; i < tables; ++i) {
+          string t = gt::identifier("sqlsmith_owned_tbl" + to_string(i));
+          parts.push_back(gt::text("; "));
+          parts.push_back(random_table_definition("public." + t, 1, 4));
+          parts.push_back(gt::text("; alter table public."));
+          parts.push_back(gt::text(t));
+          parts.push_back(gt::text(" owner to "));
+          parts.push_back(gt::text(r));
+        }
+        parts.push_back(gt::text("; reassign owned by "));
+        parts.push_back(gt::text(r));
+        parts.push_back(gt::text(" to "));
+        parts.push_back(gt::choice({ gt::text("current_user"),
+                                     gt::text("session_user"),
+                                     gt::text("current_role") }));
+        return make_grammar_stmt(s, gt::seq(std::move(parts)));
       } },
     { "alter_collation", "AlterCollationStmt",
-      "CREATE COLLATION + ALTER COLLATION ... REFRESH VERSION",
+      "CREATE COLLATION + ALTER COLLATION REFRESH VERSION with random locale",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string c = s->stmt_uid("sqlsmith_coll");
-        return make_text_stmt(s, "create collation " + c +
-                              " (provider = libc, locale = 'C')"
-                              "; alter collation " + c + " refresh version");
+        string c = gt::identifier("sqlsmith_coll");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create collation "),
+          gt::optional(gt::text("if not exists "), 35),
+          gt::text(c), gt::text(" (provider = "),
+          gt::choice({ gt::text("libc"), gt::text("libc") }),
+          gt::text(", locale = "),
+          gt::choice({ gt::text("'C'"), gt::text("'POSIX'") }),
+          gt::text("); alter collation "), gt::text(c),
+          gt::text(" refresh version"),
+        }));
       } },
     { "create_cast", "CreateCastStmt",
-      "CREATE DOMAIN x2 + CREATE CAST ... WITH INOUT [AS ASSIGNMENT|IMPLICIT]",
+      "CREATE DOMAIN pair + CREATE CAST with INOUT and random cast context",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string d1 = s->stmt_uid("sqlsmith_cast_src");
-        string d2 = s->stmt_uid("sqlsmith_cast_dst");
-        string sql = "create domain " + d1 + " as text; create domain " + d2 +
-                     " as text; create cast (" + d1 + " as " + d2 +
-                     ") with inout";
-        switch (d6() % 3) {
-        case 1: sql += " as assignment"; break;
-        case 2: sql += " as implicit"; break;
-        default: break;
-        }
-        return make_text_stmt(s, sql);
+        string d1 = gt::identifier("sqlsmith_cast_src");
+        string d2 = gt::identifier("sqlsmith_cast_dst");
+        random_type_desc t1 = pick_simple_type();
+        random_type_desc t2 = pick_simple_type();
+        gt::node_ptr context = gt::choice({
+          gt::text(""), gt::text(" as assignment"), gt::text(" as implicit"),
+        });
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create domain "), gt::text(d1), gt::text(" as "),
+          gt::text(t1.sql), gt::text("; create domain "), gt::text(d2),
+          gt::text(" as "), gt::text(t2.sql),
+          gt::text("; create cast ("), gt::text(d1), gt::text(" as "),
+          gt::text(d2), gt::text(") with inout"), context,
+        }));
       } },
     { "drop_cast", "DropCastStmt",
-      "CREATE DOMAIN x2 + CREATE CAST + DROP CAST",
+      "CREATE DOMAIN pair + CREATE CAST + DROP CAST with random options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string d1 = s->stmt_uid("sqlsmith_dropcast_src");
-        string d2 = s->stmt_uid("sqlsmith_dropcast_dst");
-        return make_text_stmt(s, "create domain " + d1 +
-                              " as text; create domain " + d2 +
-                              " as text; create cast (" + d1 + " as " + d2 +
-                              ") with inout; drop cast (" + d1 + " as " + d2 +
-                              ")");
+        string d1 = gt::identifier("sqlsmith_dropcast_src");
+        string d2 = gt::identifier("sqlsmith_dropcast_dst");
+        random_type_desc t1 = pick_simple_type();
+        random_type_desc t2 = pick_simple_type();
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create domain "), gt::text(d1), gt::text(" as "),
+          gt::text(t1.sql), gt::text("; create domain "), gt::text(d2),
+          gt::text(" as "), gt::text(t2.sql),
+          gt::text("; create cast ("), gt::text(d1), gt::text(" as "),
+          gt::text(d2), gt::text(") with inout"),
+          gt::choice({ gt::text(""), gt::text(" as assignment"),
+                       gt::text(" as implicit") }),
+          gt::text("; drop cast "),
+          gt::optional(gt::text("if exists "), 35),
+          gt::text("("), gt::text(d1), gt::text(" as "), gt::text(d2),
+          gt::text(")"),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 55),
+        }));
       } },
     { "create_opfamily", "CreateOpFamilyStmt",
-      "CREATE OPERATOR FAMILY ... USING btree",
+      "CREATE OPERATOR FAMILY using randomized access method",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_opfam");
-        return make_text_stmt(s, "create operator family " + f + " using btree");
+        string f = gt::identifier("sqlsmith_opfam");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create operator family "), gt::text(f),
+          gt::text(" using "),
+          gt::choice({ gt::text("btree"), gt::text("hash"),
+                       gt::text("gist"), gt::text("gin"),
+                       gt::text("spgist"), gt::text("brin") }),
+        }));
       } },
     { "alter_opfamily", "AlterOpFamilyStmt",
-      "CREATE OPERATOR FAMILY + ALTER ... ADD/DROP OPERATOR",
+      "CREATE OPERATOR FAMILY + ALTER ... ADD/DROP random operator items",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_opfam_alt");
-        string sql = "create operator family " + f +
-                     " using btree; alter operator family " + f +
-                     " using btree add operator 1 < (text, text)";
-        if (d6() > 3)
-          sql += "; alter operator family " + f +
-                 " using btree drop operator 1 (text, text)";
-        return make_text_stmt(s, sql);
+        string f = gt::identifier("sqlsmith_opfam_alt");
+        struct op_item { const char *strategy; const char *op; };
+        static const vector<op_item> items = {
+          { "1", "<" }, { "2", "<=" }, { "3", "=" }, { "4", ">=" }, { "5", ">" },
+        };
+        auto chosen = items[gt::random_int(0, (int)items.size() - 1)];
+        auto other = items[gt::random_int(0, (int)items.size() - 1)];
+        while (string(other.strategy) == chosen.strategy)
+          other = items[gt::random_int(0, (int)items.size() - 1)];
+        string add1 = string("add operator ") + chosen.strategy + " " +
+                      chosen.op + " (text, text)";
+        string add2 = string("operator ") + other.strategy + " " +
+                      other.op + " (text, text)";
+        string drop1 = string("drop operator ") + chosen.strategy +
+                       " (text, text)";
+        gt::node_ptr second_add = gt::seq({
+          gt::text(", "), gt::text(add2),
+        });
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create operator family "), gt::text(f),
+          gt::text(" using btree; alter operator family "), gt::text(f),
+          gt::text(" using btree "), gt::text(add1),
+          gt::optional(second_add, 45),
+          gt::optional(gt::seq({
+            gt::text("; alter operator family "), gt::text(f),
+            gt::text(" using btree "), gt::text(drop1),
+          }), 55),
+        }));
       } },
     { "drop_opfamily", "DropOpFamilyStmt",
-      "CREATE OPERATOR FAMILY + DROP OPERATOR FAMILY",
+      "CREATE OPERATOR FAMILY using random method + DROP OPERATOR FAMILY",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_opfam_drop");
-        return make_text_stmt(s, "create operator family " + f +
-                              " using btree; drop operator family " + f +
-                              " using btree");
+        string f = gt::identifier("sqlsmith_opfam_drop");
+        // Pick the method once at tree construction so create/drop agree.
+        static const char *methods[] = {
+          "btree", "hash", "gist", "gin", "spgist", "brin" };
+        string method = methods[gt::random_int(0, 5)];
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create operator family "), gt::text(f),
+          gt::text(" using "), gt::text(method),
+          gt::text("; drop operator family "), gt::text(f),
+          gt::text(" using "), gt::text(method),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 45),
+        }));
       } },
     { "create_opclass", "CreateOpClassStmt",
-      "CREATE OPERATOR CLASS FOR TYPE text USING btree (operator/function)",
+      "CREATE OPERATOR CLASS with random extra operator strategy items",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string c = s->stmt_uid("sqlsmith_opcls");
-        return make_text_stmt(s, "create operator class " + c +
-                              " for type text using btree as operator 1 <, "
-                              "function 1 bttextcmp(text, text)");
+        string c = gt::identifier("sqlsmith_opcls");
+        vector<gt::node_ptr> optional_items;
+        static const char *extras[] = {
+          "operator 2 <= (text, text)", "operator 3 = (text, text)",
+          "operator 4 >= (text, text)", "operator 5 > (text, text)",
+        };
+        for (int i = 0; i < 4; ++i) {
+          if (gt::probability(35))
+            optional_items.push_back(gt::seq({
+              gt::text(", "), gt::text(extras[i]),
+            }));
+        }
+        vector<gt::node_ptr> parts = {
+          gt::text("create operator class "), gt::text(c),
+          gt::text(" for type text using btree as operator 1 < (text, text), "
+                   "function 1 bttextcmp(text, text)"),
+        };
+        if (!optional_items.empty())
+          parts.push_back(gt::seq(std::move(optional_items)));
+        return make_grammar_stmt(s, gt::seq(std::move(parts)));
       } },
     { "drop_opclass", "DropOpClassStmt",
-      "CREATE OPERATOR CLASS + DROP OPERATOR CLASS",
+      "CREATE OPERATOR CLASS + DROP OPERATOR CLASS with random operators/options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string c = s->stmt_uid("sqlsmith_opcls_drop");
-        string sql = "create operator class " + c +
-                     " for type text using btree as operator 1 <, "
-                     "function 1 bttextcmp(text, text); drop operator class " +
-                     c + " using btree";
-        return make_text_stmt(s, sql);
+        string c = gt::identifier("sqlsmith_opcls_drop");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create operator class "), gt::text(c),
+          gt::text(" for type text using btree as operator 1 < (text, text), "),
+          gt::optional(gt::text("operator 2 <= (text, text), "), 50),
+          gt::text("function 1 bttextcmp(text, text)"),
+          gt::text("; drop operator class "),
+          gt::optional(gt::text("if exists "), 35),
+          gt::text(c), gt::text(" using btree"),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 50),
+        }));
       } },
     { "alter_operator", "AlterOperatorStmt",
-      "CREATE FUNCTION + CREATE OPERATOR + ALTER OPERATOR SET (RESTRICT)",
+      "CREATE FUNCTION + random operator + ALTER OPERATOR SET selectivity",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_opfn_alt");
-        return make_text_stmt(s, "create function " + fn +
-                              "(a integer, b integer) returns boolean "
-                              "language sql immutable as $$ select $1 < $2 $$; "
-                              "create operator #?# (leftarg = integer, "
-                              "rightarg = integer, function = " + fn + "); "
-                              "alter operator #?# (integer, integer) "
-                              "set (restrict = eqsel)");
+        string fn = gt::identifier("sqlsmith_opfn_alt");
+        static const char *symbols[] = { "#?#", "@?@", "%?%", "~?~", "!?!", "^?^" };
+        string sym = symbols[gt::random_int(0, 5)];
+        static const char *ops[] = { "<", "<=", ">", ">=", "=" };
+        string op = ops[gt::random_int(0, 4)];
+        gt::node_ptr actions = gt::choice({
+          gt::text("set (restrict = eqsel)"),
+          gt::text("set (join = eqjoinsel)"),
+          gt::text("set (restrict = eqsel, join = eqjoinsel)"),
+        });
+        static const char *argtypes[] = { "integer", "bigint" };
+        string arg_type = argtypes[gt::random_int(0, 1)];
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("(a "), gt::text(arg_type), gt::text(", b "),
+          gt::text(arg_type), gt::text(") returns boolean language sql immutable as $$ select $1 "),
+          gt::text(op), gt::text(" $2 $$; create operator "), gt::text(sym),
+          gt::text(" (leftarg = "), gt::text(arg_type),
+          gt::text(", rightarg = "), gt::text(arg_type),
+          gt::text(", function = "), gt::text(fn),
+          gt::text("); alter operator "), gt::text(sym), gt::text(" ("),
+          gt::text(arg_type), gt::text(", "), gt::text(arg_type),
+          gt::text(") "), actions,
+        }));
       } },
     { "remove_oper", "RemoveOperStmt",
-      "CREATE FUNCTION + CREATE OPERATOR + DROP OPERATOR",
+      "CREATE FUNCTION + random operator + DROP OPERATOR with random options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_opfn_drop");
-        return make_text_stmt(s, "create function " + fn +
-                              "(a integer, b integer) returns boolean "
-                              "language sql immutable as $$ select $1 < $2 $$; "
-                              "create operator #?# (leftarg = integer, "
-                              "rightarg = integer, function = " + fn + "); "
-                              "drop operator #?# (integer, integer)");
+        string fn = gt::identifier("sqlsmith_opfn_drop");
+        static const char *symbols[] = { "#?#", "@?@", "%?%", "~?~", "!?!", "^?^" };
+        string sym = symbols[gt::random_int(0, 5)];
+        static const char *ops[] = { "<", "<=", ">", ">=", "=" };
+        string op = ops[gt::random_int(0, 4)];
+        static const char *argtypes[] = { "integer", "bigint" };
+        string arg_type = argtypes[gt::random_int(0, 1)];
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("(a "), gt::text(arg_type), gt::text(", b "),
+          gt::text(arg_type), gt::text(") returns boolean language sql immutable as $$ select $1 "),
+          gt::text(op), gt::text(" $2 $$; create operator "), gt::text(sym),
+          gt::text(" (leftarg = "), gt::text(arg_type),
+          gt::text(", rightarg = "), gt::text(arg_type),
+          gt::text(", function = "), gt::text(fn),
+          gt::text("); drop operator "),
+          gt::optional(gt::text("if exists "), 35),
+          gt::text(sym), gt::text(" ("), gt::text(arg_type),
+          gt::text(", "), gt::text(arg_type), gt::text(")"),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 50),
+        }));
       } },
     { "create_plang", "CreatePLangStmt",
-      "CREATE LANGUAGE ... HANDLER/INLINE/VALIDATOR",
+      "CREATE LANGUAGE with randomized TRUSTED/PROCEDURAL/INLINE/VALIDATOR options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string l = s->stmt_uid("sqlsmith_lang");
-        return make_text_stmt(s, "create language " + l +
-                              " handler plpgsql_call_handler "
-                              "inline plpgsql_inline_handler "
-                              "validator plpgsql_validator");
+        string l = gt::identifier("sqlsmith_lang");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create "),
+          gt::optional(gt::text("or replace "), 35),
+          gt::optional(gt::text("trusted "), 50),
+          gt::optional(gt::text("procedural "), 50),
+          gt::text("language "), gt::text(l),
+          gt::text(" handler plpgsql_call_handler"),
+          gt::optional(gt::text(" inline plpgsql_inline_handler"), 55),
+          gt::optional(gt::text(" validator plpgsql_validator"), 55),
+        }));
       } },
     { "create_event_trig", "CreateEventTrigStmt",
-      "CREATE FUNCTION + CREATE EVENT TRIGGER ON ddl_command_end",
+      "CREATE FUNCTION + CREATE EVENT TRIGGER with random event/WHEN filter",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_evfn");
-        string trg = s->stmt_uid("sqlsmith_evtrg");
-        return make_text_stmt(s, "create function " + fn +
-                              "() returns event_trigger language plpgsql "
-                              "as $$ begin return; end $$; "
-                              "create event trigger " + trg +
-                              " on ddl_command_end execute function " + fn +
-                              "()");
+        string fn = gt::identifier("sqlsmith_evfn");
+        string trg = gt::identifier("sqlsmith_evtrg");
+        auto trigger = [&](const string &event, gt::node_ptr when) -> gt::node_ptr {
+          vector<gt::node_ptr> parts = {
+            gt::text("create function "), gt::text(fn),
+            gt::text("() returns event_trigger language plpgsql as $$ begin "),
+            gt::choice({ gt::text("return;"), gt::text("null; return;") }),
+            gt::text(" end $$; create event trigger "), gt::text(trg),
+            gt::text(" on "), gt::text(event),
+          };
+          if (when)
+            parts.push_back(when);
+          parts.push_back(gt::text(" execute function "));
+          parts.push_back(gt::text(fn));
+          parts.push_back(gt::text("()"));
+          return gt::seq(std::move(parts));
+        };
+        auto tags_when = [&]() -> gt::node_ptr {
+          static const char *all_tags[] = {
+            "'CREATE TABLE'", "'ALTER TABLE'", "'CREATE INDEX'", "'CREATE SEQUENCE'",
+          };
+          int ntags = gt::random_int(1, 2);
+          vector<gt::node_ptr> tags;
+          for (int i = 0; i < ntags; ++i)
+            tags.push_back(gt::text(all_tags[gt::random_int(0, 3)]));
+          return gt::seq({
+            gt::text(" when tag in ("), comma_join(std::move(tags)),
+            gt::text(")"),
+          });
+        };
+        return make_grammar_stmt(s, gt::choice({
+          trigger("ddl_command_start",
+                  gt::optional(tags_when(), 60)),
+          trigger("ddl_command_end",
+                  gt::optional(tags_when(), 60)),
+          trigger("sql_drop", nullptr),
+        }));
       } },
     { "alter_event_trig", "AlterEventTrigStmt",
-      "CREATE EVENT TRIGGER + ALTER EVENT TRIGGER ... DISABLE",
+      "CREATE EVENT TRIGGER + ALTER EVENT TRIGGER enable/disable/rename",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_evfn_alt");
-        string trg = s->stmt_uid("sqlsmith_evtrg_alt");
-        return make_text_stmt(s, "create function " + fn +
-                              "() returns event_trigger language plpgsql "
-                              "as $$ begin return; end $$; "
-                              "create event trigger " + trg +
-                              " on ddl_command_end execute function " + fn +
-                              "(); alter event trigger " + trg + " disable");
+        string fn = gt::identifier("sqlsmith_evfn_alt");
+        string trg = gt::identifier("sqlsmith_evtrg_alt");
+        string trg2 = gt::identifier("sqlsmith_evtrg_ren");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("() returns event_trigger language plpgsql as $$ begin return; end $$; "
+                   "create event trigger "), gt::text(trg),
+          gt::text(" on "),
+          gt::choice({ gt::text("ddl_command_start"),
+                       gt::text("ddl_command_end"),
+                       gt::text("sql_drop") }),
+          gt::text(" execute function "), gt::text(fn),
+          gt::text("(); alter event trigger "), gt::text(trg),
+          gt::choice({
+            gt::text(" disable"),
+            gt::text(" enable"),
+            gt::text(" enable always"),
+            gt::text(" enable replica"),
+            gt::seq({ gt::text(" rename to "), gt::text(trg2) }),
+          }),
+        }));
       } },
     { "create_publication", "CreatePublicationStmt",
-      "CREATE PUBLICATION or CREATE PUBLICATION ... FOR ALL TABLES",
+      "CREATE PUBLICATION with random target (ALL TABLES/TABLE columns) and options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string p = s->stmt_uid("sqlsmith_pub");
-        if (d6() > 3)
-          return make_text_stmt(s, "create publication " + p +
-                                " for all tables");
-        return make_text_stmt(s, "create publication " + p);
+        string p = gt::identifier("sqlsmith_pub");
+        auto publish_opt = []() -> gt::node_ptr {
+          if (gt::probability(35))
+            return gt::text("");
+          vector<gt::node_ptr> subsets = {
+            gt::text("'insert'"), gt::text("'update'"),
+            gt::text("'delete'"), gt::text("'truncate'"),
+            gt::text("'insert, update'"),
+            gt::text("'insert, delete'"),
+            gt::text("'insert, update, delete'"),
+            gt::text("'insert, update, delete, truncate'"),
+          };
+          return gt::seq({
+            gt::text(" with (publish = "), gt::choice(subsets), gt::text(")"),
+          });
+        };
+        string t = gt::identifier("sqlsmith_pub_tbl");
+        vector<string> cols;
+        gt::node_ptr table_def = random_table_definition("public." + t, 1, 3, &cols);
+        gt::node_ptr with_table = gt::seq({
+          table_def,
+          gt::text("; create publication "), gt::text(p),
+          gt::text(" for table public."), gt::text(t),
+          gt::optional(gt::seq({
+            gt::text(" ("), gt::text(cols.front()), gt::text(")"),
+          }), 50),
+          publish_opt(),
+        });
+        return make_grammar_stmt(s, gt::choice({
+          gt::seq({ gt::text("create publication "), gt::text(p), publish_opt() }),
+          gt::seq({ gt::text("create publication "), gt::text(p),
+                    gt::text(" for all tables"), publish_opt() }),
+          with_table,
+        }));
       } },
     { "alter_publication", "AlterPublicationStmt",
-      "CREATE PUBLICATION + ALTER PUBLICATION SET (publish = 'insert')",
+      "CREATE PUBLICATION + ALTER PUBLICATION SET/ADD/DROP/RENAME random action",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string p = s->stmt_uid("sqlsmith_pub_alt");
-        return make_text_stmt(s, "create publication " + p +
-                              "; alter publication " + p +
-                              " set (publish = 'insert')");
+        string p = gt::identifier("sqlsmith_pub_alt");
+        string p2 = gt::identifier("sqlsmith_pub_ren");
+        string t = gt::identifier("sqlsmith_pub_alt_tbl");
+        string t2 = gt::identifier("sqlsmith_pub_alt_tbl2");
+        gt::node_ptr create_p = gt::seq({
+          gt::text("create publication "), gt::text(p),
+          gt::optional(gt::seq({
+            gt::text(" with (publish = "),
+            gt::choice({ gt::text("'insert'"),
+                                  gt::text("'update'"),
+                                  gt::text("'delete'"),
+                                  gt::text("'insert, update'") }),
+            gt::text(")"),
+          }), 45),
+        });
+        gt::node_ptr set_publish = gt::seq({
+          gt::text("; alter publication "), gt::text(p),
+          gt::text(" set (publish = "),
+          gt::choice({ gt::text("'insert'"), gt::text("'update'"),
+                                gt::text("'delete'"),
+                                gt::text("'insert, update'"),
+                                gt::text("'truncate'") }),
+          gt::text(")"),
+        });
+        gt::node_ptr rename_pub = gt::seq({
+          gt::text("; alter publication "), gt::text(p),
+          gt::text(" rename to "), gt::text(p2),
+        });
+        gt::node_ptr add_table = gt::seq({
+          random_table_definition("public." + t, 1, 3),
+          gt::text("; create publication "), gt::text(p),
+          gt::text("; alter publication "), gt::text(p),
+          gt::text(" add table public."), gt::text(t),
+        });
+        gt::node_ptr drop_table = gt::seq({
+          random_table_definition("public." + t2, 1, 3),
+          gt::text("; create publication "), gt::text(p),
+          gt::text(" for table public."), gt::text(t2),
+          gt::text("; alter publication "), gt::text(p),
+          gt::text(" drop table public."), gt::text(t2),
+        });
+        return make_grammar_stmt(s, gt::choice({
+          gt::seq({ create_p, set_publish }),
+          gt::seq({ create_p, rename_pub }),
+          add_table,
+          drop_table,
+        }));
       } },
     { "create_am", "CreateAmStmt",
-      "CREATE ACCESS METHOD TYPE TABLE/INDEX HANDLER",
+      "CREATE ACCESS METHOD TYPE INDEX/TABLE with matching built-in handler",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string am = s->stmt_uid("sqlsmith_am");
-        if (d6() > 3)
-          return make_text_stmt(s, "create access method " + am +
-                                " type index handler bthandler");
-        return make_text_stmt(s, "create access method " + am +
-                              " type table handler heap_tableam_handler");
+        string am = gt::identifier("sqlsmith_am");
+        return make_grammar_stmt(s, gt::choice({
+          gt::seq({
+            gt::text("create access method "), gt::text(am),
+            gt::text(" type index handler bthandler"),
+          }),
+          gt::seq({
+            gt::text("create access method "), gt::text(am),
+            gt::text(" type table handler heap_tableam_handler"),
+          }),
+        }));
       } },
     { "alter_object_depends", "AlterObjectDependsStmt",
-      "CREATE FUNCTION + ALTER FUNCTION ... DEPENDS ON EXTENSION plpgsql",
+      "CREATE FUNCTION + ALTER FUNCTION [NO] DEPENDS ON EXTENSION plpgsql",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_depfn");
-        return make_text_stmt(s, "create function " + fn +
-                              "() returns integer language sql "
-                              "as $$ select 1 $$; alter function " + fn +
-                              "() depends on extension plpgsql");
+        string fn = gt::identifier("sqlsmith_depfn");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("() returns integer language sql as $$ select "),
+          gt::text(gt::int_literal(-100, 100)),
+          gt::text(" $$; alter function "), gt::text(fn),
+          gt::text("() "),
+          gt::optional(gt::text("no "), 45),
+          gt::text("depends on extension plpgsql"),
+        }));
       } },
     { "alter_tsdictionary", "AlterTSDictionaryStmt",
-      "CREATE TEXT SEARCH DICTIONARY + ALTER TEXT SEARCH DICTIONARY",
+      "CREATE TEXT SEARCH DICTIONARY + ALTER dictionary option with random language",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string d = s->stmt_uid("sqlsmith_tsdict");
-        return make_text_stmt(s, "create text search dictionary " + d +
-                              " (template = snowball, language = english, "
-                              "stopwords = english); alter text search "
-                              "dictionary " + d + " (stopwords = 'english')");
+        string d = gt::identifier("sqlsmith_tsdict");
+        static const char *langs[] = {
+          "english", "french", "german", "spanish", "russian",
+        };
+        string lang1 = langs[gt::random_int(0, 4)];
+        string lang2 = langs[gt::random_int(0, 4)];
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create text search dictionary "), gt::text(d),
+          gt::text(" (template = snowball, language = "), gt::text(lang1),
+          gt::text(", stopwords = "), gt::text(lang1),
+          gt::text("); alter text search dictionary "), gt::text(d),
+          gt::text(" ("),
+          gt::choice({
+            gt::seq({ gt::text("language = "), gt::text(lang2) }),
+            gt::seq({ gt::text("stopwords = "), gt::text(lang2) }),
+            gt::seq({ gt::text("language = "), gt::text(lang2),
+                      gt::text(", stopwords = "), gt::text(lang1) }),
+          }),
+          gt::text(")"),
+        }));
       } },
     { "alter_tsconfiguration", "AlterTSConfigurationStmt",
-      "CREATE TEXT SEARCH CONFIGURATION + ALTER MAPPING",
+      "CREATE TEXT SEARCH CONFIGURATION + ALTER MAPPING random token list",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string c = s->stmt_uid("sqlsmith_tscfg");
-        return make_text_stmt(s, "create text search configuration " + c +
-                              " (copy = pg_catalog.english); alter text "
-                              "search configuration " + c +
-                              " alter mapping for asciiword with simple");
+        string c = gt::identifier("sqlsmith_tscfg");
+        static const char *tokens[] = {
+          "asciiword", "word", "numword", "email", "url", "host",
+          "uint", "int", "float", "hword", "asciihword",
+        };
+        int ntokens = gt::random_int(1, 2);
+        vector<gt::node_ptr> token_nodes;
+        for (int i = 0; i < ntokens; ++i)
+          token_nodes.push_back(gt::text(tokens[gt::random_int(0, 10)]));
+        int ndicts = gt::random_int(1, 2);
+        vector<gt::node_ptr> dicts;
+        for (int i = 0; i < ndicts; ++i)
+          dicts.push_back(gt::choice({ gt::text("simple"),
+                                       gt::text("english_stem") }));
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create text search configuration "), gt::text(c),
+          gt::text(" (copy = pg_catalog.english); alter text search configuration "),
+          gt::text(c), gt::text(" alter mapping for "),
+          comma_join(std::move(token_nodes)), gt::text(" with "),
+          comma_join(std::move(dicts)),
+        }));
       } },
     { "create_conversion", "CreateConversionStmt",
-      "CREATE CONVERSION FOR 'EUC_CN' TO 'UTF8' FROM pg_catalog.euc_cn_to_utf8",
+      "CREATE CONVERSION with random built-in encoding conversion pair",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string c = s->stmt_uid("sqlsmith_conv");
-        return make_text_stmt(s, "create conversion " + c +
-                              " for 'EUC_CN' to 'UTF8' from "
-                              "pg_catalog.euc_cn_to_utf8");
+        string c = gt::identifier("sqlsmith_conv");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create conversion "), gt::text(c),
+          gt::text(random_conversion_pair_clause()),
+        }));
       } },
     { "checkpoint", "CheckPointStmt",
-      "CHECKPOINT on the disposable test cluster",
+      "CHECKPOINT on the disposable test cluster (single-production grammar rule)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "checkpoint");
+        return make_grammar_stmt(s, gt::text("checkpoint"));
       } },
     { "load_library", "LoadStmt",
-      "LOAD 'plpgsql'",
+      "LOAD plpgsql shared library with randomized library reference",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "load 'plpgsql'");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("load "),
+          gt::choice({ gt::text("'plpgsql'"),
+                       gt::text("'$libdir/plpgsql'") }),
+        }));
       } },
     { "create_extension", "CreateExtensionStmt",
-      "CREATE EXTENSION IF NOT EXISTS plpgsql",
+      "CREATE EXTENSION IF NOT EXISTS plpgsql with randomized optional clauses",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "create extension if not exists plpgsql");
+        gt::node_ptr schema = gt::optional(gt::seq({
+          gt::text("schema public"),
+        }), 55);
+        gt::node_ptr with_kw = gt::optional(gt::text("with "), 50);
+        gt::node_ptr version = gt::optional(gt::seq({
+          gt::text(" version '1.0'"),
+        }), 35);
+        gt::node_ptr cascade = gt::optional(gt::text(" cascade"), 45);
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create extension if not exists plpgsql "),
+          gt::choice({
+            gt::seq({ with_kw, schema, version, cascade }),
+            gt::seq({ schema, version, cascade }),
+            gt::seq({ version, cascade }),
+            gt::seq({ cascade }),
+          }),
+        }));
       } },
     { "alter_extension", "AlterExtensionStmt",
-      "CREATE EXTENSION + ALTER EXTENSION plpgsql UPDATE",
+      "CREATE EXTENSION + ALTER EXTENSION UPDATE/ADD/DROP randomized action",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "create extension if not exists plpgsql; "
-                              "alter extension plpgsql update");
+        string t = gt::identifier("sqlsmith_ext_tbl");
+        string fn = gt::identifier("sqlsmith_ext_fn");
+        gt::node_ptr update = gt::seq({
+          gt::text("create extension if not exists plpgsql; "
+                   "alter extension plpgsql update"),
+          gt::optional(gt::seq({ gt::text(" to '1.0'") }), 50),
+        });
+        gt::node_ptr add_drop_table = gt::seq({
+          random_table_definition("public." + t, 1, 3),
+          gt::text("; alter extension plpgsql add table public."), gt::text(t),
+          gt::optional(gt::seq({
+            gt::text("; alter extension plpgsql drop table public."),
+            gt::text(t),
+          }), 60),
+        });
+        gt::node_ptr add_drop_function = gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("(a integer) returns integer language sql as $$ select a + "),
+          gt::text(gt::int_literal(0, 99)), gt::text(" $$"),
+          gt::text("; alter extension plpgsql add function public."),
+          gt::text(fn), gt::text("(integer)"),
+          gt::optional(gt::seq({
+            gt::text("; alter extension plpgsql drop function public."),
+            gt::text(fn), gt::text("(integer)"),
+          }), 55),
+        });
+        return make_grammar_stmt(s, gt::choice({
+          update, add_drop_table, add_drop_function,
+        }));
       } },
     { "alter_extension_contents", "AlterExtensionContentsStmt",
-      "CREATE TABLE + ALTER EXTENSION plpgsql ADD TABLE",
+      "CREATE EXTENSION + ALTER EXTENSION ADD/DROP random object",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string t = s->stmt_uid("sqlsmith_ext_tbl");
-        return make_text_stmt(s, "create extension if not exists plpgsql; "
-                              "create table public." + t + " (a integer); "
-                              "alter extension plpgsql add table public." + t);
+        string t = gt::identifier("sqlsmith_ext_tbl");
+        string fn = gt::identifier("sqlsmith_ext_fn");
+        string seq = gt::identifier("sqlsmith_ext_seq");
+        gt::node_ptr table_obj = gt::seq({
+          random_table_definition("public." + t, 1, 3),
+          gt::text("; alter extension plpgsql add table public."), gt::text(t),
+          gt::optional(gt::seq({
+            gt::text("; alter extension plpgsql drop table public."),
+            gt::text(t),
+          }), 55),
+        });
+        gt::node_ptr func_obj = gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("(a integer) returns integer language sql as $$ select a $$"),
+          gt::text("; alter extension plpgsql add function public."),
+          gt::text(fn), gt::text("(integer)"),
+          gt::optional(gt::seq({
+            gt::text("; alter extension plpgsql drop function public."),
+            gt::text(fn), gt::text("(integer)"),
+          }), 55),
+        });
+        gt::node_ptr seq_obj = gt::seq({
+          gt::text("create sequence public."), gt::text(seq),
+          gt::text("; alter extension plpgsql add sequence public."),
+          gt::text(seq),
+          gt::optional(gt::seq({
+            gt::text("; alter extension plpgsql drop sequence public."),
+            gt::text(seq),
+          }), 55),
+        });
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create extension if not exists plpgsql; "),
+          gt::choice({ table_obj, func_obj, seq_obj }),
+        }));
       } },
     { "create_fdw", "CreateFdwStmt",
-      "CREATE FOREIGN DATA WRAPPER",
+      "CREATE FOREIGN DATA WRAPPER with random handler/validator/options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_fdw");
-        return make_text_stmt(s, "create foreign data wrapper " + f);
+        string f = gt::identifier("sqlsmith_fdw");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::optional(gt::text(" no handler"), 55),
+          gt::optional(gt::text(" no validator"), 55),
+          gt::optional(gt::seq({
+            gt::text(" options ("),
+            random_fdw_options(1, 3, "opt"), gt::text(")"),
+          }), 65),
+        }));
       } },
     { "alter_fdw", "AlterFdwStmt",
-      "CREATE FOREIGN DATA WRAPPER + ALTER ... OPTIONS (ADD ...)",
+      "CREATE FOREIGN DATA WRAPPER + ALTER ... random OPTIONS/NO HANDLER",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_fdw_alt");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; alter foreign data wrapper " + f +
-                              " options (add x '1')");
+        string f = gt::identifier("sqlsmith_fdw_alt");
+        string o0 = gt::identifier("x0", 35);
+        string o1 = gt::identifier("x1", 35);
+        string o2 = gt::identifier("x2", 35);
+        gt::node_ptr alter_options = gt::seq({
+          gt::text("; alter foreign data wrapper "), gt::text(f),
+          gt::text(" options ("),
+          gt::choice({
+            gt::seq({ gt::text("add "), gt::text(o2), gt::text(" "),
+                      gt::text(random_sql_string()) }),
+            gt::seq({ gt::text("set "), gt::text(o0), gt::text(" "),
+                      gt::text(random_sql_string()) }),
+            gt::seq({ gt::text("drop "), gt::text(o1) }),
+            gt::seq({ gt::text("add "), gt::text(o2), gt::text(" "),
+                      gt::text(random_sql_string()), gt::text(", set "),
+                      gt::text(o0), gt::text(" "),
+                      gt::text(random_sql_string()), gt::text(", drop "),
+                      gt::text(o1) }),
+          }),
+          gt::text(")"),
+        });
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::text(" options ("),
+          gt::text(o0), gt::text(" "), gt::text(random_sql_string()),
+          gt::text(", "), gt::text(o1), gt::text(" "),
+          gt::text(random_sql_string()), gt::text(")"),
+          gt::choice({
+            alter_options,
+            gt::seq({ gt::text("; alter foreign data wrapper "), gt::text(f),
+                      gt::choice({ gt::text(" no handler"),
+                                   gt::text(" no validator") }) }),
+            gt::seq({ alter_options,
+                      gt::text("; alter foreign data wrapper "), gt::text(f),
+                      gt::choice({ gt::text(" no handler"),
+                                   gt::text(" no validator") }) }),
+          }),
+        }));
       } },
     { "create_foreign_server", "CreateForeignServerStmt",
-      "CREATE FOREIGN DATA WRAPPER + CREATE SERVER",
+      "CREATE FDW + CREATE SERVER with random TYPE/VERSION/OPTIONS",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_srv_fdw");
-        string srv = s->stmt_uid("sqlsmith_srv");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; create server " + srv +
-                              " foreign data wrapper " + f);
+        string f = gt::identifier("sqlsmith_srv_fdw");
+        string srv = gt::identifier("sqlsmith_srv");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::optional(gt::text(" no validator"), 50),
+          gt::text("; create server "), gt::text(srv),
+          gt::optional(gt::seq({
+            gt::text(" type "), gt::text(random_sql_string()),
+          }), 55),
+          gt::optional(gt::seq({
+            gt::text(" version "), gt::text(random_sql_string()),
+          }), 55),
+          gt::text(" foreign data wrapper "), gt::text(f),
+          gt::optional(gt::seq({
+            gt::text(" options ("), random_fdw_options(1, 3, "sopt"),
+            gt::text(")"),
+          }), 65),
+        }));
       } },
     { "alter_foreign_server", "AlterForeignServerStmt",
-      "CREATE SERVER + ALTER SERVER OPTIONS (ADD ...)",
+      "CREATE SERVER + ALTER SERVER with random VERSION/OPTIONS changes",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_asrv_fdw");
-        string srv = s->stmt_uid("sqlsmith_asrv");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; create server " + srv +
-                              " foreign data wrapper " + f +
-                              "; alter server " + srv + " options (add x '1')");
+        string f = gt::identifier("sqlsmith_asrv_fdw");
+        string srv = gt::identifier("sqlsmith_asrv");
+        string o0 = gt::identifier("a0", 35);
+        string o1 = gt::identifier("a1", 35);
+        string o2 = gt::identifier("a2", 35);
+        gt::node_ptr opts = gt::seq({
+          gt::text("; alter server "), gt::text(srv),
+          gt::text(" options ("),
+          gt::choice({
+            gt::seq({ gt::text("add "), gt::text(o2), gt::text(" "),
+                      gt::text(random_sql_string()) }),
+            gt::seq({ gt::text("set "), gt::text(o0), gt::text(" "),
+                      gt::text(random_sql_string()) }),
+            gt::seq({ gt::text("drop "), gt::text(o1) }),
+            gt::seq({ gt::text("add "), gt::text(o2), gt::text(" "),
+                      gt::text(random_sql_string()), gt::text(", set "),
+                      gt::text(o0), gt::text(" "),
+                      gt::text(random_sql_string()), gt::text(", drop "),
+                      gt::text(o1) }),
+          }),
+          gt::text(")"),
+        });
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::text("; create server "), gt::text(srv),
+          gt::text(" foreign data wrapper "), gt::text(f),
+          gt::text(" options ("), gt::text(o0), gt::text(" "),
+          gt::text(random_sql_string()), gt::text(", "), gt::text(o1),
+          gt::text(" "), gt::text(random_sql_string()), gt::text(")"),
+          gt::choice({
+            opts,
+            gt::seq({ gt::text("; alter server "), gt::text(srv),
+                      gt::text(" version "), gt::text(random_sql_string()) }),
+            gt::seq({
+              gt::text("; alter server "), gt::text(srv),
+              gt::text(" version "), gt::text(random_sql_string()), opts,
+            }),
+          }),
+        }));
       } },
     { "create_foreign_table", "CreateForeignTableStmt",
-      "CREATE FOREIGN DATA WRAPPER + SERVER + FOREIGN TABLE",
+      "CREATE FDW + SERVER + FOREIGN TABLE with random columns/options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_ft_fdw");
-        string srv = s->stmt_uid("sqlsmith_ft_srv");
-        string t = s->stmt_uid("sqlsmith_ft");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; create server " + srv +
-                              " foreign data wrapper " + f +
-                              "; create foreign table public." + t +
-                              " (a integer) server " + srv);
+        string f = gt::identifier("sqlsmith_ft_fdw");
+        string srv = gt::identifier("sqlsmith_ft_srv");
+        string t = gt::identifier("sqlsmith_ft");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::text("; create server "), gt::text(srv),
+          gt::text(" foreign data wrapper "), gt::text(f),
+          gt::text("; create foreign table "),
+          gt::optional(gt::text("if not exists "), 35),
+          gt::text("public."), gt::text(t), gt::text(" ("),
+          comma_join(random_foreign_table_columns(1, 4)),
+          gt::text(") server "), gt::text(srv),
+          gt::optional(gt::seq({
+            gt::text(" options ("), random_fdw_options(1, 2, "topt"),
+            gt::text(")"),
+          }), 60),
+        }));
       } },
     { "create_user_mapping", "CreateUserMappingStmt",
-      "CREATE SERVER + CREATE USER MAPPING FOR CURRENT_USER",
+      "CREATE FDW + SERVER + USER MAPPING with random user/options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_um_fdw");
-        string srv = s->stmt_uid("sqlsmith_um_srv");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; create server " + srv +
-                              " foreign data wrapper " + f +
-                              "; create user mapping for current_user server " + srv);
+        string f = gt::identifier("sqlsmith_um_fdw");
+        string srv = gt::identifier("sqlsmith_um_srv");
+        string role = gt::identifier("sqlsmith_um_role");
+        bool named_role = gt::probability(45);
+        string who = named_role ? role : random_user_mapping_target();
+        gt::node_ptr prefix = named_role
+          ? gt::seq({ gt::text("create role "), gt::text(role),
+                      gt::text("; ") })
+          : gt::seq({});
+        return make_grammar_stmt(s, gt::seq({
+          prefix,
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::text("; create server "), gt::text(srv),
+          gt::text(" foreign data wrapper "), gt::text(f),
+          gt::text("; create user mapping "),
+          gt::optional(gt::text("if not exists "), 35),
+          gt::text("for "), gt::text(who), gt::text(" server "), gt::text(srv),
+          gt::optional(gt::seq({
+            gt::text(" options ("), random_fdw_options(1, 3, "mopt"),
+            gt::text(")"),
+          }), 70),
+        }));
       } },
     { "alter_user_mapping", "AlterUserMappingStmt",
-      "CREATE USER MAPPING + ALTER USER MAPPING OPTIONS (ADD ...)",
+      "CREATE USER MAPPING + ALTER ... random OPTIONS list",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_aum_fdw");
-        string srv = s->stmt_uid("sqlsmith_aum_srv");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; create server " + srv +
-                              " foreign data wrapper " + f +
-                              "; create user mapping for current_user server " + srv +
-                              "; alter user mapping for current_user server " + srv +
-                              " options (add x '1')");
+        string f = gt::identifier("sqlsmith_aum_fdw");
+        string srv = gt::identifier("sqlsmith_aum_srv");
+        string o0 = gt::identifier("u0", 35);
+        string o1 = gt::identifier("u1", 35);
+        string o2 = gt::identifier("u2", 35);
+        string who = random_user_mapping_target();
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::text("; create server "), gt::text(srv),
+          gt::text(" foreign data wrapper "), gt::text(f),
+          gt::text("; create user mapping for "), gt::text(who),
+          gt::text(" server "), gt::text(srv),
+          gt::text(" options ("), gt::text(o0), gt::text(" "),
+          gt::text(random_sql_string()), gt::text(", "), gt::text(o1),
+          gt::text(" "), gt::text(random_sql_string()), gt::text(")"),
+          gt::text("; alter user mapping for "), gt::text(who),
+          gt::text(" server "), gt::text(srv), gt::text(" options ("),
+          gt::choice({
+            gt::seq({ gt::text("add "), gt::text(o2), gt::text(" "),
+                      gt::text(random_sql_string()) }),
+            gt::seq({ gt::text("set "), gt::text(o0), gt::text(" "),
+                      gt::text(random_sql_string()) }),
+            gt::seq({ gt::text("drop "), gt::text(o1) }),
+            gt::seq({ gt::text("add "), gt::text(o2), gt::text(" "),
+                      gt::text(random_sql_string()), gt::text(", set "),
+                      gt::text(o0), gt::text(" "),
+                      gt::text(random_sql_string()), gt::text(", drop "),
+                      gt::text(o1) }),
+          }),
+          gt::text(")"),
+        }));
       } },
     { "drop_user_mapping", "DropUserMappingStmt",
-      "CREATE USER MAPPING + DROP USER MAPPING",
+      "CREATE USER MAPPING + DROP USER MAPPING with random target/options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string f = s->stmt_uid("sqlsmith_dum_fdw");
-        string srv = s->stmt_uid("sqlsmith_dum_srv");
-        return make_text_stmt(s, "create foreign data wrapper " + f +
-                              "; create server " + srv +
-                              " foreign data wrapper " + f +
-                              "; create user mapping for current_user server " + srv +
-                              "; drop user mapping for current_user server " + srv);
+        string f = gt::identifier("sqlsmith_dum_fdw");
+        string srv = gt::identifier("sqlsmith_dum_srv");
+        string who = random_user_mapping_target();
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create foreign data wrapper "), gt::text(f),
+          gt::text("; create server "), gt::text(srv),
+          gt::text(" foreign data wrapper "), gt::text(f),
+          gt::text("; create user mapping for "), gt::text(who),
+          gt::text(" server "), gt::text(srv),
+          gt::text("; drop user mapping "),
+          gt::optional(gt::text("if exists "), 45),
+          gt::text("for "), gt::text(who), gt::text(" server "), gt::text(srv),
+        }));
       } },
     { "drop_owned", "DropOwnedStmt",
-      "CREATE ROLE + owned table + DROP OWNED BY role",
+      "CREATE ROLE + owned tables + DROP OWNED BY role [CASCADE|RESTRICT]",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string r = s->stmt_uid("sqlsmith_drop_owned_role");
-        string t = s->stmt_uid("sqlsmith_drop_owned_tbl");
-        return make_text_stmt(s, "create role " + r +
-                              "; create table public." + t +
-                              " (a integer); alter table public." + t +
-                              " owner to " + r + "; drop owned by " + r);
+        string r = gt::identifier("sqlsmith_drop_owned_role");
+        int tables = gt::random_int(1, 2);
+        vector<gt::node_ptr> parts;
+        parts.push_back(gt::text("create role "));
+        parts.push_back(gt::text(r));
+        parts.push_back(random_role_option_tail(0, 2, true));
+        for (int i = 0; i < tables; ++i) {
+          string t = gt::identifier("sqlsmith_drop_owned_tbl" + to_string(i));
+          parts.push_back(gt::text("; "));
+          parts.push_back(random_table_definition("public." + t, 1, 4));
+          parts.push_back(gt::text("; alter table public."));
+          parts.push_back(gt::text(t));
+          parts.push_back(gt::text(" owner to "));
+          parts.push_back(gt::text(r));
+        }
+        parts.push_back(gt::text("; drop owned by "));
+        parts.push_back(gt::text(r));
+        parts.push_back(gt::optional(gt::choice({
+          gt::text(" cascade"), gt::text(" restrict"),
+        }), 65));
+        return make_grammar_stmt(s, gt::seq(std::move(parts)));
       } },
     { "alter_database", "AlterDatabaseStmt",
-      "ALTER DATABASE template1 WITH CONNECTION LIMIT",
+      "ALTER DATABASE template0/template1 with random connection limit clauses",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "alter database template1 with connection limit 5");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("alter database "),
+          gt::choice({ gt::text("template1"), gt::text("template0") }),
+          gt::optional(gt::text(" with"), 50),
+          gt::text(" connection limit "),
+          gt::choice({ gt::text("0"), gt::text("1"), gt::text("5"),
+                                gt::text("10"), gt::text("25") }),
+          gt::optional(gt::text(" allow_connections true"), 45),
+        }));
       } },
     { "alter_database_set", "AlterDatabaseSetStmt",
-      "ALTER DATABASE template1 SET search_path",
+      "ALTER DATABASE SET/RESET random configuration parameter/value",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "alter database template1 set search_path to public");
+        static const char *dbs[] = { "template1", "template0" };
+        string target = dbs[gt::random_int(0, 1)];
+        vector<gt::node_ptr> actions = {
+          gt::seq({ gt::text("set search_path to "),
+                    gt::choice({ gt::text("public"),
+                                          gt::text("pg_catalog, public") }) }),
+          gt::seq({ gt::text("set statement_timeout = "),
+                    gt::choice({ gt::text("0"), gt::text("1000"),
+                                          gt::text("'5s'") }) }),
+          gt::seq({ gt::text("set work_mem to "),
+                    gt::choice({ gt::text("'2MB'"),
+                                          gt::text("'8MB'") }) }),
+          gt::seq({ gt::text("set lock_timeout = "),
+                    gt::choice({ gt::text("0"),
+                                          gt::text("1000") }) }),
+          gt::seq({ gt::text("reset search_path") }),
+          gt::seq({ gt::text("reset all") }),
+        };
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("alter database "), gt::text(target), gt::text(" "),
+          gt::choice(actions),
+        }));
       } },
     { "alter_tablespace", "AlterTblSpcStmt",
-      "ALTER TABLESPACE pg_default SET (random_page_cost = 1)",
+      "ALTER TABLESPACE pg_default SET/RESET random reloptions",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s,
-                              "alter tablespace pg_default set (random_page_cost = 1)");
+        vector<gt::node_ptr> set_items = {
+          gt::seq({ gt::text("random_page_cost = "),
+                    gt::choice({ gt::text("0.5"),
+                                          gt::text("1.5"),
+                                          gt::text("4.0") }) }),
+          gt::seq({ gt::text("seq_page_cost = "),
+                    gt::choice({ gt::text("1.0"),
+                                          gt::text("2.0") }) }),
+          gt::seq({ gt::text("effective_io_concurrency = "),
+                    gt::choice({ gt::text("0"),
+                                          gt::text("4"),
+                                          gt::text("16") }) }),
+        };
+        for (size_t i = set_items.size(); i > 1; --i) {
+          size_t j = (size_t)gt::random_int(0, (int)i - 1);
+          swap(set_items[i - 1], set_items[j]);
+        }
+        int n = gt::random_int(1, (int)set_items.size());
+        vector<gt::node_ptr> chosen(set_items.begin(), set_items.begin() + n);
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("alter tablespace pg_default "),
+          gt::choice({
+            gt::seq({ gt::text("set ("), comma_join(std::move(chosen)),
+                      gt::text(")") }),
+            gt::text("reset (random_page_cost)"),
+            gt::text("reset (seq_page_cost)"),
+            gt::text("reset (effective_io_concurrency)"),
+          }),
+        }));
       } },
     { "alter_type_set", "AlterTypeStmt",
-      "ALTER TYPE pg_catalog.int4 SET (SEND, RECEIVE)",
+      "ALTER TYPE ... SET with random type and SEND/RECEIVE property subset",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "alter type pg_catalog.int4 set "
-                              "(send = pg_catalog.int4send, "
-                              "receive = pg_catalog.int4recv)");
+        struct type_pair { const char *type; const char *send; const char *recv; };
+        static const vector<type_pair> pairs = {
+          { "pg_catalog.int4", "pg_catalog.int4send", "pg_catalog.int4recv" },
+          { "pg_catalog.int8", "pg_catalog.int8send", "pg_catalog.int8recv" },
+          { "pg_catalog.float4", "pg_catalog.float4send", "pg_catalog.float4recv" },
+          { "pg_catalog.float8", "pg_catalog.float8send", "pg_catalog.float8recv" },
+          { "pg_catalog.text", "pg_catalog.textsend", "pg_catalog.textrecv" },
+        };
+        const auto &p = pairs[gt::random_int(0, (int)pairs.size() - 1)];
+        vector<gt::node_ptr> props = {
+          gt::seq({ gt::text("send = "), gt::text(p.send) }),
+          gt::seq({ gt::text("receive = "), gt::text(p.recv) }),
+        };
+        if (gt::probability(50))
+          swap(props[0], props[1]);
+        if (gt::probability(35))
+          props.pop_back();
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("alter type "), gt::text(p.type), gt::text(" set ("),
+          comma_join(std::move(props)), gt::text(")"),
+        }));
       } },
     { "vacuum", "VacuumStmt",
       "VACUUM table (executed outside a transaction block)",
       1, true, available_base_table,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<vacuum_stmt>((prod *)0, s); } },
     { "cluster", "ClusterStmt",
-      "CREATE TABLE + INDEX + CLUSTER table USING index (PostgreSQL only)",
+      "CREATE TABLE + random index + CLUSTER table USING index (PostgreSQL only)",
       1, true, available_pg_only,
       [](struct scope *s) -> shared_ptr<prod> {
-        string t = s->stmt_uid("sqlsmith_cluster_tbl");
-        string idx = s->stmt_uid("sqlsmith_cluster_idx");
-        return make_text_stmt(s, "create table " + t +
-                              " (a integer); create index " + idx +
-                              " on " + t + " (a); cluster " + t +
-                              " using " + idx);
+        string t = gt::identifier("sqlsmith_cluster_tbl");
+        string idx = gt::identifier("sqlsmith_cluster_idx");
+        int ncols = gt::random_int(1, 3);
+        vector<string> column_names;
+        gt::node_ptr table = random_table_definition("public." + t, ncols, ncols,
+                                                     &column_names);
+        vector<gt::node_ptr> columns;
+        for (const auto &name : column_names)
+          columns.push_back(gt::text(name));
+        return make_grammar_stmt(s, gt::seq({
+          table,
+          gt::text("; create index "), gt::text(idx), gt::text(" on public."),
+          gt::text(t), gt::text(" using btree"),
+          gt::text(" ("), comma_join(std::move(columns)), gt::text(")"),
+          gt::text("; cluster public."), gt::text(t), gt::text(" using "),
+          gt::text(idx),
+        }));
       } },
     { "alter_subscription", "AlterSubscriptionStmt",
-      "CREATE SUBSCRIPTION ... WITH (connect = false) + ALTER SUBSCRIPTION",
+      "CREATE SUBSCRIPTION (connect=false) + ALTER with random options/action",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string sub = s->stmt_uid("sqlsmith_sub_alt");
-        string pub = s->stmt_uid("sqlsmith_pub_alt");
-        string sql = "create subscription " + sub +
-                     " connection 'host=127.0.0.1 port=1 dbname=postgres'"
-                     " publication " + pub +
-                     " with (connect = false); alter subscription " + sub;
-        switch (d6() % 3) {
-        case 0: sql += " set (synchronous_commit = off)"; break;
-        case 1: sql += " set (slot_name = none)"; break;
-        default:
-          sql += " connection 'host=127.0.0.1 port=2 dbname=postgres'";
-          break;
-        }
-        return make_text_stmt(s, sql);
+        string sub = gt::identifier("sqlsmith_sub_alt");
+        string pub1 = gt::identifier("sqlsmith_pub_alt1");
+        string pub2 = gt::identifier("sqlsmith_pub_alt2");
+        string pub3 = gt::identifier("sqlsmith_pub_alt3");
+        string port = to_string(gt::random_int(1, 65000));
+        auto alter_action = [&]() -> gt::node_ptr {
+          return gt::choice({
+            gt::text(" set (synchronous_commit = off)"),
+            gt::text(" set (slot_name = none)"),
+            gt::seq({ gt::text(" connection 'host=127.0.0.1 port="),
+                      gt::text(to_string(gt::random_int(1, 65000))),
+                      gt::text(" dbname=postgres'") }),
+            gt::seq({ gt::text(" set publication "), gt::text(pub3),
+                      gt::text(" with (refresh = false)") }),
+            gt::text(" disable"),
+          });
+        };
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create subscription "), gt::text(sub),
+          gt::text(" connection 'host=127.0.0.1 port="), gt::text(port),
+          gt::text(" dbname=postgres' publication "), gt::text(pub1),
+          gt::optional(gt::seq({ gt::text(", "), gt::text(pub2) }), 55),
+          gt::text(" with ("), random_subscription_options(true), gt::text(")"),
+          gt::text("; alter subscription "), gt::text(sub),
+          alter_action(),
+        }));
       } },
     { "alter_system", "AlterSystemStmt",
-      "ALTER SYSTEM RESET work_mem (autocommit on the disposable test cluster)",
+      "ALTER SYSTEM SET/RESET random parameter (autocommit on disposable cluster)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "alter system reset work_mem");
+        vector<gt::node_ptr> actions = {
+          gt::seq({ gt::text("set work_mem "),
+                    gt::choice({ gt::text("= "), gt::text("to ") }),
+                    gt::choice({ gt::text("'1MB'"),
+                                          gt::text("'8MB'"),
+                                          gt::text("'32MB'") }) }),
+          gt::seq({ gt::text("set statement_timeout "),
+                    gt::choice({ gt::text("= "), gt::text("to ") }),
+                    gt::choice({ gt::text("0"),
+                                          gt::text("1000") }) }),
+          gt::seq({ gt::text("set lock_timeout "),
+                    gt::choice({ gt::text("= "), gt::text("to ") }),
+                    gt::choice({ gt::text("0"),
+                                          gt::text("2500") }) }),
+          gt::text("reset work_mem"),
+          gt::text("reset statement_timeout"),
+          gt::text("reset lock_timeout"),
+        };
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("alter system "), gt::choice(actions),
+        }));
       } },
     { "copy", "CopyStmt",
-      "COPY (SELECT 1) TO STDOUT (libpq COPY OUT stream is drained)",
+      "COPY (random SELECT) TO STDOUT with random COPY options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "copy (select 1) to stdout");
+        query_spec q((prod *)0, s);
+        string query = render_prod(q);
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("copy ("), gt::text(query), gt::text(") to stdout"),
+          gt::choice({
+            gt::text(""),
+            gt::text(" with (format text)"),
+            gt::text(" with (format csv)"),
+            gt::text(" with (format csv, header true)"),
+            gt::text(" with (format csv, header false, delimiter ',', quote '\"')"),
+            gt::text(" with (format text, null 'NULL')"),
+            gt::text(" with (format csv, null '', delimiter ';')"),
+          }),
+        }));
       } },
     { "create_assertion", "CreateAssertionStmt",
       "CREATE ASSERTION (syntax registered; PostgreSQL reports not yet implemented)",
       1, true, available_syntax_only,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "create assertion " +
-                              s->stmt_uid("sqlsmith_assertion") +
-                              " check (true)");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create assertion "),
+          gt::text(gt::identifier("sqlsmith_assertion")),
+          gt::text(" check ("),
+          gt::choice({ gt::text("true"), gt::text("false"),
+                       gt::text("1 = 1"), gt::text("1 < 0") }),
+          gt::text(")"),
+        }));
       } },
     { "create_subscription", "CreateSubscriptionStmt",
-      "CREATE SUBSCRIPTION ... WITH (connect = false, create_slot = false, enabled = false)",
+      "CREATE SUBSCRIPTION with randomized publications/options (connect=false)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string sub = s->stmt_uid("sqlsmith_sub");
-        string pub = s->stmt_uid("sqlsmith_pub_sub");
-        return make_text_stmt(s, "create subscription " + sub +
-                              " connection 'host=127.0.0.1 port=1 dbname=postgres'"
-                              " publication " + pub +
-                              " with (connect = false, create_slot = false, "
-                              "enabled = false)");
+        string sub = gt::identifier("sqlsmith_sub");
+        int npubs = gt::random_int(1, 3);
+        vector<gt::node_ptr> pubs;
+        for (int i = 0; i < npubs; ++i)
+          pubs.push_back(gt::text(gt::identifier("sqlsmith_pub_sub" + to_string(i))));
+        string port = to_string(gt::random_int(1, 65000));
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create subscription "), gt::text(sub),
+          gt::text(" connection 'host=127.0.0.1 port="), gt::text(port),
+          gt::text(" dbname=postgres' publication "),
+          comma_join(std::move(pubs)),
+          gt::text(" with ("), random_subscription_options(true), gt::text(")"),
+        }));
       } },
     { "create_tablespace", "CreateTableSpaceStmt",
       "CREATE TABLESPACE (syntax registered; needs a pre-provisioned empty directory)",
       1, true, available_syntax_only,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "create tablespace " +
-                              s->stmt_uid("sqlsmith_ts") +
-                              " location '/tmp/sqlsmith_ts'");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create tablespace "),
+          gt::text(gt::identifier("sqlsmith_ts")),
+          gt::text(" location '/tmp/sqlsmith_ts'"),
+          gt::optional(gt::seq({
+            gt::text(" with (random_page_cost = "),
+            gt::choice({ gt::text("1.0"), gt::text("2.5"),
+                                  gt::text("4.0") }),
+            gt::text(")"),
+          }), 50),
+        }));
       } },
     { "create_transform", "CreateTransformStmt",
-      "CREATE FUNCTION internal IMMUTABLE + CREATE TRANSFORM ... FROM SQL",
+      "CREATE FUNCTION internal + CREATE TRANSFORM with random names/options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_tf_fn");
-        return make_text_stmt(s, "create function " + fn +
-                              "(internal) returns internal language internal "
-                              "immutable as 'int4send'; create transform for int4 "
-                              "language plpgsql (from sql with function " + fn +
-                              "(internal))");
+        string fn = gt::identifier("sqlsmith_tf_fn");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("(internal) returns internal language internal immutable as 'int4send'; "
+                   "create transform "),
+          gt::text("for int4 language plpgsql (from sql with function "),
+          gt::text(fn), gt::text("(internal))"),
+        }));
       } },
     { "createdb", "CreatedbStmt",
-      "CREATE DATABASE followed by DROP DATABASE (autocommit pair)",
+      "CREATE DATABASE + DROP DATABASE (autocommit pair) with random clauses",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string db = s->stmt_uid("sqlsmith_db");
-        return make_text_stmt(s, "create database " + db +
-                              "; drop database " + db);
+        string db = gt::identifier("sqlsmith_db");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create database "), gt::text(db),
+          gt::optional(gt::text(" with"), 50),
+          gt::choice({
+            gt::text(""),
+            gt::text(" template template1"),
+            gt::text(" template template0"),
+            gt::seq({ gt::text(" connection limit "),
+                      gt::choice({ gt::text("1"), gt::text("5"),
+                                            gt::text("20") }) }),
+          }),
+          gt::text("; drop database "), gt::text(db),
+          gt::optional(gt::text(" with (force)"), 55),
+        }));
       } },
     { "drop_subscription", "DropSubscriptionStmt",
-      "CREATE SUBSCRIPTION with slot_name=NONE + DROP SUBSCRIPTION",
+      "CREATE SUBSCRIPTION slot_name=NONE + DROP SUBSCRIPTION with random options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string sub = s->stmt_uid("sqlsmith_sub_drop");
-        string pub = s->stmt_uid("sqlsmith_pub_drop");
-        return make_text_stmt(s, "create subscription " + sub +
-                              " connection 'host=/nonexistent' publication " +
-                              pub + " with (connect = false, enabled = false, "
-                              "create_slot = false, slot_name = NONE); "
-                              "drop subscription " + sub);
+        string sub = gt::identifier("sqlsmith_sub_drop");
+        string pub = gt::identifier("sqlsmith_pub_drop");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create subscription "), gt::text(sub),
+          gt::text(" connection 'host=/nonexistent' publication "),
+          gt::text(pub), gt::text(" with ("),
+          random_subscription_options(true),
+          gt::text("); /*sqlsmith-statement-boundary*/ drop subscription "),
+          gt::optional(gt::text("if exists "), 40),
+          gt::text(sub),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 55),
+        }));
       } },
     { "drop_tablespace", "DropTableSpaceStmt",
       "DROP TABLESPACE IF EXISTS (autocommit no-op)",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "drop tablespace if exists " +
-                              s->stmt_uid("sqlsmith_ts_drop"));
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("drop tablespace if exists "),
+          gt::text(gt::identifier("sqlsmith_ts_drop")),
+        }));
       } },
     { "drop_transform", "DropTransformStmt",
-      "CREATE FUNCTION + CREATE TRANSFORM + DROP TRANSFORM",
+      "CREATE FUNCTION + CREATE TRANSFORM + DROP TRANSFORM with random options",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string fn = s->stmt_uid("sqlsmith_tf_drop_fn");
-        return make_text_stmt(s, "create function " + fn +
-                              "(internal) returns internal language internal "
-                              "immutable as 'int4send'; create transform for int4 "
-                              "language plpgsql (from sql with function " + fn +
-                              "(internal)); drop transform for int4 language plpgsql");
+        string fn = gt::identifier("sqlsmith_tf_drop_fn");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create function "), gt::text(fn),
+          gt::text("(internal) returns internal language internal immutable as 'int4send'; "
+                   "create transform for int4 language plpgsql (from sql with function "),
+          gt::text(fn), gt::text("(internal)); drop transform "),
+          gt::optional(gt::text("if exists "), 40),
+          gt::text("for int4 language plpgsql"),
+          gt::optional(gt::choice({ gt::text(" cascade"),
+                                    gt::text(" restrict") }), 55),
+        }));
       } },
     { "dropdb", "DropdbStmt",
-      "CREATE DATABASE + DROP DATABASE WITH (FORCE) (autocommit)",
+      "CREATE DATABASE + DROP DATABASE WITH (FORCE) (autocommit) with random clauses",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        string db = s->stmt_uid("sqlsmith_db_drop");
-        return make_text_stmt(s, "create database " + db +
-                              "; drop database " + db + " with (force)");
+        string db = gt::identifier("sqlsmith_db_drop");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("create database "), gt::text(db),
+          gt::optional(gt::text(" with"), 45),
+          gt::choice({
+            gt::text(""),
+            gt::text(" template template1"),
+            gt::text(" template template0"),
+          }),
+          gt::text("; drop database "), gt::text(db),
+          gt::optional(gt::text(" with (force)"), 65),
+        }));
       } },
     { "import_foreign_schema", "ImportForeignSchemaStmt",
       "IMPORT FOREIGN SCHEMA (syntax registered; needs a configured FDW handler)",
       1, true, available_syntax_only,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s, "import foreign schema public from server " +
-                              s->stmt_uid("sqlsmith_fdw_srv") +
-                              " into public");
+        string srv = gt::identifier("sqlsmith_fdw_srv");
+        string t1 = gt::identifier("sqlsmith_imp_t1");
+        string t2 = gt::identifier("sqlsmith_imp_t2");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("import foreign schema "), gt::text(random_sql_string(false)),
+          gt::choice({
+            gt::seq({ gt::text(" limit to ("), gt::text(t1),
+                      gt::text(", "), gt::text(t2), gt::text(")") }),
+            gt::seq({ gt::text(" except ("), gt::text(t1), gt::text(")") }),
+            gt::text(""),
+          }),
+          gt::text(" from server "), gt::text(srv),
+          gt::text(" into "), gt::text(gt::identifier("sqlsmith_imp_schema")),
+          gt::optional(gt::seq({
+            gt::text(" options ("), random_fdw_options(1, 2, "iopt"),
+            gt::text(")"),
+          }), 45),
+        }));
       } },
     { "sec_label", "SecLabelStmt",
       "SECURITY LABEL (syntax registered; no security label provider is loaded)",
       1, true, available_syntax_only,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_text_stmt(s,
-                              "security label on database postgres is 'sqlsmith'");
-      } }
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("security label "),
+          gt::optional(gt::seq({
+            gt::text("for "), gt::text(gt::identifier("sqlsmith_sec_provider")),
+          }), 35),
+          gt::text(" on "),
+          gt::choice({ gt::text("database postgres"),
+                       gt::text("role current_user"),
+                       gt::text("table public.t"),
+                       gt::text("column public.t.c") }),
+          gt::text(" is "), gt::text(random_sql_string(false)),
+        }));
+      } },
   };
   return families;
 }
@@ -2804,7 +4404,9 @@ vector<statement_family> ivory_statement_families()
       1, true, available_base_table,
       [](struct scope *s) -> shared_ptr<prod> {
         table *t = pick_user_base_table(s);
-        return make_text_stmt(s, "repack " + t->ident());
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("repack "), gt::text(t->ident()),
+        }));
       } },
     { "wait", "WaitStmt",
       "WAIT FOR LSN with primary_flush/standby_replay completion mode",
@@ -2812,9 +4414,18 @@ vector<statement_family> ivory_statement_families()
       [](struct scope *s) -> shared_ptr<prod> {
         const char *mode = (s->schema && s->schema->in_recovery)
           ? "standby_replay" : "primary_flush";
-        return make_text_stmt(s, "wait for lsn '0/0' with (mode " +
-                              string(mode) +
-                              ", timeout 1000, no_throw true)");
+        return make_grammar_stmt(s, gt::seq({
+          gt::text("wait for lsn "),
+          gt::choice({ gt::text("'0/0'"), gt::text("'0/1'"),
+                                gt::text("'1/A'") }),
+          gt::text(" with (mode "), gt::text(mode),
+          gt::text(", timeout "),
+          gt::choice({ gt::text("10"), gt::text("100"),
+                                gt::text("1000"), gt::text("5000") }),
+          gt::text(", no_throw "),
+          gt::choice({ gt::text("true"), gt::text("false") }),
+          gt::text(")"),
+        }));
       } }
   };
   return families;
@@ -2942,6 +4553,7 @@ bool family_autocommit(const char *name)
   return strcmp(name, "vacuum") == 0 || strcmp(name, "alter_system") == 0 ||
          strcmp(name, "createdb") == 0 || strcmp(name, "dropdb") == 0 ||
          strcmp(name, "drop_tablespace") == 0 ||
+         strcmp(name, "drop_subscription") == 0 ||
          strcmp(name, "create_tablespace") == 0 ||
          strcmp(name, "alter_database") == 0 ||
          strcmp(name, "alter_database_set") == 0 ||

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "expr.hh"
+#include "grammar_tree.hh"
 #include "prod.hh"
 #include "random.hh"
 #include "schema.hh"
@@ -30,6 +31,8 @@
 using namespace std;
 
 namespace {
+
+namespace gt = grammar_tree;
 
 int oracle_int(int lo, int hi)
 {
@@ -460,17 +463,47 @@ string oracle_next_day(const string &date, int target_mon0)
   return oracle_add_days(date, delta);
 }
 
-string oracle_check_query(const vector<string> &conditions)
+gt::node_ptr oracle_condition_node(const string &condition)
 {
-  ostringstream out;
-  out << "select case when ";
+  return gt::seq({
+    gt::text("("), gt::text(condition), gt::text(")"),
+  });
+}
+
+gt::node_ptr oracle_conditions_node(const vector<string> &conditions)
+{
+  vector<gt::node_ptr> parts;
   for (size_t i = 0; i < conditions.size(); ++i) {
     if (i)
-      out << " and ";
-    out << "(" << conditions[i] << ")";
+      parts.push_back(gt::text(" and "));
+    parts.push_back(gt::seq({
+      gt::text("("), gt::text(conditions[i]), gt::text(")"),
+    }));
   }
-  out << " then 1 else 0 end from dual";
-  return out.str();
+  return gt::seq(std::move(parts));
+}
+
+gt::node_ptr oracle_condition_tree(const vector<string> &conditions)
+{
+  gt::node_ptr conds = oracle_conditions_node(conditions);
+  gt::node_ptr core = gt::seq({
+    gt::text("select case when "), conds,
+    gt::text(" then 1 else 0 end from dual"),
+  });
+  return gt::choice({
+    core,
+    gt::seq({ gt::text("select * from ("), core, gt::text(") q") }),
+    gt::seq({ gt::text("select * from ("), core,
+              gt::text(" where 1 = 1) q") }),
+    gt::seq({ gt::text("select * from ("), core,
+              gt::text(" where rownum <= "),
+              gt::text(gt::int_literal(1, 5)), gt::text(") q") }),
+  });
+}
+
+string oracle_check_query(const vector<string> &conditions)
+{
+  return gt::render(oracle_condition_tree(conditions));
 }
 
 string oracle_check_equal(const string &expr, const string &expected)
@@ -495,56 +528,57 @@ string oracle_check_is_null(const string &expr)
 
 string oracle_select(const vector<string> &exprs)
 {
-  ostringstream list;
+  vector<gt::node_ptr> parts;
   for (size_t i = 0; i < exprs.size(); ++i) {
     if (i)
-      list << ", ";
-    // Unique aliases keep generated SELECTs valid when wrapped in an inline
-    // view; Oracle rejects duplicate derived-column names (ORA-00918).
-    list << exprs[i] << " as c" << i;
+      parts.push_back(gt::text(", "));
+    parts.push_back(gt::seq({
+      gt::text(exprs[i]), gt::text(" as c" + std::to_string(i)),
+    }));
   }
-  string l = list.str();
-  switch (oracle_int(0, 5)) {
-  case 0:
-    return "select " + l + " from dual";
-  case 1:
-    return "select " + l + " from dual where rownum <= 1";
-  case 2:
-    return "select " + l + " from (select 1 as anchor from dual) q";
-  case 3:
-    return "with q as (select 1 as anchor from dual) select " + l + " from q";
-  case 4:
-    return "select * from (select " + l + " from dual) q";
-  default:
-    return "select " + l + " from dual where 1 = 1";
-  }
+  gt::node_ptr list = gt::seq(std::move(parts));
+  gt::node_ptr base = gt::seq({
+    gt::text("select "), list, gt::text(" from dual"),
+  });
+  return gt::render(gt::choice({
+    base,
+    gt::seq({ base, gt::text(" where rownum <= "),
+              gt::text(gt::int_literal(1, 5)) }),
+    gt::seq({ gt::text("select * from ("), base, gt::text(") q") }),
+    gt::seq({ gt::text("with q as (select 1 as anchor from dual) select "),
+              list, gt::text(" from q") }),
+    gt::seq({ gt::text("select * from (select "), list,
+              gt::text(" from dual) q") }),
+    gt::seq({ base, gt::text(" where 1 = 1") }),
+    gt::seq({ gt::text("select * from ("), base,
+              gt::text(") q where rownum <= "),
+              gt::text(gt::int_literal(1, 3)) }),
+  }));
 }
 
 string oracle_vary_select(const string &base, bool allow_union = true)
 {
-  int variant = oracle_int(0, allow_union ? 5 : 4);
-  switch (variant) {
-  case 0:
-    return base;
-  case 1:
-    return "select * from (" + base + ") q";
-  case 2: {
-    // Oracle rejects WITH directly inside another WITH subquery body.
-    if (base.rfind("with ", 0) == 0)
-      return "select * from (" + base + ") q";
-    return "with q as (" + base + ") select * from q";
+  vector<gt::node_ptr> alternatives = {
+    gt::text(base),
+    gt::seq({ gt::text("select * from ("), gt::text(base),
+              gt::text(") q") }),
+    gt::seq({ gt::text("select * from ("), gt::text(base),
+              gt::text(") q where rownum <= "),
+              gt::text(gt::int_literal(1, 5)) }),
+    gt::seq({ gt::text("select * from (select * from ("),
+              gt::text(base), gt::text(") q0) q1") }),
+  };
+  bool has_with = base.rfind("with ", 0) == 0;
+  if (!has_with) {
+    alternatives.push_back(gt::seq({
+      gt::text("with q as ("), gt::text(base), gt::text(") select * from q"),
+    }));
   }
-  case 3:
-    return "select * from (" + base + ") q where rownum <= " +
-           to_string(oracle_int(1, 5));
-  case 4:
-    return "select * from (select * from (" + base + ") q0) q1";
-  default:
-    // A top-level WITH cannot follow UNION ALL without a derived wrapper.
-    if (base.rfind("with ", 0) == 0)
-      return base;
-    return base + " union all " + base;
-  }
+  if (allow_union && !has_with)
+    alternatives.push_back(gt::seq({
+      gt::text(base), gt::text(" union all "), gt::text(base),
+    }));
+  return gt::render(gt::choice(std::move(alternatives)));
 }
 
 string oracle_random_date_between(int min_year, int max_year)
@@ -620,40 +654,96 @@ string oracle_timestamp_literal_safe()
       oracle_random_date_between(1582, 9999));
 }
 
+// Compose a grammar tree for a self-check query returning 1 on success.
+gt::node_ptr oracle_select_one_tree()
+{
+  gt::node_ptr base = gt::text("select 1 from dual");
+  return gt::choice({
+    base,
+    gt::seq({ gt::text("select * from ("), base, gt::text(") q") }),
+    gt::seq({ gt::text("select * from (select * from ("), base,
+              gt::text(") q0) q1") }),
+    gt::seq({ gt::text("select 1 from dual where rownum <= "),
+              gt::text(gt::int_literal(1, 3)) }),
+    gt::seq({ gt::text("with q as (select 1 x from dual) select 1 from dual") }),
+  });
+}
+
+gt::node_ptr oracle_check_tree(const string &condition)
+{
+  auto core = gt::seq({
+    gt::text("select case when ("), gt::text(condition),
+    gt::text(") then 1 else 0 end from dual"),
+  });
+  return gt::choice({
+    core,
+    gt::seq({ gt::text("select * from ("), core, gt::text(") q") }),
+    gt::seq({ gt::text("with q as ("), core, gt::text(") select * from q") }),
+    gt::seq({ gt::text("select * from ("), core,
+              gt::text(") q where 1 = 1") }),
+    gt::seq({ gt::text("select * from ("), core,
+              gt::text(") q where rownum <= "),
+              gt::text(gt::int_literal(1, 5)) }),
+  });
+}
+
 struct oracle_package_stmt : prod {
   string text;
   oracle_package_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = oracle_name(s, "sqlsmith_pkg");
+    string name = gt::identifier("sqlsmith_pkg");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     bool replace = oracle_chance(1, 2);
     int mode = oracle_int(0, 3);
-    ostringstream out;
-    out << "create " << (replace ? "or replace " : "") << "package "
-        << name << (oracle_chance(1, 2) ? " as " : " is ");
+    string as_is = oracle_chance(1, 2) ? " as " : " is ";
+    vector<gt::node_ptr> spec_body;
     if (mode == 0) {
-      out << "function f return number;";
+      spec_body = {
+        gt::text("function f return number;"),
+      };
     } else if (mode == 1) {
-      out << "gv number := " << k
-          << "; function f return number;";
+      spec_body = {
+        gt::text("gv number := "), gt::text(std::to_string(k)),
+        gt::text("; function f return number;"),
+      };
     } else {
-      out << "procedure p(x number); function f return number;";
+      spec_body = {
+        gt::text("procedure p(x number); function f return number;"),
+      };
     }
-    out << " end;";
-    out << " create or replace package body " << name << " is ";
+    vector<gt::node_ptr> body_items;
     if (mode >= 2)
-      out << "procedure p(x number) is begin null; end;";
+      body_items.push_back(
+          gt::text("procedure p(x number) is begin null; end;"));
     if (mode == 1)
-      out << " function f return number is begin return gv; end; end;";
+      body_items.push_back(gt::text(
+          "function f return number is begin return gv; end;"));
     else
-      out << " function f return number is begin return " << k
-          << "; end; end;";
-    long long call_arg = oracle_int64_range(-1000000LL, 1000000LL);
-    if (mode >= 2)
-      out << " call " << name << ".p(" << call_arg << ");";
-    out << " select case when " << name << ".f() = " << k
-        << " then 1 else 0 end from dual";
-    text = out.str();
+      body_items.push_back(gt::seq({
+        gt::text("function f return number is begin return "),
+        gt::text(std::to_string(k)), gt::text("; end;"),
+      }));
+    vector<gt::node_ptr> parts = {
+      gt::text("create "),
+      gt::text(replace ? "or replace " : ""),
+      gt::text("package "), gt::text(name), gt::text(as_is),
+      gt::seq(std::move(spec_body)),
+      gt::text(" end;"),
+      gt::text(" create or replace package body "),
+      gt::text(name), gt::text(" is "),
+      gt::seq(std::move(body_items)),
+      gt::text(" end;"),
+    };
+    if (mode >= 2) {
+      long long call_arg = oracle_int64_range(-1000000LL, 1000000LL);
+      parts.push_back(gt::seq({
+        gt::text(" call "), gt::text(name), gt::text(".p("),
+        gt::text(std::to_string(call_arg)), gt::text(");"),
+      }));
+    }
+    parts.push_back(oracle_check_tree(
+        name + ".f() = " + std::to_string(k)));
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -663,36 +753,52 @@ struct oracle_package_body_stmt : prod {
   string text;
   oracle_package_body_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = oracle_name(s, "sqlsmith_pkgb");
+    string name = gt::identifier("sqlsmith_pkgb");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     long long delta = oracle_int64_range(-1000000LL, 1000000LL);
     long long expected = k;
     bool with_arg = oracle_chance(1, 2);
-    ostringstream out;
-    out << "create or replace package " << name << " as ";
+    string as_is = oracle_chance(1, 2) ? "as" : "is";
+    vector<gt::node_ptr> body_items;
     if (with_arg)
-      out << "function f(x number) return number; end;";
+      body_items.push_back(gt::seq({
+        gt::text("function f(x number) return number "),
+        gt::text(as_is), gt::text(" begin return x + "),
+        gt::text(std::to_string(delta)), gt::text("; end;"),
+      }));
     else
-      out << "gv number := " << k << "; function f return number; end;";
-    out << " create or replace package body " << name
-        << " as function f" << (with_arg ? "(x number)" : "")
-        << " return number " << (oracle_chance(1, 2) ? "as" : "is")
-        << " begin return ";
+      body_items.push_back(gt::seq({
+        gt::text("function f return number "),
+        gt::text(as_is), gt::text(" begin return gv; end;"),
+      }));
+    vector<gt::node_ptr> parts = {
+      gt::text("create or replace package "), gt::text(name),
+      gt::text(" as "),
+    };
     if (with_arg)
-      out << "x + " << delta << "; end; end;";
+      parts.push_back(gt::text("function f(x number) return number;"));
     else
-      out << "gv; end; end;";
+      parts.push_back(gt::seq({
+        gt::text("gv number := "), gt::text(std::to_string(k)),
+        gt::text("; function f return number;"),
+      }));
+    parts.push_back(gt::text(" end; create or replace package body "));
+    parts.push_back(gt::text(name));
+    parts.push_back(gt::text(" as "));
+    parts.push_back(gt::seq(std::move(body_items)));
+    parts.push_back(gt::text(" end;"));
     if (with_arg) {
       long long arg = oracle_int64_range(-1000000LL, 1000000LL);
       if (!oracle_add_ll(arg, delta, expected))
         expected = arg;
-      out << " select case when " << name << ".f(" << arg << ") = "
-          << expected << " then 1 else 0 end from dual";
+      parts.push_back(oracle_check_tree(
+          name + ".f(" + std::to_string(arg) + ") = " +
+          std::to_string(expected)));
     } else {
-      out << " select case when " << name << ".f() = " << expected
-          << " then 1 else 0 end from dual";
+      parts.push_back(oracle_check_tree(
+          name + ".f() = " + std::to_string(expected)));
     }
-    text = out.str();
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -702,34 +808,27 @@ struct alter_package_stmt : prod {
   string text;
   alter_package_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = oracle_name(s, "sqlsmith_pkg_alt");
+    string name = gt::identifier("sqlsmith_pkg_alt");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    out << "create or replace package " << name
-        << " as function f return number; end;"
-        << " create or replace package body " << name
-        << " as function f return number is begin return " << k
-        << "; end; end;";
-    switch (oracle_int(0, 4)) {
-    case 0:
-      out << " alter package " << name << " compile;";
-      break;
-    case 1:
-      out << " alter package " << name << " compile body;";
-      break;
-    case 2:
-      out << " alter package " << name << " compile specification;";
-      break;
-    case 3:
-      out << " alter package " << name << " noneditionable;";
-      break;
-    default:
-      out << " alter package " << name << " editionable;";
-      break;
-    }
-    out << " select case when " << name << ".f() = " << k
-        << " then 1 else 0 end from dual";
-    text = out.str();
+    vector<gt::node_ptr> alter_choices = {
+      gt::text("compile"),
+      gt::text("compile body"),
+      gt::text("compile specification"),
+      gt::text("noneditionable"),
+      gt::text("editionable"),
+    };
+    vector<gt::node_ptr> parts = {
+      gt::text("create or replace package "), gt::text(name),
+      gt::text(" as function f return number; end;"),
+      gt::text(" create or replace package body "), gt::text(name),
+      gt::text(" as function f return number is begin return "),
+      gt::text(std::to_string(k)), gt::text("; end; end;"),
+      gt::text(" alter package "), gt::text(name), gt::text(" "),
+      gt::choice(std::move(alter_choices)),
+      gt::text(";"),
+      oracle_check_tree(name + ".f() = " + std::to_string(k)),
+    };
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -739,38 +838,54 @@ struct oracle_type_body_stmt : prod {
   string text;
   oracle_type_body_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = oracle_name(s, "sqlsmith_objt");
+    string name = gt::identifier("sqlsmith_objt");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     bool with_arg = oracle_chance(1, 2);
     bool replace = oracle_chance(1, 2);
-    ostringstream out;
-    out << "create " << (replace ? "or replace " : "") << "type " << name
-        << " as object (v number";
-    if (with_arg)
-      out << ", member function f(x number) return number,"
-          << " member procedure p";
-    else
-      out << ", member function f return number";
-    out << ");";
-    out << " create or replace type body " << name << " as ";
-    if (with_arg)
-      out << "member function f(x number) return number is"
-          << " begin return v + x; end;"
-          << " member procedure p is begin null; end; end;";
-    else
-      out << "member function f return number is begin return v; end; end;";
+    vector<gt::node_ptr> spec_items = {
+      gt::text("v number"),
+    };
+    if (with_arg) {
+      spec_items.push_back(gt::text(
+          ", member function f(x number) return number"));
+      spec_items.push_back(gt::text(", member procedure p"));
+    } else {
+      spec_items.push_back(gt::text(", member function f return number"));
+    }
+    vector<gt::node_ptr> body_items;
+    if (with_arg) {
+      body_items.push_back(gt::text(
+          "member function f(x number) return number is"
+          " begin return v + x; end;"));
+      body_items.push_back(gt::text(
+          " member procedure p is begin null; end; end;"));
+    } else {
+      body_items.push_back(gt::text(
+          "member function f return number is begin return v; end; end;"));
+    }
+    vector<gt::node_ptr> parts = {
+      gt::text("create "),
+      gt::text(replace ? "or replace " : ""),
+      gt::text("type "), gt::text(name), gt::text(" as object ("),
+      gt::seq(std::move(spec_items)),
+      gt::text("); create or replace type body "),
+      gt::text(name), gt::text(" as "),
+      gt::seq(std::move(body_items)),
+    };
     if (with_arg) {
       long long x = oracle_int64_range(-1000000LL, 1000000LL);
       long long expected = k;
       if (!oracle_add_ll(k, x, expected))
         expected = k;
-      out << " select case when " << name << "(" << k << ").f(" << x
-          << ") = " << expected << " then 1 else 0 end from dual";
+      parts.push_back(oracle_check_tree(
+          name + "(" + std::to_string(k) + ").f(" +
+          std::to_string(x) + ") = " + std::to_string(expected)));
     } else {
-      out << " select case when " << name << "(" << k << ").f() = " << k
-          << " then 1 else 0 end from dual";
+      parts.push_back(oracle_check_tree(
+          name + "(" + std::to_string(k) + ").f() = " +
+          std::to_string(k)));
     }
-    text = out.str();
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2033,6 +2148,7 @@ struct oracle_package_call_stmt : prod {
   bool checked = false;
   string pkg;
   long long state_value = 0;
+  string text;
   oracle_package_call_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     if (s->schema->package_procedures.empty())
@@ -2045,22 +2161,33 @@ struct oracle_package_call_stmt : prod {
       checked = true;
       state_value = oracle_int64_range(-1000000000LL, 1000000000LL);
     }
-  }
-  bool result_checked() const override { return checked; }
-  virtual void out(ostream &out) {
-    out << "call " << pp->ident() << "(";
+    vector<gt::node_ptr> args;
     for (size_t i = 0; i < parms.size(); ++i) {
       if (i)
-        out << ", ";
-      out << "cast(" << parms[i] << " as " << pp->argtypes[i]->name << ")";
+        args.push_back(gt::text(", "));
+      gt::node_ptr raw = gt::text(parms[i]);
+      gt::node_ptr cast = gt::seq({
+        gt::text("cast("), raw, gt::text(" as "),
+        gt::text(pp->argtypes[i]->name), gt::text(")"),
+      });
+      args.push_back(gt::choice({ raw, cast, cast }));
     }
-    out << ")";
+    vector<gt::node_ptr> parts = {
+      gt::text("call "), gt::text(pp->ident()), gt::text("("),
+      gt::seq(std::move(args)), gt::text(")"),
+    };
     if (checked) {
-      out << "; call " << pkg << ".p_state_set(" << state_value
-          << "); select case when " << pkg << ".f_state_get() = "
-          << state_value << " then 1 else 0 end from dual";
+      parts.push_back(gt::seq({
+        gt::text("; call "), gt::text(pkg), gt::text(".p_state_set("),
+        gt::text(std::to_string(state_value)), gt::text(");"),
+      }));
+      parts.push_back(oracle_check_tree(
+          pkg + ".f_state_get() = " + std::to_string(state_value)));
     }
+    text = gt::render(gt::seq(std::move(parts)));
   }
+  bool result_checked() const override { return checked; }
+  virtual void out(ostream &out) { out << text; }
 };
 
 struct oracle_plsql_block_stmt : prod {
@@ -2069,7 +2196,7 @@ struct oracle_plsql_block_stmt : prod {
     scope = s;
     long long init = oracle_int64_range(-1000000LL, 1000000LL);
     long long expected = init;
-    ostringstream out;
+    vector<gt::node_ptr> op_nodes;
     int nops = oracle_int(2, 5);
     for (int i = 0; i < nops; ++i) {
       long long cand = expected;
@@ -2077,7 +2204,10 @@ struct oracle_plsql_block_stmt : prod {
       case 0: {
         long long d = oracle_int64_range(-100000LL, 100000LL);
         if (oracle_add_ll(expected, d, cand)) {
-          out << " v := v + " << d << ";";
+          op_nodes.push_back(gt::seq({
+            gt::text(" v := v + "), gt::text(std::to_string(d)),
+            gt::text(";"),
+          }));
           expected = cand;
         }
         break;
@@ -2085,7 +2215,10 @@ struct oracle_plsql_block_stmt : prod {
       case 1: {
         long long d = oracle_int64_range(-100000LL, 100000LL);
         if (oracle_add_ll(expected, -d, cand)) {
-          out << " v := v - " << d << ";";
+          op_nodes.push_back(gt::seq({
+            gt::text(" v := v - "), gt::text(std::to_string(d)),
+            gt::text(";"),
+          }));
           expected = cand;
         }
         break;
@@ -2093,7 +2226,10 @@ struct oracle_plsql_block_stmt : prod {
       case 2: {
         long long d = oracle_int64_range(-5LL, 5LL);
         if (oracle_mul_ll(expected, d, cand)) {
-          out << " v := v * " << d << ";";
+          op_nodes.push_back(gt::seq({
+            gt::text(" v := v * "), gt::text(std::to_string(d)),
+            gt::text(";"),
+          }));
           expected = cand;
         }
         break;
@@ -2106,8 +2242,20 @@ struct oracle_plsql_block_stmt : prod {
         long long nv;
         if (!oracle_add_ll(expected, take ? d : -d, nv))
           break;
-        out << " if v > " << threshold << " then v := v + " << d
-            << "; else v := v - " << d << "; end if;";
+        op_nodes.push_back(gt::choice({
+          gt::seq({
+            gt::text(" if v > "), gt::text(std::to_string(threshold)),
+            gt::text(" then v := v + "), gt::text(std::to_string(d)),
+            gt::text("; else v := v - "), gt::text(std::to_string(d)),
+            gt::text("; end if;"),
+          }),
+          gt::seq({
+            gt::text(" if "), gt::text(std::to_string(threshold)),
+            gt::text(" < v then v := v + "), gt::text(std::to_string(d)),
+            gt::text("; else v := v - "), gt::text(std::to_string(d)),
+            gt::text("; end if;"),
+          }),
+        }));
         expected = nv;
         break;
       }
@@ -2117,8 +2265,12 @@ struct oracle_plsql_block_stmt : prod {
         long long delta, nv;
         if (!oracle_mul_ll(n, d, delta) || !oracle_add_ll(expected, delta, nv))
           break;
-        out << " for i_" << i << " in 1.." << n << " loop v := v + " << d
-            << "; end loop;";
+        op_nodes.push_back(gt::seq({
+          gt::text(" for "), gt::text(gt::identifier("i", 8)),
+          gt::text(" in 1.."), gt::text(std::to_string(n)),
+          gt::text(" loop v := v + "), gt::text(std::to_string(d)),
+          gt::text("; end loop;"),
+        }));
         expected = nv;
         break;
       }
@@ -2129,8 +2281,11 @@ struct oracle_plsql_block_stmt : prod {
         if (!oracle_mul_ll(n, step, delta) ||
             !oracle_add_ll(expected, -delta, threshold))
           break;
-        out << " while v > " << threshold << " loop v := v - " << step
-            << "; end loop;";
+        op_nodes.push_back(gt::seq({
+          gt::text(" while v > "), gt::text(std::to_string(threshold)),
+          gt::text(" loop v := v - "), gt::text(std::to_string(step)),
+          gt::text("; end loop;"),
+        }));
         expected = threshold;
         break;
       }
@@ -2141,8 +2296,12 @@ struct oracle_plsql_block_stmt : prod {
         if (!oracle_add_ll(expected, d, nv) ||
             !oracle_add_ll(expected, -d, cand))
           break;
-        out << " case when v = " << threshold << " then v := v + " << d
-            << "; else v := v - " << d << "; end case;";
+        op_nodes.push_back(gt::seq({
+          gt::text(" case when v = "), gt::text(std::to_string(threshold)),
+          gt::text(" then v := v + "), gt::text(std::to_string(d)),
+          gt::text("; else v := v - "), gt::text(std::to_string(d)),
+          gt::text("; end case;"),
+        }));
         expected = threshold == expected ? nv : cand;
         break;
       }
@@ -2154,18 +2313,37 @@ struct oracle_plsql_block_stmt : prod {
         long long nv;
         if (!oracle_add_ll(expected, take ? -d : d, nv))
           break;
-        out << " if v > " << threshold << " then v := v - " << d
-            << "; else v := v + " << d << "; end if;";
+        op_nodes.push_back(gt::seq({
+          gt::text(" if v > "), gt::text(std::to_string(threshold)),
+          gt::text(" then v := v - "), gt::text(std::to_string(d)),
+          gt::text("; else v := v + "), gt::text(std::to_string(d)),
+          gt::text("; end if;"),
+        }));
         expected = nv;
         break;
       }
       }
     }
-    ostringstream all;
-    all << "declare v number := " << init
-        << "; e exception; begin" << out.str() << " if v <> " << expected
-        << " then raise e; end if; end; select 1 from dual";
-    text = all.str();
+    vector<gt::node_ptr> decls = {
+      gt::text("declare v number := "), gt::text(std::to_string(init)),
+      gt::text("; e exception;"),
+    };
+    if (oracle_chance(1, 3)) {
+      decls.push_back(gt::seq({
+        gt::text(gt::identifier("n", 10)),
+        gt::text(" number := "),
+        gt::text(std::to_string(oracle_int64_range(-1000, 1000))),
+        gt::text(";"),
+      }));
+    }
+    decls.push_back(gt::text(" begin"));
+    for (auto &op : op_nodes)
+      decls.push_back(op);
+    decls.push_back(gt::text(" if v <> "));
+    decls.push_back(gt::text(std::to_string(expected)));
+    decls.push_back(gt::text(" then raise e; end if; end;"));
+    decls.push_back(oracle_select_one_tree());
+    text = gt::render(gt::seq(std::move(decls)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2177,36 +2355,56 @@ struct oracle_plsql_cursor_stmt : prod {
     scope = s;
     long long k = oracle_int64_range(-500000000LL, 500000000LL);
     long long k2 = k + oracle_int64_range(1, 1000);
-    ostringstream cur;
-    switch (oracle_int(0, 3)) {
-    case 0:
-      cur << "declare cursor c1 is select " << k
-          << " as x from dual; e exception;"
-          << " begin for r in c1 loop if r.x <> " << k
-          << " then raise e; end if; end loop; end; select 1 from dual";
-      break;
-    case 1:
-      cur << "declare cursor c1 is select " << k
-          << " as x from dual union all select " << k2
-          << " as x from dual; cnt integer := 0; sm number := 0; e exception;"
-          << " begin for r in c1 loop cnt := cnt + 1; sm := sm + r.x;"
-          << " end loop; if cnt <> 2 or sm <> " << (k + k2)
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    case 2:
-      cur << "declare cursor c1(p number) is select p as x from dual;"
-          << " e exception; begin for r in c1(" << k
-          << ") loop if r.x <> " << k
-          << " then raise e; end if; end loop; end; select 1 from dual";
-      break;
-    default:
-      cur << "declare c sys_refcursor; v number; e exception; begin"
-          << " open c for select " << k << " as x from dual;"
-          << " fetch c into v; close c; if v <> " << k
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    text = cur.str();
+    string cur = gt::identifier("c", 12);
+    string rec = gt::identifier("r", 12);
+    string par = gt::identifier("p", 12);
+    string lit = std::to_string(k);
+    string lit2 = std::to_string(k2);
+    int total = (int)(k + k2);
+    gt::node_ptr branch0 = gt::seq({
+      gt::text("declare cursor "), gt::text(cur),
+      gt::text(" is select "), gt::text(lit), gt::text(" as x from dual; e exception;"),
+      gt::text(" begin for "), gt::text(rec), gt::text(" in "),
+      gt::text(cur), gt::text(" loop if "), gt::text(rec),
+      gt::text(".x <> "), gt::text(lit),
+      gt::text(" then raise e; end if; end loop; end;"),
+      oracle_select_one_tree(),
+    });
+    gt::node_ptr branch1 = gt::seq({
+      gt::text("declare cursor "), gt::text(cur),
+      gt::text(" is select "), gt::text(lit), gt::text(" as x from dual"),
+      gt::text(" union all select "), gt::text(lit2),
+      gt::text(" as x from dual; cnt integer := 0; sm number := 0; e exception;"),
+      gt::text(" begin for "), gt::text(rec), gt::text(" in "),
+      gt::text(cur), gt::text(" loop cnt := cnt + 1; sm := sm + "),
+      gt::text(rec), gt::text(".x; end loop; if cnt <> 2 or sm <> "),
+      gt::text(std::to_string(total)),
+      gt::text(" then raise e; end if; end;"),
+      oracle_select_one_tree(),
+    });
+    gt::node_ptr branch2 = gt::seq({
+      gt::text("declare cursor "), gt::text(cur),
+      gt::text("("), gt::text(par), gt::text(" number) is select "),
+      gt::text(par), gt::text(" as x from dual; e exception; begin for "),
+      gt::text(rec), gt::text(" in "), gt::text(cur), gt::text("("),
+      gt::text(lit), gt::text(") loop if "), gt::text(rec),
+      gt::text(".x <> "), gt::text(lit),
+      gt::text(" then raise e; end if; end loop; end;"),
+      oracle_select_one_tree(),
+    });
+    gt::node_ptr branch3 = gt::seq({
+      gt::text("declare "), gt::text(cur),
+      gt::text(" sys_refcursor; v number; e exception; begin open "),
+      gt::text(cur), gt::text(" for select "), gt::text(lit),
+      gt::text(" as x from dual; fetch "), gt::text(cur),
+      gt::text(" into v; close "), gt::text(cur),
+      gt::text("; if v <> "), gt::text(lit),
+      gt::text(" then raise e; end if; end;"),
+      oracle_select_one_tree(),
+    });
+    text = gt::render(gt::choice({
+      branch0, branch1, branch2, branch3,
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2216,31 +2414,39 @@ struct oracle_function_stmt : prod {
   string text;
   oracle_function_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    ostringstream out;
-    string name = oracle_name(s, "sqlsmith_ofn");
-    string clause = oracle_chance(1, 2) ? "as" : "is";
+    string name = gt::identifier("sqlsmith_ofn");
+    string clause = oracle_chance(1, 2) ? " as " : " is ";
     bool deterministic = oracle_chance(1, 4);
     int mode = oracle_int(0, 2);
-    out << "create ";
-    if (oracle_chance(1, 2))
-      out << "or replace ";
+    vector<gt::node_ptr> parts = {
+      gt::text("create "),
+      gt::text(oracle_chance(1, 2) ? "or replace " : ""),
+    };
     if (mode == 0) {
       long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
-      out << "function " << name << " return number " << clause
-          << " begin return " << k << "; end;";
-      out << " select case when " << name << "() = " << k
-          << " then 1 else 0 end from dual";
+      parts.push_back(gt::seq({
+        gt::text("function "), gt::text(name), gt::text(" return number"),
+        gt::text(clause), gt::text("begin return "),
+        gt::text(std::to_string(k)), gt::text("; end;"),
+      }));
+      parts.push_back(oracle_check_tree(
+          name + "() = " + std::to_string(k)));
     } else if (mode == 1) {
       long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
       long long x = oracle_int64_range(-1000000LL, 1000000LL);
       long long expected;
       if (!oracle_add_ll(x, k, expected))
         expected = k;
-      out << "function " << name << "(x number) return number "
-          << (deterministic ? "deterministic " : "") << clause
-          << " begin return x + " << k << "; end;";
-      out << " select case when " << name << "(" << x << ") = " << expected
-          << " then 1 else 0 end from dual";
+      parts.push_back(gt::seq({
+        gt::text("function "), gt::text(name),
+        gt::text("(x number) return number "),
+        gt::text(deterministic ? "deterministic " : ""),
+        gt::text(clause), gt::text("begin return x + "),
+        gt::text(std::to_string(k)), gt::text("; end;"),
+      }));
+      parts.push_back(oracle_check_tree(
+          name + "(" + std::to_string(x) + ") = " +
+          std::to_string(expected)));
     } else {
       long long k = oracle_int64_range(-1000000LL, 1000000LL);
       long long x = oracle_int64_range(-1000LL, 1000LL);
@@ -2251,14 +2457,18 @@ struct oracle_function_stmt : prod {
         product = 0;
         expected = k;
       }
-      out << "function " << name
-          << "(x number, y number) return number "
-          << (deterministic ? "deterministic " : "") << clause
-          << " begin return x * y + " << k << "; end;";
-      out << " select case when " << name << "(" << x << ", " << y
-          << ") = " << expected << " then 1 else 0 end from dual";
+      parts.push_back(gt::seq({
+        gt::text("function "), gt::text(name),
+        gt::text("(x number, y number) return number "),
+        gt::text(deterministic ? "deterministic " : ""),
+        gt::text(clause), gt::text("begin return x * y + "),
+        gt::text(std::to_string(k)), gt::text("; end;"),
+      }));
+      parts.push_back(oracle_check_tree(
+          name + "(" + std::to_string(x) + ", " +
+          std::to_string(y) + ") = " + std::to_string(expected)));
     }
-    text = out.str();
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2268,29 +2478,61 @@ struct oracle_procedure_stmt : prod {
   string text;
   oracle_procedure_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    ostringstream out;
-    string name = oracle_name(s, "sqlsmith_opro");
-    out << "create or replace procedure " << name;
-    string args;
-    int mode = oracle_int(0, 2);
-    if (mode == 0) {
-      out << "(x number)";
-      args = "(" + to_string(oracle_int64_range(-1000000LL, 1000000LL)) + ")";
-    } else if (mode == 1) {
-      out << "(x in number)";
-      args = "(" + to_string(oracle_int64_range(-1000000LL, 1000000LL)) + ")";
+    string name = gt::identifier("sqlsmith_opro");
+    int nargs = oracle_int(1, 2);
+    vector<gt::node_ptr> param_nodes, value_nodes;
+    string var1 = gt::identifier("x", 12);
+    if (nargs == 1) {
+      int kind = oracle_int(0, 1);
+      if (kind == 0) {
+        param_nodes.push_back(gt::seq({
+          gt::text(var1),
+          gt::text(oracle_chance(1, 2) ? " in number" : " number"),
+        }));
+        value_nodes.push_back(gt::text(
+            std::to_string(oracle_int64_range(-1000000LL, 1000000LL))));
+      } else {
+        param_nodes.push_back(gt::seq({
+          gt::text(var1),
+          gt::text(oracle_chance(1, 2) ? " in varchar2" : " varchar2"),
+        }));
+        value_nodes.push_back(gt::text(oracle_sql_string(
+            oracle_random_text(false, false))));
+      }
     } else {
-      string sarg = oracle_random_text(false, false);
-      if (sarg.empty())
-        sarg = "x";
-      sarg = sarg.substr(0, static_cast<size_t>(oracle_int(1, 30)));
-      out << "(x number, y varchar2)";
-      args = "(" + to_string(oracle_int64_range(-1000000LL, 1000000LL)) +
-             ", " + oracle_sql_string(sarg) + ")";
+      string var2 = gt::identifier("y", 12);
+      param_nodes.push_back(gt::seq({
+        gt::text(var1),
+        gt::text(oracle_chance(1, 2) ? " in number" : " number"),
+      }));
+      param_nodes.push_back(gt::text(", "));
+      param_nodes.push_back(gt::seq({
+        gt::text(var2),
+        gt::text(oracle_chance(1, 2) ? " in varchar2" : " varchar2"),
+      }));
+      value_nodes.push_back(gt::text(
+          std::to_string(oracle_int64_range(-1000000LL, 1000000LL))));
+      value_nodes.push_back(gt::text(", "));
+      value_nodes.push_back(gt::text(oracle_sql_string(
+          oracle_random_text(false, false))));
     }
-    out << (oracle_chance(1, 2) ? " as" : " is") << " begin null; end;"
-        << " call " << name << args << "; select 1 from dual";
-    text = out.str();
+    vector<gt::node_ptr> body_choices = {
+      gt::text(" as begin null; end;"),
+      gt::text(" is begin null; end;"),
+      gt::text(" as begin null; exception when others then null; end;"),
+      gt::text(" is begin null; exception when others then null; end;"),
+    };
+    vector<gt::node_ptr> parts = {
+      gt::text("create "),
+      gt::text(oracle_chance(1, 2) ? "or replace " : ""),
+      gt::text("procedure "), gt::text(name),
+      gt::text("("), gt::seq(std::move(param_nodes)), gt::text(") "),
+      gt::choice(std::move(body_choices)),
+      gt::text(" call "), gt::text(name), gt::text("("),
+      gt::seq(std::move(value_nodes)), gt::text(");"),
+      oracle_select_one_tree(),
+    };
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2300,7 +2542,7 @@ struct oracle_package_overload_stmt : prod {
   string text;
   oracle_package_overload_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = oracle_name(s, "sqlsmith_pkgo");
+    string name = gt::identifier("sqlsmith_pkgo");
     long long k = oracle_int64_range(-1000000LL, 1000000LL);
     long long x = oracle_int64_range(-1000000LL, 1000000LL);
     long long expected;
@@ -2310,20 +2552,31 @@ struct oracle_package_overload_stmt : prod {
     if (sarg.empty())
       sarg = "abc";
     sarg = sarg.substr(0, static_cast<size_t>(oracle_int(1, 30)));
-    ostringstream out;
-    out << "create or replace package " << name
-        << " as function f(x number) return number;"
-        << " function f(x varchar2) return varchar2;"
-        << " procedure p(x number); end;"
-        << " create or replace package body " << name
-        << " as function f(x number) return number as begin return x + "
-        << k << "; end;"
-        << " function f(x varchar2) return varchar2 as begin return x; end;"
-        << " procedure p(x number) as begin null; end; end;"
-        << " select case when " << name << ".f(" << x << ") = " << expected
-        << " and " << name << ".f(" << oracle_sql_string(sarg) << ") = "
-        << oracle_sql_string(sarg) << " then 1 else 0 end from dual";
-    text = out.str();
+    string sarg_sql = oracle_sql_string(sarg);
+    vector<gt::node_ptr> spec_items = {
+      gt::text("function f(x number) return number;"),
+      gt::text("function f(x varchar2) return varchar2;"),
+      gt::text("procedure p(x number);"),
+    };
+    vector<gt::node_ptr> body_items = {
+      gt::seq({
+        gt::text("function f(x number) return number as begin return x + "),
+        gt::text(std::to_string(k)), gt::text("; end;"),
+      }),
+      gt::text("function f(x varchar2) return varchar2 as begin return x; end;"),
+      gt::text("procedure p(x number) as begin null; end;"),
+    };
+    vector<gt::node_ptr> parts = {
+      gt::text("create or replace package "), gt::text(name),
+      gt::text(" as "), gt::seq(std::move(spec_items)), gt::text(" end;"),
+      gt::text(" create or replace package body "), gt::text(name),
+      gt::text(" as "), gt::seq(std::move(body_items)), gt::text(" end;"),
+      oracle_check_tree(
+          name + ".f(" + std::to_string(x) + ") = " +
+          std::to_string(expected) + " and " + name + ".f(" +
+          sarg_sql + ") = " + sarg_sql),
+    };
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2333,7 +2586,6 @@ struct oracle_select_into_stmt : prod {
   string text;
   oracle_select_into_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    ostringstream out;
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     string tok = oracle_random_text(false, false);
     if (tok.empty())
@@ -2341,31 +2593,80 @@ struct oracle_select_into_stmt : prod {
     tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 30)));
     string toks = oracle_sql_string(tok);
     bool no_row = oracle_chance(2, 3);
-    if (oracle_chance(1, 2)) {
-      out << "declare v number; e exception;";
-      if (no_row) {
-        out << " found boolean := false; begin begin select " << k
-            << " into v from dual where 1 = 0"
-            << "; exception when no_data_found then found := true; end;"
-            << " if not found then raise e; end if; end; select 1 from dual";
-      } else {
-        out << " begin select " << k << " into v from dual; if v <> " << k
-            << " then raise e; end if; end; select 1 from dual";
-      }
+    bool two_cols = oracle_chance(1, 2);
+    string var1 = gt::identifier("v", 12);
+    string var2 = gt::identifier("a", 12);
+    string var3 = gt::identifier("b", 12);
+    string exc = gt::identifier("e", 12);
+    string found = gt::identifier("found", 12);
+    string false_cond = oracle_pick({ "1 = 0", "2 < 1", "1 = 2",
+                                      "rownum > 1" });
+    string true_cond = oracle_pick({ "", " where 1 = 1",
+                                     " where rownum <= 1" });
+    vector<gt::node_ptr> parts = { gt::text("declare ") };
+    if (two_cols) {
+      parts.push_back(gt::seq({
+        gt::text(var2), gt::text(" number; "), gt::text(var3),
+        gt::text(" varchar2(100); "),
+      }));
     } else {
-      out << "declare a number; b varchar2(100); e exception;";
-      if (no_row) {
-        out << " found boolean := false; begin begin select " << k << ", "
-            << toks << " into a, b from dual where 1 = 0"
-            << "; exception when no_data_found then found := true; end;"
-            << " if not found then raise e; end if; end; select 1 from dual";
-      } else {
-        out << " begin select " << k << ", " << toks
-            << " into a, b from dual; if a <> " << k << " or b <> " << toks
-            << " then raise e; end if; end; select 1 from dual";
-      }
+      parts.push_back(gt::seq({
+        gt::text(var1), gt::text(" number; "),
+      }));
     }
-    text = out.str();
+    parts.push_back(gt::seq({
+      gt::text(exc), gt::text(" exception; "),
+    }));
+    if (no_row)
+      parts.push_back(gt::seq({
+        gt::text(found), gt::text(" boolean := false; "),
+      }));
+    parts.push_back(gt::text("begin "));
+    if (no_row) {
+      parts.push_back(gt::text("begin select "));
+      parts.push_back(gt::text(std::to_string(k)));
+      if (two_cols)
+        parts.push_back(gt::seq({ gt::text(", "), gt::text(toks) }));
+      parts.push_back(gt::text(" into "));
+      parts.push_back(gt::text(two_cols ? var2 : var1));
+      if (two_cols)
+        parts.push_back(gt::seq({ gt::text(", "), gt::text(var3) }));
+      parts.push_back(gt::text(" from dual where "));
+      parts.push_back(gt::text(false_cond));
+      parts.push_back(gt::seq({
+        gt::text("; exception when no_data_found then "),
+        gt::text(found), gt::text(" := true; end; if not "),
+        gt::text(found), gt::text(" then raise "), gt::text(exc),
+        gt::text("; end if; end; "),
+      }));
+      parts.push_back(oracle_select_one_tree());
+    } else {
+      parts.push_back(gt::text("begin select "));
+      parts.push_back(gt::text(std::to_string(k)));
+      if (two_cols)
+        parts.push_back(gt::seq({ gt::text(", "), gt::text(toks) }));
+      parts.push_back(gt::text(" into "));
+      parts.push_back(gt::text(two_cols ? var2 : var1));
+      if (two_cols)
+        parts.push_back(gt::seq({ gt::text(", "), gt::text(var3) }));
+      parts.push_back(gt::text(" from dual"));
+      parts.push_back(gt::text(true_cond));
+      parts.push_back(gt::text("; if "));
+      parts.push_back(gt::text(two_cols ? var2 : var1));
+      parts.push_back(gt::text(" <> "));
+      parts.push_back(gt::text(std::to_string(k)));
+      if (two_cols) {
+        parts.push_back(gt::seq({
+          gt::text(" or "), gt::text(var3), gt::text(" <> "),
+          gt::text(toks),
+        }));
+      }
+      parts.push_back(gt::seq({
+        gt::text(" then raise "), gt::text(exc), gt::text("; end if; end; "),
+      }));
+      parts.push_back(oracle_select_one_tree());
+    }
+    text = gt::render(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2386,9 +2687,12 @@ struct oracle_dual_select_stmt : prod {
       switch (oracle_int(0, 5)) {
       case 0: {
         int rows = oracle_int(1, 25);
-        string src = "select 1 v from dual";
-        for (int r = 1; r < rows; ++r)
-          src += " union all select 1 from dual";
+        gt::node_ptr row = gt::choice({
+          gt::text("select 1 v from dual"),
+          gt::text("select 1 from dual"),
+          gt::text("select 1 as v from dual where 1 = 1"),
+        });
+        string src = gt::render(gt::repeat(row, " union all ", rows, rows));
         cond = oracle_check_equal("(select count(*) from (" + src + "))",
                                   to_string(rows));
         break;
@@ -2468,18 +2772,7 @@ struct oracle_dual_select_stmt : prod {
       conds.push_back(cond);
     }
     string q = oracle_check_query(conds);
-    switch (oracle_int(0, 2)) {
-    case 0:
-      text = q;
-      break;
-    case 1:
-      text = "select * from (" + q + ") q";
-      break;
-    default:
-      text = "with base as (select 1 x from dual) " +
-             q.substr(0, q.rfind(" from dual")) + " from base";
-      break;
-    }
+    text = oracle_vary_select(q, true);
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2491,6 +2784,7 @@ struct oracle_package_block_stmt : prod {
   bool checked = false;
   string pkg;
   int state_value = 0;
+  string text;
   oracle_package_block_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     if (s->schema->package_procedures.empty())
@@ -2503,23 +2797,38 @@ struct oracle_package_block_stmt : prod {
       checked = true;
       state_value = oracle_int(-99, 99);
     }
-  }
-  bool result_checked() const override { return checked; }
-  virtual void out(ostream &out) {
-    out << "begin " << pp->ident() << "(";
+    vector<gt::node_ptr> args;
     for (size_t i = 0; i < parms.size(); ++i) {
       if (i)
-        out << ", ";
-      out << "cast(" << parms[i] << " as " << pp->argtypes[i]->name << ")";
+        args.push_back(gt::text(", "));
+      gt::node_ptr raw = gt::text(parms[i]);
+      gt::node_ptr cast = gt::seq({
+        gt::text("cast("), raw, gt::text(" as "),
+        gt::text(pp->argtypes[i]->name), gt::text(")"),
+      });
+      args.push_back(gt::choice({ raw, cast, cast }));
     }
-    out << ");";
-    if (checked)
-      out << " " << pkg << ".p_state_set(" << state_value << ");";
-    out << " end;";
-    if (checked)
-      out << " select case when " << pkg << ".f_state_get() = " << state_value
-          << " then 1 else 0 end from dual";
+    vector<gt::node_ptr> parts = {
+      gt::text("begin "), gt::text(pp->ident()), gt::text("("),
+      gt::seq(std::move(args)), gt::text(");"),
+    };
+    if (checked) {
+      parts.push_back(gt::seq({
+        gt::text(" "), gt::text(pkg), gt::text(".p_state_set("),
+        gt::text(std::to_string(state_value)), gt::text(");"),
+      }));
+    }
+    parts.push_back(gt::text(" end; "));
+    if (checked) {
+      parts.push_back(oracle_check_tree(
+          pkg + ".f_state_get() = " + std::to_string(state_value)));
+    } else {
+      parts.push_back(oracle_select_one_tree());
+    }
+    text = gt::render(gt::seq(std::move(parts)));
   }
+  bool result_checked() const override { return checked; }
+  virtual void out(ostream &out) { out << text; }
 };
 
 struct oracle_pkg_random_func_stmt : prod {
@@ -2531,54 +2840,51 @@ struct oracle_pkg_random_func_stmt : prod {
     int len = oracle_int(1, 60);
     static const char opts[] = "ULAXP";
     string opt1(1, opts[oracle_int(0, static_cast<int>(sizeof(opts)) - 2)]);
-    string cond;
-    switch (oracle_int(0, 3)) {
-    case 0: {
-      int which = oracle_int(0, 2);
-      if (which == 0)
-        cond = "(select count(*) from (select dbms_random.normal() v from dual)"
-               " where v is not null) = 1";
-      else if (which == 1)
-        cond = "(select count(*) from (select dbms_random.random() v from dual)"
-               " where v is not null) = 1";
-      else
-        cond = "(select count(*) from (select dbms_random.value() v from dual)"
-               " where v >= 0 and v <= 1) = 1";
-      break;
+    string lo = std::to_string(a), hi = std::to_string(b);
+    string lens = std::to_string(len);
+    vector<gt::node_ptr> exprs = {
+      gt::text("dbms_random.normal()"),
+      gt::text("dbms_random.random()"),
+      gt::text("dbms_random.value()"),
+      gt::seq({ gt::text("dbms_random.value("), gt::text(lo), gt::text(", "),
+                gt::text(hi), gt::text(")") }),
+      gt::seq({ gt::text("cast(dbms_random.value("), gt::text(lo),
+                gt::text(", "), gt::text(hi),
+                gt::text(") as number(28,8))") }),
+      gt::seq({ gt::text("dbms_random.string('"), gt::text(opt1),
+                gt::text("', "), gt::text(lens), gt::text(")") }),
+    };
+    vector<gt::node_ptr> conds;
+    for (size_t i = 0; i < exprs.size(); ++i) {
+      if (i == 0 || i == 1) {
+        conds.push_back(gt::seq({
+          gt::text("(select count(*) from (select "), exprs[i],
+          gt::text(" v from dual) where v is not null) = 1"),
+        }));
+      } else if (i == 2) {
+        conds.push_back(gt::seq({
+          gt::text("(select count(*) from (select "), exprs[i],
+          gt::text(" v from dual) where v >= 0 and v <= 1) = 1"),
+        }));
+      } else if (i == 3 || i == 4) {
+        conds.push_back(gt::seq({
+          gt::text("(select count(*) from (select "), exprs[i],
+          gt::text(" v from dual) where v >= "), gt::text(lo),
+          gt::text(" and v <= "), gt::text(hi), gt::text(") = 1"),
+        }));
+      } else {
+        conds.push_back(gt::seq({
+          gt::text("length("), exprs[i], gt::text(") = "), gt::text(lens),
+        }));
+      }
     }
-    case 1: {
-      string lo = to_string(a), hi = to_string(b);
-      if (oracle_chance(1, 2))
-        cond = "(select count(*) from (select dbms_random.value(" + lo +
-               ", " + hi + ") v from dual) where v >= " + lo + " and v <= " +
-               hi + ") = 1";
-      else
-        cond = "(select count(*) from (select cast(dbms_random.value(" + lo +
-               ", " + hi + ") as number(28,8)) v from dual) where v >= " +
-               lo + " and v <= " + hi + ") = 1";
-      break;
-    }
-    case 2:
-      cond = oracle_check_equal(
-          "length(dbms_random.string('" + opt1 + "', " + to_string(len) + "))",
-          to_string(len));
-      break;
-    default: {
-      int which = oracle_int(0, 2);
-      if (which == 0)
-        cond = oracle_check_equal(
-            "length(dbms_random.string('" + opt1 + "', " + to_string(len) +
-                "))",
-            to_string(len));
-      else if (which == 1)
-        cond = "(select count(*) from (select dbms_random.normal() v from dual)"
-               " where v is not null) = 1";
-      else
-        cond = "(select count(*) from (select dbms_random.random() v from dual)"
-               " where v is not null) = 1";
-      break;
-    }
-    }
+    string cond = gt::render(gt::choice({
+      gt::choice(std::move(conds)),
+      gt::seq({
+        gt::text("length(dbms_random.string('"), gt::text(opt1),
+        gt::text("', "), gt::text(lens), gt::text(")) = "), gt::text(lens),
+      }),
+    }));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -2617,54 +2923,53 @@ struct oracle_pkg_diag_func_stmt : prod {
       }
     }
     string cond;
-    switch (oracle_int(0, 6)) {
-    case 0:
-      cond = oracle_check_is_null("dbms_utility.format_error_backtrace()");
-      break;
-    case 1:
-      cond = oracle_chance(1, 2)
-                 ? oracle_check_equal("utl_match.edit_distance(" + w1s +
-                                          ", " + w2s + ")",
-                                      to_string(dist))
-                 : oracle_check_equal(
-                       "utl_match.edit_distance_similarity(" + w1s + ", " +
-                           w2s + ")",
-                       to_string(similarity));
-      break;
-    case 2:
-      cond = oracle_chance(1, 2)
-                 ? oracle_check_string("utl_url.escape(" +
-                                           oracle_sql_string(uraw) + ")",
-                                       uesc)
-                 : oracle_check_string(
-                       "utl_url.unescape(" + oracle_sql_string(uesc) +
-                           ", 'UTF8')",
-                       uraw);
-      break;
-    case 3:
-      cond = oracle_check_is_null("dbms_utility.format_error_stack()");
-      break;
-    case 4:
-      cond = oracle_check_equal("utl_match.edit_distance(" + w1s + ", " +
-                                    w1s + ")",
-                                "0");
-      break;
-    case 5:
-      cond = oracle_check_string("to_char(utl_match.jaro_winkler('abc', 'abc'))",
-                                 "1.0E+000");
-      break;
-    default:
-      cond = oracle_chance(1, 2)
-                 ? oracle_check_equal(
-                       "utl_match.edit_distance_similarity(" + w1s + ", " +
-                           w2s + ")",
-                       to_string(similarity))
-                 : oracle_check_string(
-                       "utl_url.unescape(" + oracle_sql_string(uesc) +
-                           ", 'UTF8')",
-                       uraw);
-      break;
-    }
+    vector<gt::node_ptr> cond_nodes = {
+      gt::text(oracle_check_is_null("dbms_utility.format_error_backtrace()")),
+      gt::choice({
+        gt::text(oracle_check_equal(
+            "utl_match.edit_distance(" + w1s + ", " + w2s + ")",
+            std::to_string(dist))),
+        gt::text(oracle_check_equal(
+            "utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
+            std::to_string(similarity))),
+      }),
+      gt::choice({
+        gt::text(oracle_check_string(
+            "utl_url.escape(" + oracle_sql_string(uraw) + ")", uesc)),
+        gt::text(oracle_check_string(
+            "utl_url.unescape(" + oracle_sql_string(uesc) + ", 'UTF8')",
+            uraw)),
+      }),
+      gt::text(oracle_check_is_null("dbms_utility.format_error_stack()")),
+      gt::text(oracle_check_equal(
+          "utl_match.edit_distance(" + w1s + ", " + w1s + ")", "0")),
+      gt::text(oracle_check_string(
+          "to_char(utl_match.jaro_winkler('abc', 'abc'))", "1.0E+000")),
+      gt::choice({
+        gt::text(oracle_check_equal(
+            "utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
+            std::to_string(similarity))),
+        gt::text(oracle_check_string(
+            "utl_url.unescape(" + oracle_sql_string(uesc) + ", 'UTF8')",
+            uraw)),
+      }),
+    };
+    gt::node_ptr pick_cond = gt::choice(std::move(cond_nodes));
+    cond = gt::render(gt::choice({
+      pick_cond,
+      gt::seq({ gt::text(oracle_check_equal(
+                    "utl_match.edit_distance(" + w1s + ", " + w2s + ")",
+                    std::to_string(dist))),
+                gt::text(" and "),
+                gt::text(oracle_check_is_null(
+                    "dbms_utility.format_error_stack()")) }),
+      gt::seq({ gt::text(oracle_check_string(
+                    "utl_url.escape(" + oracle_sql_string(uraw) + ")", uesc)),
+                gt::text(" and "),
+                gt::text(oracle_check_equal(
+                    "utl_match.edit_distance(" + w1s + ", " + w1s + ")",
+                    "0")) }),
+    }));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -2680,36 +2985,39 @@ struct oracle_pkg_raw_func_stmt : prod {
       tok = "abc";
     tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 40)));
     string val = oracle_sql_string(tok);
-    string raw = "utl_raw.cast_to_raw(" + val + ")";
     string hex = oracle_ascii_hex(tok);
-    string cond;
-    switch (oracle_int(0, 4)) {
-    case 0:
-      cond = oracle_chance(1, 2)
-                 ? oracle_check_string("rawtohex(" + raw + ")", hex)
-                 : oracle_check_string(
-                       "utl_raw.cast_to_varchar2(" + raw + ")", tok);
-      break;
-    case 1:
-      cond = oracle_check_string(
-          "rawtohex(utl_encode.base64_encode(" + raw + "))",
-          oracle_base64_hex(tok));
-      break;
-    case 2:
-      cond = oracle_check_string(
-          "rawtohex(utl_encode.base64_decode(utl_encode.base64_encode(" +
-              raw + ")))",
-          hex);
-      break;
-    case 3:
-      cond = oracle_check_equal("utl_raw.length(" + raw + ")",
-                                to_string(tok.size()));
-      break;
-    default:
-      cond = oracle_check_string(
-          "rawtohex(utl_raw.bit_and(" + raw + ", " + raw + "))", hex);
-      break;
-    }
+    gt::node_ptr raw = gt::choice({
+      gt::seq({ gt::text("utl_raw.cast_to_raw("), gt::text(val),
+                gt::text(")") }),
+      gt::seq({ gt::text("hextoraw('"), gt::text(hex), gt::text("')") }),
+    });
+    vector<gt::node_ptr> conds = {
+      gt::seq({
+        gt::text("rawtohex("), raw, gt::text(") = '"), gt::text(hex),
+        gt::text("'"),
+      }),
+      gt::seq({
+        gt::text("utl_raw.cast_to_varchar2("), raw, gt::text(") = "),
+        gt::text(val),
+      }),
+      gt::seq({
+        gt::text("rawtohex(utl_encode.base64_encode("), raw,
+        gt::text(")) = '"), gt::text(oracle_base64_hex(tok)), gt::text("'"),
+      }),
+      gt::seq({
+        gt::text("rawtohex(utl_encode.base64_decode(utl_encode.base64_encode("),
+        raw, gt::text("))) = '"), gt::text(hex), gt::text("'"),
+      }),
+      gt::seq({
+        gt::text("utl_raw.length("), raw, gt::text(") = "),
+        gt::text(std::to_string(tok.size())),
+      }),
+      gt::seq({
+        gt::text("rawtohex(utl_raw.bit_and("), raw, gt::text(", "), raw,
+        gt::text(")) = '"), gt::text(hex), gt::text("'"),
+      }),
+    };
+    string cond = gt::render(gt::choice(std::move(conds)));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -2722,22 +3030,37 @@ struct oracle_pkg_safe_call_stmt : prod {
     scope = s;
     string tok = oracle_token();
     int k = oracle_int(1, 10000);
-    vector<string> calls = {
-      "dbms_output.enable(" + to_string(k) + ")",
-      "dbms_output.disable()",
-      "dbms_output.put_line('" + tok + "')",
-      "dbms_output.put('" + tok + "')",
-      "dbms_output.new_line()",
-      "dbms_random.initialize(" + to_string(k) + ")",
-      "dbms_random.seed(cast(" + to_string(k) + " as number))",
-      "dbms_random.seed(cast('" + tok + "' as varchar2(12)))",
-      "dbms_random.terminate()",
-      "dbms_application_info.set_client_info('" + tok + "')",
-      "dbms_application_info.set_action('" + tok + "')",
-      "dbms_application_info.set_module('" + tok + "', 'act_" + tok + "')",
-      "utl_file.fclose_all()"
+    string ks = std::to_string(k);
+    string ts = oracle_sql_string(tok);
+    vector<gt::node_ptr> calls = {
+      gt::seq({ gt::text("dbms_output.enable("), gt::text(ks), gt::text(")") }),
+      gt::text("dbms_output.disable()"),
+      gt::seq({ gt::text("dbms_output.put_line("), gt::text(ts), gt::text(")") }),
+      gt::seq({ gt::text("dbms_output.put("), gt::text(ts), gt::text(")") }),
+      gt::text("dbms_output.new_line()"),
+      gt::seq({ gt::text("dbms_random.initialize("), gt::text(ks), gt::text(")") }),
+      gt::seq({ gt::text("dbms_random.seed(cast("), gt::text(ks),
+                gt::text(" as number))") }),
+      gt::seq({ gt::text("dbms_random.seed(cast("), gt::text(ts),
+                gt::text(" as varchar2(12)))") }),
+      gt::text("dbms_random.terminate()"),
+      gt::seq({ gt::text("dbms_application_info.set_client_info("),
+                gt::text(ts), gt::text(")") }),
+      gt::seq({ gt::text("dbms_application_info.set_action("),
+                gt::text(ts), gt::text(")") }),
+      gt::seq({ gt::text("dbms_application_info.set_module("), gt::text(ts),
+                gt::text(", "),
+                gt::text(oracle_sql_string("act_" + tok)), gt::text(")") }),
+      gt::text("utl_file.fclose_all()"),
     };
-    text = "call " + oracle_pick(calls) + "; select 1 from dual";
+    gt::node_ptr chosen = gt::choice(std::move(calls));
+    gt::node_ptr call_sql = gt::seq({
+      gt::text("call "), chosen, gt::text(";"), oracle_select_one_tree(),
+    });
+    gt::node_ptr block_sql = gt::seq({
+      gt::text("begin "), chosen, gt::text("; end;"), oracle_select_one_tree(),
+    });
+    text = gt::render(gt::choice({ call_sql, block_sql }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2751,48 +3074,54 @@ struct oracle_pkg_state_block_stmt : prod {
     if (tok.empty())
       tok = "x";
     tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 20)));
+    string toks = oracle_sql_string(tok);
+    string tok2s = oracle_sql_string(tok + "_2");
     int hour = oracle_int(0, 23);
     long long k = oracle_int64_range(1, 100000);
-    ostringstream out;
-    switch (oracle_int(0, 5)) {
-    case 0:
-      out << "declare line varchar2(4000); st integer; begin dbms_output.enable("
-          << k << "); dbms_output.put_line('" << tok
-          << "'); dbms_output.get_line(line, st); dbms_output.disable(); end;";
-      break;
-    case 1:
-      out << "declare l dbms_output.chararr; n integer := 2; begin"
-          << " dbms_output.enable(" << k
-          << "); dbms_output.put_line('" << tok
-          << "'); dbms_output.put_line('" << tok
-          << "_2'); dbms_output.get_lines(l, n); dbms_output.disable(); end;";
-      break;
-    case 2:
-      out << "declare t1 number; t2 number; begin t1 := dbms_utility.get_time();"
-          << " t2 := dbms_utility.get_time(); if t2 < t1 then "
-          << "raise_application_error(-20000, 'utility time'); end if; end;";
-      break;
-    case 3:
-      out << "declare d timestamp with time zone; begin "
-          << "dbms_scheduler.evaluate_calendar_string("
-          << "'FREQ=DAILY;BYHOUR=" << hour << "', "
-          << "to_timestamp_tz('2024-01-01 00:00:00 +00:00',"
-          << " 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), "
-          << "to_timestamp_tz('2024-01-01 00:00:00 +00:00',"
-          << " 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), d); end;";
-      break;
-    case 4:
-      out << "declare f utl_file.file_type; b boolean; begin b := "
-          << "utl_file.is_open(f); utl_file.fclose_all(); end;";
-      break;
-    default:
-      out << "declare v number; begin dbms_random.initialize(" << k
-          << "); v := dbms_random.random(); dbms_random.terminate(); "
-          << "if v is null then raise_application_error(-20000, 'random'); "
-          << "end if; end;";
-      break;
-    }
-    text = out.str() + " select 1 from dual";
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare line varchar2(4000); st integer; begin dbms_output.enable("),
+        gt::text(std::to_string(k)), gt::text("); dbms_output.put_line("),
+        gt::text(toks), gt::text("); dbms_output.get_line(line, st); dbms_output.disable(); end;"),
+      }),
+      gt::seq({
+        gt::text("declare l dbms_output.chararr; n integer := 2; begin dbms_output.enable("),
+        gt::text(std::to_string(k)), gt::text("); dbms_output.put_line("),
+        gt::text(toks), gt::text("); dbms_output.put_line("), gt::text(tok2s),
+        gt::text("); dbms_output.get_lines(l, n); dbms_output.disable(); end;"),
+      }),
+      gt::seq({
+        gt::text("declare t1 number; t2 number; begin t1 := dbms_utility.get_time();"),
+        gt::text(" t2 := dbms_utility.get_time(); if t2 < t1 then "),
+        gt::text("raise_application_error(-20000, 'utility time'); end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare d timestamp with time zone; begin dbms_scheduler.evaluate_calendar_string("),
+        gt::text("'FREQ=DAILY;BYHOUR="), gt::text(std::to_string(hour)),
+        gt::text("', to_timestamp_tz('2024-01-01 00:00:00 +00:00',"),
+        gt::text(" 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), "),
+        gt::text("to_timestamp_tz('2024-01-01 00:00:00 +00:00',"),
+        gt::text(" 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), d); end;"),
+      }),
+      gt::seq({
+        gt::text("declare f utl_file.file_type; b boolean; begin b := "),
+        gt::text("utl_file.is_open(f); utl_file.fclose_all(); end;"),
+      }),
+      gt::seq({
+        gt::text("declare v number; begin dbms_random.initialize("),
+        gt::text(std::to_string(k)),
+        gt::text("); v := dbms_random.random(); dbms_random.terminate(); "),
+        gt::text("if v is null then raise_application_error(-20000, 'random'); "),
+        gt::text("end if; end;"),
+      }),
+    };
+    text = gt::render(gt::choice({
+      gt::seq({ gt::choice(std::move(blocks)), gt::text(" "),
+                oracle_select_one_tree() }),
+      gt::seq({ gt::text("declare dummy number := "),
+                gt::text(gt::int_literal(0, 99)), gt::text("; begin null; end; "),
+                oracle_select_one_tree() }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2808,59 +3137,53 @@ struct oracle_func_conversion_stmt : prod {
     string ts = oracle_timestamp_literal();
     string yyyymmdd = date.substr(0, 4) + date.substr(5, 2) + date.substr(8, 2);
     string rand_num = oracle_number_literal();
-    vector<string> conds;
-    switch (d6() % 5) {
-    case 0:
-      conds = {oracle_check_string(
-                   "to_char(date '" + date + "', 'YYYY-MM-DD')", date),
-               oracle_check_equal(
-                   "to_number(to_char(cast(" + to_string(k) + " as number)))",
-                   to_string(k)),
-               oracle_check_string(
-                   "to_char(timestamp '" + ts +
-                       "', 'YYYY-MM-DD HH24:MI:SS')",
-                   ts)};
-      break;
-    case 1:
-      conds = {oracle_check_equal("to_number('" + num + "')", num),
-               oracle_check_equal("to_number('" + rand_num + "')", rand_num),
-               oracle_check_equal(
-                   "to_number(cast(" + to_string(k) + " as number))",
-                   to_string(k))};
-      break;
-    case 2:
-      conds = {oracle_check_equal(
-                   "to_date('" + date + "', 'YYYY-MM-DD')",
-                   "date '" + date + "'"),
-               oracle_check_equal(
-                   "to_date('" + yyyymmdd + "', 'YYYYMMDD')",
-                   "date '" + date + "'")};
-      break;
-    case 3:
-      conds = {oracle_check_equal(
-                   "to_timestamp('" + ts +
-                       "', 'YYYY-MM-DD HH24:MI:SS')",
-                   "timestamp '" + ts + "'"),
-               oracle_check_string(
-                   "to_char(sys_extract_utc(to_timestamp_tz('" + ts +
-                       " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')),"
-                       " 'YYYY-MM-DD HH24:MI:SS')",
-                   ts)};
-      break;
-    default:
-      conds = {oracle_check_equal(
-                   "to_date('" + date + "', 'YYYY-MM-DD')",
-                   "date '" + date + "'"),
-               oracle_check_string(
-                   "to_char(to_date('" + date + "', 'YYYY-MM-DD'), 'YYYY')",
-                   date.substr(0, 4)),
-               oracle_check_equal(
-                   "to_timestamp('" + ts +
-                       "', 'YYYY-MM-DD HH24:MI:SS')",
-                   "timestamp '" + ts + "'")};
-      break;
-    }
-    text = oracle_check_query_varied(conds);
+    vector<gt::node_ptr> variants;
+    variants.push_back(oracle_conditions_node({
+        oracle_check_string(
+            "to_char(date '" + date + "', 'YYYY-MM-DD')", date),
+        oracle_check_equal(
+            "to_number(to_char(cast(" + to_string(k) + " as number)))",
+            to_string(k)),
+        oracle_check_string(
+            "to_char(timestamp '" + ts +
+                "', 'YYYY-MM-DD HH24:MI:SS')",
+            ts)}));
+    variants.push_back(oracle_conditions_node({
+        oracle_check_equal("to_number('" + num + "')", num),
+        oracle_check_equal("to_number('" + rand_num + "')", rand_num),
+        oracle_check_equal(
+            "to_number(cast(" + to_string(k) + " as number))",
+            to_string(k))}));
+    variants.push_back(oracle_conditions_node({
+        oracle_check_equal(
+            "to_date('" + date + "', 'YYYY-MM-DD')",
+            "date '" + date + "'"),
+        oracle_check_equal(
+            "to_date('" + yyyymmdd + "', 'YYYYMMDD')",
+            "date '" + date + "'")}));
+    variants.push_back(oracle_conditions_node({
+        oracle_check_equal(
+            "to_timestamp('" + ts +
+                "', 'YYYY-MM-DD HH24:MI:SS')",
+            "timestamp '" + ts + "'"),
+        oracle_check_string(
+            "to_char(sys_extract_utc(to_timestamp_tz('" + ts +
+                " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')),"
+                " 'YYYY-MM-DD HH24:MI:SS')",
+            ts)}));
+    variants.push_back(oracle_conditions_node({
+        oracle_check_equal(
+            "to_date('" + date + "', 'YYYY-MM-DD')",
+            "date '" + date + "'"),
+        oracle_check_string(
+            "to_char(to_date('" + date + "', 'YYYY-MM-DD'), 'YYYY')",
+            date.substr(0, 4)),
+        oracle_check_equal(
+            "to_timestamp('" + ts +
+                "', 'YYYY-MM-DD HH24:MI:SS')",
+            "timestamp '" + ts + "'")}));
+    string cond = gt::render(gt::choice(std::move(variants)));
+    text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2877,7 +3200,7 @@ struct oracle_func_datetime_tz_stmt : prod {
     string ts = oracle_timestamp_literal();
     string sfts = oracle_timestamp_literal_safe();
     oracle_date_parts pdate = oracle_parse_date(date);
-    vector<string> conds;
+    vector<gt::node_ptr> variants;
     auto new_time_expected = [](const string &t) {
       string d = t.substr(0, 10);
       int hh = std::stoi(t.substr(11, 2));
@@ -2892,55 +3215,50 @@ struct oracle_func_datetime_tz_stmt : prod {
       std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hh, mm, ss);
       return d + " " + buf;
     };
-    switch (d6() % 4) {
-    case 0:
-      conds = {
-          oracle_check_equal("trunc(date '" + date + "')",
-                             "date '" + date + "'"),
-          oracle_check_string(
-              "to_char(trunc(timestamp '" + ts +
-                  "'), 'YYYY-MM-DD HH24:MI:SS')",
-              ts.substr(0, 10) + " 00:00:00"),
-          oracle_check_string(
-              "to_char(next_day(date '" + nextdate +
-                  "', 'MONDAY'), 'YYYY-MM-DD')",
-              oracle_next_day(nextdate, 0)),
-          oracle_check_string(
-              "to_char(next_day(date '" + nextdate +
-                  "', 1), 'YYYY-MM-DD')",
-              // Oracle NLS_TERRITORY=AMERICA maps numeric day 1 to SUNDAY.
-              oracle_next_day(nextdate, 6)),
-          oracle_check_equal(
-              "extract(year from date '" + date + "')",
-              to_string(pdate.y)),
-          oracle_check_equal(
-              "extract(month from date '" + date + "')",
-              to_string(pdate.m)),
-          oracle_check_equal(
-              "extract(day from date '" + date + "')",
-              to_string(pdate.d))};
-      break;
-    case 1:
-      conds = {
-          oracle_check_string(
-              "to_char(new_time(timestamp '" + sfts +
-                  "', 'PST', 'EST'), 'YYYY-MM-DD HH24:MI:SS')",
-              new_time_expected(sfts)),
-          oracle_check_equal(
-              "from_tz(timestamp '" + sfts + "', 'UTC')",
-              "to_timestamp_tz('" + sfts +
-                  " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')"),
-          oracle_check_equal(
-              "sys_extract_utc(to_timestamp_tz('" + sfts +
-                  " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM'))",
-              "timestamp '" + sfts + "'")};
-      break;
-    case 2: {
+    variants.push_back(oracle_conditions_node({
+        oracle_check_equal("trunc(date '" + date + "')",
+                           "date '" + date + "'"),
+        oracle_check_string(
+            "to_char(trunc(timestamp '" + ts +
+                "'), 'YYYY-MM-DD HH24:MI:SS')",
+            ts.substr(0, 10) + " 00:00:00"),
+        oracle_check_string(
+            "to_char(next_day(date '" + nextdate +
+                "', 'MONDAY'), 'YYYY-MM-DD')",
+            oracle_next_day(nextdate, 0)),
+        oracle_check_string(
+            "to_char(next_day(date '" + nextdate +
+                "', 1), 'YYYY-MM-DD')",
+            // Oracle NLS_TERRITORY=AMERICA maps numeric day 1 to SUNDAY.
+            oracle_next_day(nextdate, 6)),
+        oracle_check_equal(
+            "extract(year from date '" + date + "')",
+            to_string(pdate.y)),
+        oracle_check_equal(
+            "extract(month from date '" + date + "')",
+            to_string(pdate.m)),
+        oracle_check_equal(
+            "extract(day from date '" + date + "')",
+            to_string(pdate.d))}));
+    variants.push_back(oracle_conditions_node({
+        oracle_check_string(
+            "to_char(new_time(timestamp '" + sfts +
+                "', 'PST', 'EST'), 'YYYY-MM-DD HH24:MI:SS')",
+            new_time_expected(sfts)),
+        oracle_check_equal(
+            "from_tz(timestamp '" + sfts + "', 'UTC')",
+            "to_timestamp_tz('" + sfts +
+                " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')"),
+        oracle_check_equal(
+            "sys_extract_utc(to_timestamp_tz('" + sfts +
+                " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM'))",
+            "timestamp '" + sfts + "'")}));
+    {
       int hour = (k2 % 23) + 1;
       char hbuf[8], mbuf[8];
       std::snprintf(hbuf, sizeof(hbuf), "%02d", hour);
       std::snprintf(mbuf, sizeof(mbuf), "%02d", k2);
-      conds = {
+      variants.push_back(oracle_conditions_node({
           oracle_check_equal("to_yminterval('1-2')",
                              "numtoyminterval(14, 'MONTH')"),
           oracle_check_equal(
@@ -2951,14 +3269,12 @@ struct oracle_func_datetime_tz_stmt : prod {
               "to_dsinterval('0 " + string(hbuf) + ":00:00')"),
           oracle_check_equal(
               "numtodsinterval(" + to_string(k2) + ", 'MINUTE')",
-              "to_dsinterval('0 00:" + string(mbuf) + ":00')")};
-      break;
+              "to_dsinterval('0 00:" + string(mbuf) + ":00')")}));
     }
-    default: {
+    {
       string target = oracle_next_day(nextdate, 6); /* SUNDAY */
-      string ym_suffix = k1 == 12 ? "1-0"
-                             : "0-" + to_string(k1);
-      conds = {
+      string ym_suffix = k1 == 12 ? "1-0" : "0-" + to_string(k1);
+      variants.push_back(oracle_conditions_node({
           oracle_check_equal("trunc(date '" + date + "')",
                              "date '" + date + "'"),
           oracle_check_string(
@@ -2971,11 +3287,10 @@ struct oracle_func_datetime_tz_stmt : prod {
                   " +00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')"),
           oracle_check_equal(
               "numtoyminterval(" + to_string(k1) + ", 'MONTH')",
-              "to_yminterval('" + ym_suffix + "')")};
-      break;
+              "to_yminterval('" + ym_suffix + "')")}));
     }
-    }
-    text = oracle_check_query_varied(conds);
+    string cond = gt::render(gt::choice(std::move(variants)));
+    text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3005,97 +3320,51 @@ struct oracle_func_regexp_conditional_stmt : prod {
     string replaced = oracle_replace_digit_runs(word, "X");
     string first_digits = oracle_first_digit_run(word);
     int first_digit_pos = oracle_first_digit_pos(word);
-    string cond;
-    switch (d6() % 3) {
-    case 0:
-      switch (oracle_int(0, 8)) {
-      case 0:
-        cond = oracle_check_equal(
-            "case when regexp_like(" + wlit + ", '[0-9]+') then 1 else 0 end",
-            digits > 0 ? "1" : "0");
-        break;
-      case 1:
-        cond = oracle_check_equal(
-            "case when regexp_like(" + wlit + ", 'A', 'i') then 1 else 0 end",
-            upper_a > 0 ? "1" : "0");
-        break;
-      case 2:
-        cond = oracle_check_string("regexp_substr(" + wlit + ", '[0-9]+')",
-                                   first_digits);
-        break;
-      case 3:
-        cond = oracle_check_string(
-            "regexp_substr(" + wlit + ", '[0-9]+', 1, 1)", first_digits);
-        break;
-      case 4:
-        cond = oracle_check_equal("regexp_instr(" + wlit + ", '[0-9]+')",
-                                  to_string(first_digit_pos));
-        break;
-      case 5:
-        cond = oracle_check_equal(
-            "regexp_instr(" + wlit + ", '[0-9]+', 1, 1)",
-            to_string(first_digit_pos));
-        break;
-      case 6:
-        cond = oracle_check_string(
-            "regexp_replace(" + wlit + ", '[0-9]+', 'X')", replaced);
-        break;
-      case 7:
-        cond = oracle_check_string(
-            "regexp_replace(" + wlit + ", '[0-9]+', 'X', 1, 0, 'i')", replaced);
-        break;
-      default:
-        cond = oracle_check_equal("regexp_count(" + wlit + ", '[0-9]')",
-                                  to_string(digits));
-        break;
-      }
-      break;
-    case 1:
-      switch (oracle_int(0, 6)) {
-      case 0: {
-        string small = oracle_small_number();
-        cond = oracle_check_equal(
-            "nvl(cast(null as integer), " + small + ")", small);
-        break;
-      }
-      case 1:
-        cond = oracle_check_equal(
-            "nvl(cast(" + to_string(k) + " as integer), 7)",
-            to_string(k));
-        break;
-      case 2:
-        cond = oracle_check_string("nvl2(cast(null as integer), 'a', 'b')",
-                                   "b");
-        break;
-      case 3:
-        cond = oracle_check_string(
-            "nvl2(cast(" + to_string(k) + " as integer), 'a', 'b')", "a");
-        break;
-      case 4: {
-        string expected = k == 0 ? "a" : (k == 1 ? "b" : "c");
-        cond = oracle_check_string(
-            "decode(" + to_string(k) + ", 0, 'a', 1, 'b', 'c')", expected);
-        break;
-      }
-      case 5:
-        cond = oracle_check_string("decode(null, 0, 'a', 'z')", "z");
-        break;
-      default:
-        cond = oracle_check_equal("vsize(" + oracle_sql_string(tok) + ")",
-                                  to_string(tok.size()));
-        break;
-      }
-      break;
-    default:
-      if (oracle_int(0, 1))
-        cond = oracle_check_equal("regexp_count(" + wlit + ", '[a-z]')",
-                                  to_string(lowers));
-      else
-        cond = oracle_check_equal(
-            "case when regexp_like(" + wlit + ", '[a-z]+') then 1 else 0 end",
-            lowers > 0 ? "1" : "0");
-      break;
-    }
+    vector<gt::node_ptr> variants;
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "case when regexp_like(" + wlit + ", '[0-9]+') then 1 else 0 end",
+        digits > 0 ? "1" : "0")}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "case when regexp_like(" + wlit + ", 'A', 'i') then 1 else 0 end",
+        upper_a > 0 ? "1" : "0")}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "regexp_substr(" + wlit + ", '[0-9]+')", first_digits)}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "regexp_substr(" + wlit + ", '[0-9]+', 1, 1)", first_digits)}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "regexp_instr(" + wlit + ", '[0-9]+')",
+        to_string(first_digit_pos))}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "regexp_instr(" + wlit + ", '[0-9]+', 1, 1)",
+        to_string(first_digit_pos))}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "regexp_replace(" + wlit + ", '[0-9]+', 'X')", replaced)}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "regexp_replace(" + wlit + ", '[0-9]+', 'X', 1, 0, 'i')", replaced)}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "regexp_count(" + wlit + ", '[0-9]')", to_string(digits))}));
+    string small = oracle_small_number();
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "nvl(cast(null as integer), " + small + ")", small)}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "nvl(cast(" + to_string(k) + " as integer), 7)", to_string(k))}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "nvl2(cast(null as integer), 'a', 'b')", "b")}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "nvl2(cast(" + to_string(k) + " as integer), 'a', 'b')", "a")}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "decode(" + to_string(k) + ", 0, 'a', 1, 'b', 'c')",
+        k == 0 ? "a" : (k == 1 ? "b" : "c"))}));
+    variants.push_back(oracle_conditions_node({oracle_check_string(
+        "decode(null, 0, 'a', 'z')", "z")}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "vsize(" + oracle_sql_string(tok) + ")", to_string(tok.size()))}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "regexp_count(" + wlit + ", '[a-z]')", to_string(lowers))}));
+    variants.push_back(oracle_conditions_node({oracle_check_equal(
+        "case when regexp_like(" + wlit + ", '[a-z]+') then 1 else 0 end",
+        lowers > 0 ? "1" : "0")}));
+    string cond = gt::render(gt::choice(std::move(variants)));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -3117,90 +3386,56 @@ struct oracle_sys_function_matrix_stmt : prod {
     string w1s = oracle_sql_string(w1);
     string w2s = oracle_sql_string(w2);
     string raw = "sys.utl_raw.cast_to_raw(" + w1s + ")";
-    string cond;
-    switch (oracle_int(0, 3)) {
-    case 0: {
+    vector<gt::node_ptr> variants;
+    {
       string sub = w1.substr(1, 3);
       string rev = w1;
       std::reverse(rev.begin(), rev.end());
-      switch (oracle_int(0, 4)) {
-      case 0:
-        cond = oracle_check_string("sys.utl_raw.cast_to_varchar2(" + raw + ")",
-                                   w1);
-        break;
-      case 1:
-        cond = oracle_check_equal("sys.utl_raw.length(" + raw + ")",
-                                  to_string(w1.size()));
-        break;
-      case 2:
-        cond = oracle_check_string(
-            "rawtohex(sys.utl_raw.substr(" + raw + ", 2, 3))",
-            oracle_ascii_hex(sub));
-        break;
-      case 3:
-        cond = oracle_check_string("rawtohex(sys.utl_raw.reverse(" + raw + "))",
-                                   oracle_ascii_hex(rev));
-        break;
-      default:
-        cond = oracle_check_string("rawtohex(" + raw + ")",
-                                   oracle_ascii_hex(w1));
-        break;
-      }
-      break;
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "sys.utl_raw.cast_to_varchar2(" + raw + ")", w1)}));
+      variants.push_back(oracle_conditions_node({oracle_check_equal(
+          "sys.utl_raw.length(" + raw + ")", to_string(w1.size()))}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "rawtohex(sys.utl_raw.substr(" + raw + ", 2, 3))",
+          oracle_ascii_hex(sub))}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "rawtohex(sys.utl_raw.reverse(" + raw + "))",
+          oracle_ascii_hex(rev))}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "rawtohex(" + raw + ")", oracle_ascii_hex(w1))}));
     }
-    case 1: {
+    {
       int dist = oracle_levenshtein(w1, w2);
       int maxlen = static_cast<int>(std::max(w1.size(), w2.size()));
       int sim = dist == 0 ? 100 : std::max(0, 100 - (100 * dist) / maxlen);
-      switch (oracle_int(0, 3)) {
-      case 0:
-        cond = oracle_check_equal(
-            "sys.utl_match.edit_distance(" + w1s + ", " + w2s + ")",
-            to_string(dist));
-        break;
-      case 1:
-        cond = oracle_check_equal(
-            "sys.utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
-            to_string(sim));
-        break;
-      case 2:
-        cond = "sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
-               ") >= 0 and sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
-               ") <= 1";
-        break;
-      default:
-        cond = "sys.utl_match.jaro_winkler_similarity(" + w1s + ", " + w2s +
-               ") >= 0 and sys.utl_match.jaro_winkler_similarity(" + w1s +
-               ", " + w2s + ") <= 100";
-        break;
-      }
-      break;
+      variants.push_back(oracle_conditions_node({oracle_check_equal(
+          "sys.utl_match.edit_distance(" + w1s + ", " + w2s + ")",
+          to_string(dist))}));
+      variants.push_back(oracle_conditions_node({oracle_check_equal(
+          "sys.utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
+          to_string(sim))}));
+      variants.push_back(oracle_condition_node(
+          "sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
+          ") >= 0 and sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
+          ") <= 1"));
+      variants.push_back(oracle_condition_node(
+          "sys.utl_match.jaro_winkler_similarity(" + w1s + ", " + w2s +
+          ") >= 0 and sys.utl_match.jaro_winkler_similarity(" + w1s +
+          ", " + w2s + ") <= 100"));
     }
-    case 2: {
+    {
       string enc = oracle_base64_hex(w1);
-      switch (oracle_int(0, 2)) {
-      case 0:
-        cond = oracle_check_string(
-            "rawtohex(sys.utl_encode.base64_encode(" + raw + "))", enc);
-        break;
-      case 1:
-        cond = oracle_check_string(
-            "sys.utl_raw.cast_to_varchar2(sys.utl_encode.base64_decode("
-            "sys.utl_encode.base64_encode(" +
-                raw + ")))",
-            w1);
-        break;
-      default:
-        cond = oracle_check_string(
-            "rawtohex(sys.utl_encode.base64_decode("
-            "sys.utl_encode.base64_encode(" +
-                raw + ")))",
-            oracle_ascii_hex(w1));
-        break;
-      }
-      break;
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "rawtohex(sys.utl_encode.base64_encode(" + raw + "))", enc)}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "sys.utl_raw.cast_to_varchar2(sys.utl_encode.base64_decode("
+          "sys.utl_encode.base64_encode(" + raw + ")))", w1)}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "rawtohex(sys.utl_encode.base64_decode("
+          "sys.utl_encode.base64_encode(" + raw + ")))",
+          oracle_ascii_hex(w1))}));
     }
-    default: {
+    {
       int op = oracle_int(0, 3);
       int n = oracle_int(1, 8);
       string b1, b2, br;
@@ -3217,25 +3452,23 @@ struct oracle_sys_function_matrix_stmt : prod {
       string hx1 = "hextoraw('" + h1 + "')";
       string hx2 = "hextoraw('" + h2 + "')";
       if (op == 0)
-        cond = oracle_check_string(
+        variants.push_back(oracle_conditions_node({oracle_check_string(
             "rawtohex(sys.utl_raw.bit_and(" + hx1 + ", " + hx2 + "))",
-            oracle_ascii_hex(br));
+            oracle_ascii_hex(br))}));
       else if (op == 1)
-        cond = oracle_check_string(
+        variants.push_back(oracle_conditions_node({oracle_check_string(
             "rawtohex(sys.utl_raw.bit_or(" + hx1 + ", " + hx2 + "))",
-            oracle_ascii_hex(br));
+            oracle_ascii_hex(br))}));
       else if (op == 2)
-        cond = oracle_check_string(
+        variants.push_back(oracle_conditions_node({oracle_check_string(
             "rawtohex(sys.utl_raw.bit_xor(" + hx1 + ", " + hx2 + "))",
-            oracle_ascii_hex(br));
+            oracle_ascii_hex(br))}));
       else
-        cond = oracle_check_string(
+        variants.push_back(oracle_conditions_node({oracle_check_string(
             "rawtohex(sys.utl_raw.convert(" + raw +
-                ", 'US7ASCII', 'US7ASCII'))",
-            oracle_ascii_hex(w1));
-      break;
+            ", 'US7ASCII', 'US7ASCII'))", oracle_ascii_hex(w1))}));
     }
-    }
+    string cond = gt::render(gt::choice(std::move(variants)));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -3259,60 +3492,41 @@ struct oracle_func_sys_extra_stmt : prod {
       pos2 = static_cast<int>(word.find(needle, static_cast<size_t>(pos))) + 1;
     string ws = oracle_sql_string(word);
     string ns = oracle_sql_string(string(1, needle));
-    string cond;
-    switch (oracle_int(0, 4)) {
-    case 0: {
+    vector<gt::node_ptr> variants;
+    {
       int start = oracle_int(1, static_cast<int>(word.size()));
       int len = oracle_int(1, 6);
       string sub = word.substr(static_cast<size_t>(start - 1),
                                static_cast<size_t>(len));
-      switch (oracle_int(0, 2)) {
-      case 0:
-        cond = oracle_check_equal("instrb(" + ws + ", " + ns + ")",
-                                  to_string(pos));
-        break;
-      case 1:
-        cond = oracle_check_equal("instrb(" + ws + ", " + ns + ", 1, 2)",
-                                  to_string(pos2));
-        break;
-      default:
-        cond = oracle_check_string("substrb(" + ws + ", " + to_string(start) +
-                                       ", " + to_string(len) + ")",
-                                   sub);
-        break;
-      }
-      break;
+      variants.push_back(oracle_conditions_node({oracle_check_equal(
+          "instrb(" + ws + ", " + ns + ")", to_string(pos))}));
+      variants.push_back(oracle_conditions_node({oracle_check_equal(
+          "instrb(" + ws + ", " + ns + ", 1, 2)", to_string(pos2))}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "substrb(" + ws + ", " + to_string(start) + ", " +
+          to_string(len) + ")", sub)}));
     }
-    case 1: {
-      switch (oracle_int(0, 3)) {
-      case 0:
-        cond = "(to_binary_double('" + to_string(k) + ".5')) = (" +
-               to_string(k) + ".5)";
-        break;
-      case 1:
-        cond = "(to_binary_double(cast(" + to_string(k) + " as number))) = (" +
-               to_string(k) + ")";
-        break;
-      case 2:
-        cond = "(to_binary_float('" + to_string(k) + ".25')) = (" +
-               to_string(k) + ".25)";
-        break;
-      default: {
-        int nh = oracle_int(1, 16);
-        string hex;
-        for (int i = 0; i < nh; ++i) {
-          static const char hd[] = "0123456789ABCDEF";
-          hex += hd[oracle_int(0, 15)];
-        }
-        string expected_hex = nh % 2 ? "0" + hex : hex;
-        cond = oracle_check_string("rawtohex(hextoraw('" + hex + "'))",
-                                   expected_hex);
-        break;
+    {
+      variants.push_back(oracle_condition_node(
+          "(to_binary_double('" + to_string(k) + ".5')) = (" +
+          to_string(k) + ".5)"));
+      variants.push_back(oracle_condition_node(
+          "(to_binary_double(cast(" + to_string(k) + " as number))) = (" +
+          to_string(k) + ")"));
+      variants.push_back(oracle_condition_node(
+          "(to_binary_float('" + to_string(k) + ".25')) = (" +
+          to_string(k) + ".25)"));
+      int nh = oracle_int(1, 16);
+      string hex;
+      for (int i = 0; i < nh; ++i) {
+        static const char hd[] = "0123456789ABCDEF";
+        hex += hd[oracle_int(0, 15)];
       }
-      }
-      break;
+      string expected_hex = nh % 2 ? "0" + hex : hex;
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "rawtohex(hextoraw('" + hex + "'))", expected_hex)}));
     }
-    case 2: {
+    {
       string date = oracle_date_literal_safe();
       int hh = oracle_int(0, 14);
       int mm = oracle_int(0, 3) * 15;
@@ -3321,43 +3535,28 @@ struct oracle_func_sys_extra_stmt : prod {
                     (hh == 0 && mm == 0) || oracle_chance(1, 2) ? '+' : '-',
                     hh, mm);
       string tz(zbuf);
-      switch (oracle_int(0, 3)) {
-      case 0:
-        cond = oracle_check_equal("months_between(date '" + date +
-                                      "', date '" + date + "')",
-                                  "0");
-        break;
-      case 1:
-        cond = oracle_check_string("tz_offset('" + tz + "')", tz);
-        break;
-      case 2:
-        cond = oracle_check_string("tz_offset('UTC')", "+00:00");
-        break;
-      default:
-        cond = oracle_check_string(
-            "to_char(months_between(date '2024-03-15',"
-            " date '2024-02-14'))",
-            "1.03225806451612903225806451612903225806");
-        break;
-      }
-      break;
+      variants.push_back(oracle_conditions_node({oracle_check_equal(
+          "months_between(date '" + date + "', date '" + date + "')",
+          "0")}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "tz_offset('" + tz + "')", tz)}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "tz_offset('UTC')", "+00:00")}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "to_char(months_between(date '2024-03-15',"
+          " date '2024-02-14'))",
+          "1.03225806451612903225806451612903225806")}));
     }
-    default: {
+    {
       string val = to_string(oracle_int(2, 999));
-      if (oracle_int(0, 1)) {
-        cond = oracle_check_string(
-            "extractvalue(xmltype('<a><b>" + val + "</b></a>'), '/a/b')",
-            val);
-      } else {
-        cond = oracle_check_string(
-            "extractvalue(updatexml(xmltype('<a><b>1</b></a>'),"
-            " '/a/b/text()', '" +
-                val + "'), '/a/b')",
-            val);
-      }
-      break;
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "extractvalue(xmltype('<a><b>" + val + "</b></a>'), '/a/b')",
+          val)}));
+      variants.push_back(oracle_conditions_node({oracle_check_string(
+          "extractvalue(updatexml(xmltype('<a><b>1</b></a>'),"
+          " '/a/b/text()', '" + val + "'), '/a/b')", val)}));
     }
-    }
+    string cond = gt::render(gt::choice(std::move(variants)));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -3369,29 +3568,29 @@ struct oracle_pct_type_stmt : prod {
   oracle_pct_type_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    switch (oracle_int(0, 2)) {
-    case 0:
-      out << "declare v dual.dummy%type; r dual%rowtype; n integer := " << k
-          << "; e exception; begin select dummy into v from dual;"
-          << " select * into r from dual;"
-          << " if v <> r.dummy or v <> 'X' or n <> " << k
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    case 1:
-      out << "declare r dual%rowtype; e exception; begin"
-          << " select * into r from dual;"
-          << " if r.dummy <> 'X' then raise e; end if; end;"
-          << " select 1 from dual";
-      break;
-    default:
-      out << "declare r dual%rowtype; v dual.dummy%type; e exception; begin"
-          << " select * into r from dual; v := r.dummy;"
-          << " if v <> 'X' or r.dummy <> 'X' then raise e; end if; end;"
-          << " select 1 from dual";
-      break;
-    }
-    text = out.str();
+    string ks = std::to_string(k);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare v dual.dummy%type; r dual%rowtype; n integer := "),
+        gt::text(ks), gt::text("; e exception; begin select dummy into v from dual;"),
+        gt::text(" select * into r from dual; if v <> r.dummy or v <> 'X' or n <> "),
+        gt::text(ks), gt::text(" then raise e; end if; end;"),
+      }),
+      gt::text("declare r dual%rowtype; e exception; begin select * into r from dual;"
+               " if r.dummy <> 'X' then raise e; end if; end;"),
+      gt::text("declare r dual%rowtype; v dual.dummy%type; e exception; begin"
+               " select * into r from dual; v := r.dummy;"
+               " if v <> 'X' or r.dummy <> 'X' then raise e; end if; end;"),
+    };
+    gt::node_ptr block_choice = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare dummy number := "), gt::text(gt::int_literal(0, 99)),
+        gt::text("; begin null; end; "), block_choice, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3407,32 +3606,52 @@ struct oracle_record_type_stmt : prod {
       tok = "r";
     tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 20)));
     string toks = oracle_sql_string(tok);
-    ostringstream out;
-    switch (oracle_int(0, 2)) {
-    case 0:
-      out << "declare type rt is record (a integer, b varchar2(20)); r rt;"
-          << " e exception; begin r.a := " << k << "; r.b := " << toks
-          << "; if r.a <> " << k << " or r.b <> " << toks
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    case 1: {
-      string date = oracle_date_literal_safe();
-      out << "declare type rt is record (a integer, b varchar2(20), c date);"
-          << " r rt; e exception; begin r.a := " << k << "; r.b := " << toks
-          << "; r.c := date '" << date << "'; if r.a <> " << k
-          << " or r.b <> " << toks << " or r.c <> date '" << date
-          << "' then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    default:
-      out << "declare type rt is record (a integer, b varchar2(20));"
-          << " r1 rt; r2 rt; e exception; begin r1.a := " << k
-          << "; r1.b := " << toks << "; r2 := r1; if r2.a <> " << k
-          << " or r2.b <> " << toks
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    text = out.str();
+    string ks = std::to_string(k);
+    string date = oracle_date_literal_safe();
+    string rt = gt::identifier("rt", 20);
+    string rname = gt::identifier("r", 20);
+    string r2name = gt::identifier("r2", 20);
+    string dt = gt::identifier("d", 16);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare type "), gt::text(rt),
+        gt::text(" is record (a integer, b varchar2(20)); "),
+        gt::text(rname), gt::text(" "), gt::text(rt),
+        gt::text("; e exception; begin "), gt::text(rname), gt::text(".a := "),
+        gt::text(ks), gt::text("; "), gt::text(rname), gt::text(".b := "),
+        gt::text(toks), gt::text("; if "), gt::text(rname), gt::text(".a <> "),
+        gt::text(ks), gt::text(" or "), gt::text(rname), gt::text(".b <> "),
+        gt::text(toks), gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare type "), gt::text(rt),
+        gt::text(" is record (a integer, b varchar2(20), c date); "),
+        gt::text(rname), gt::text(" "), gt::text(rt),
+        gt::text("; e exception; begin "), gt::text(rname), gt::text(".a := "),
+        gt::text(ks), gt::text("; "), gt::text(rname), gt::text(".b := "),
+        gt::text(toks), gt::text("; "), gt::text(rname), gt::text(".c := date '"),
+        gt::text(date), gt::text("'; if "), gt::text(rname), gt::text(".a <> "),
+        gt::text(ks), gt::text(" or "), gt::text(rname), gt::text(".b <> "),
+        gt::text(toks), gt::text(" or "), gt::text(rname),
+        gt::text(".c <> date '"), gt::text(date), gt::text("' then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare type "), gt::text(rt),
+        gt::text(" is record (a integer, b varchar2(20)); "),
+        gt::text(rname), gt::text(" "), gt::text(rt), gt::text("; "),
+        gt::text(r2name), gt::text(" "), gt::text(rt),
+        gt::text("; e exception; begin "), gt::text(rname), gt::text(".a := "),
+        gt::text(ks), gt::text("; "), gt::text(rname), gt::text(".b := "),
+        gt::text(toks), gt::text("; "), gt::text(r2name), gt::text(" := "),
+        gt::text(rname), gt::text("; if "), gt::text(r2name), gt::text(".a <> "),
+        gt::text(ks), gt::text(" or "), gt::text(r2name), gt::text(".b <> "),
+        gt::text(toks), gt::text(" then raise e; end if; end;"),
+      }),
+    };
+    text = gt::render(gt::seq({
+      gt::choice(std::move(blocks)), gt::text(" "),
+      oracle_select_one_tree(),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3448,46 +3667,57 @@ struct oracle_exception_block_stmt : prod {
     tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 30)));
     string toks = oracle_sql_string(tok);
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    switch (oracle_int(0, 4)) {
-    case 0:
-      out << "declare e exception; flag integer := 0; begin begin raise e;"
-          << " exception when e then flag := 1; end;"
-          << " if flag <> 1 then raise_application_error(-20001, 'flag');"
-          << " end if; end; select 1 from dual";
-      break;
-    case 1:
-      out << "declare flag integer := 0; begin begin"
-          << " raise_application_error(-20002, " << toks << ");"
-          << " exception when others then flag := 1; end;"
-          << " if flag <> 1 then raise_application_error(-20003, 'flag');"
-          << " end if; end; select 1 from dual";
-      break;
-    case 2:
-      out << "declare e exception; pragma exception_init(e, -20001);"
-          << " flag integer := 0; begin begin"
-          << " raise_application_error(-20001, 'mapped');"
-          << " exception when e then flag := 1; end;"
-          << " if flag <> 1 then raise_application_error(-20004, 'flag');"
-          << " end if; end; select 1 from dual";
-      break;
-    case 3:
-      out << "declare flag integer := 0; begin begin begin"
-          << " raise_application_error(-20002, " << toks << ");"
-          << " exception when others then raise; end;"
-          << " exception when others then flag := 1; end;"
-          << " if flag <> 1 then raise_application_error(-20005, 'flag');"
-          << " end if; end; select 1 from dual";
-      break;
-    default:
-      out << "declare v integer; flag integer := 0; begin begin select " << k
-          << " into v from dual where 1 = 2;"
-          << " exception when no_data_found then flag := 1; end;"
-          << " if flag <> 1 then raise_application_error(-20006, 'flag');"
-          << " end if; end; select 1 from dual";
-      break;
-    }
-    text = out.str();
+    int err1 = oracle_int(-20999, -20200);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare e exception; flag integer := 0; begin begin raise e;"),
+        gt::text(" exception when e then flag := 1; end;"),
+        gt::text(" if flag <> 1 then raise_application_error(-20001, 'flag');"),
+        gt::text(" end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare flag integer := 0; begin begin raise_application_error("),
+        gt::text(std::to_string(err1)), gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then flag := 1; end;"),
+        gt::text(" if flag <> 1 then raise_application_error(-20003, 'flag');"),
+        gt::text(" end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare e exception; pragma exception_init(e, "),
+        gt::text(std::to_string(err1)), gt::text("); flag integer := 0;"),
+        gt::text(" begin begin raise_application_error("),
+        gt::text(std::to_string(err1)), gt::text(", "), gt::text(toks),
+        gt::text("); exception when e then flag := 1; end;"),
+        gt::text(" if flag <> 1 then raise_application_error(-20004, 'flag');"),
+        gt::text(" end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare flag integer := 0; begin begin begin"),
+        gt::text(" raise_application_error("), gt::text(std::to_string(err1)),
+        gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then raise; end;"),
+        gt::text(" exception when others then flag := 1; end;"),
+        gt::text(" if flag <> 1 then raise_application_error(-20005, 'flag');"),
+        gt::text(" end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare v integer; flag integer := 0; begin begin select "),
+        gt::text(std::to_string(k)),
+        gt::text(" into v from dual where 1 = 2;"),
+        gt::text(" exception when no_data_found then flag := 1; end;"),
+        gt::text(" if flag <> 1 then raise_application_error(-20006, 'flag');"),
+        gt::text(" end if; end;"),
+      }),
+    };
+    gt::node_ptr block_choice = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare dummy number := "), gt::text(gt::int_literal(0, 99)),
+        gt::text("; begin null; end; "), block_choice, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3501,46 +3731,52 @@ struct oracle_plsql_control_stmt : prod {
                       ? oracle_int64_range(-10LL, 10LL)
                       : oracle_int64_range(-1000000000LL, 1000000000LL);
     int n = oracle_int(1, 20);
-    ostringstream out;
-    switch (oracle_int(0, 3)) {
-    case 0: {
-      int expected = k == 0 ? 0 : (k == 1 ? 1 : (k == 2 ? 2 : 9));
-      out << "declare v integer := " << k
-          << "; res integer := 0; e exception; begin case v"
-          << " when 0 then res := 0; when 1 then res := 1;"
-          << " when 2 then res := 2; else res := 9; end case;"
-          << " if res <> " << expected
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    case 1:
-      out << "declare cnt integer := 0; e exception; begin"
-          << " for i in reverse 1.." << n << " loop cnt := cnt + 1;"
-          << " end loop; if cnt <> " << n
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    case 2: {
-      long long kk = oracle_int64_range(-1000000000LL, 1000000000LL);
-      out << "declare v integer := " << kk
-          << "; e exception; begin begin v := v + " << n << "; end;"
-          << " if v <> " << (kk + n)
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    default: {
-      long long v = oracle_chance(1, 4)
-                        ? oracle_int64_range(-10LL, 10LL)
-                        : oracle_int64_range(-1000000000LL, 1000000000LL);
-      int expected = v < 0 ? -1 : (v == 0 ? 0 : (v < 5 ? 1 : 2));
-      out << "declare v integer := " << v
-          << "; res integer := 0; e exception; begin if v < 0 then res := -1;"
-          << " elsif v = 0 then res := 0; elsif v < 5 then res := 1;"
-          << " else res := 2; end if; if res <> " << expected
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    }
-    text = out.str();
+    int expected = k == 0 ? 0 : (k == 1 ? 1 : (k == 2 ? 2 : 9));
+    long long kk = oracle_int64_range(-1000000000LL, 1000000000LL);
+    long long v = oracle_chance(1, 4)
+                      ? oracle_int64_range(-10LL, 10LL)
+                      : oracle_int64_range(-1000000000LL, 1000000000LL);
+    int vexp = v < 0 ? -1 : (v == 0 ? 0 : (v < 5 ? 1 : 2));
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare v integer := "), gt::text(std::to_string(k)),
+        gt::text("; res integer := 0; e exception; begin case v"),
+        gt::text(" when 0 then res := 0; when 1 then res := 1;"),
+        gt::text(" when 2 then res := 2; else res := 9; end case;"),
+        gt::text(" if res <> "), gt::text(std::to_string(expected)),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare cnt integer := 0; e exception; begin"),
+        gt::text(" for i in reverse 1.."), gt::text(std::to_string(n)),
+        gt::text(" loop cnt := cnt + 1; end loop; if cnt <> "),
+        gt::text(std::to_string(n)), gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare v integer := "), gt::text(std::to_string(kk)),
+        gt::text("; e exception; begin begin v := v + "),
+        gt::text(std::to_string(n)), gt::text("; end; if v <> "),
+        gt::text(std::to_string(kk + n)),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare v integer := "), gt::text(std::to_string(v)),
+        gt::text("; res integer := 0; e exception; begin if v < 0 then res := -1;"),
+        gt::text(" elsif v = 0 then res := 0; elsif v < 5 then res := 1;"),
+        gt::text(" else res := 2; end if; if res <> "),
+        gt::text(std::to_string(vexp)),
+        gt::text(" then raise e; end if; end;"),
+      }),
+    };
+    gt::node_ptr block_choice = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare side number := "), gt::text(gt::int_literal(-9, 9)),
+        gt::text("; begin null; end; "), block_choice, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3613,21 +3849,29 @@ vector<oracle_qrow> oracle_random_qrows(int n)
 
 string oracle_qrows_inline_sql(const vector<oracle_qrow> &rows)
 {
-  ostringstream out;
   if (rows.empty()) {
-    out << "select cast(null as number) x, cast(null as number) y,"
-        << " cast(null as varchar2(10)) s, cast(null as number) g,"
-        << " cast(null as date) d from dual where 1 = 0";
-    return out.str();
+    return gt::render(gt::choice({
+      gt::text("select cast(null as number) x, cast(null as number) y,"
+               " cast(null as varchar2(10)) s, cast(null as number) g,"
+               " cast(null as date) d from dual where 1 = 0"),
+      gt::text("select cast(null as number) x, cast(null as number) y,"
+               " cast(null as varchar2(10)) s, cast(null as number) g,"
+               " cast(null as date) d from dual where 1 = 2"),
+    }));
   }
+  vector<gt::node_ptr> parts;
   for (size_t i = 0; i < rows.size(); ++i) {
     if (i)
-      out << " union all ";
-    out << "select " << rows[i].x << " x, " << rows[i].y << " y, "
-        << oracle_sql_string(rows[i].s) << " s, " << rows[i].g
-        << " g, date '" << rows[i].d << "' d from dual";
+      parts.push_back(gt::text(" union all "));
+    parts.push_back(gt::seq({
+      gt::text("select "), gt::text(std::to_string(rows[i].x)),
+      gt::text(" x, "), gt::text(std::to_string(rows[i].y)),
+      gt::text(" y, "), gt::text(oracle_sql_string(rows[i].s)),
+      gt::text(" s, "), gt::text(std::to_string(rows[i].g)),
+      gt::text(" g, date '"), gt::text(rows[i].d), gt::text("' d from dual"),
+    }));
   }
-  return out.str();
+  return gt::render(gt::seq(std::move(parts)));
 }
 
 long long oracle_row_col(const oracle_qrow &r, const string &col)
@@ -3662,15 +3906,25 @@ struct oracle_join_row {
 
 string oracle_join_inline_sql(const vector<oracle_join_row> &rows)
 {
-  ostringstream out;
+  if (rows.empty())
+    return gt::render(gt::choice({
+      gt::text("select 1 k, 1 v from dual where 1 = 0"),
+      gt::text("select 1 k, 1 v from dual where 1 = 2"),
+    }));
+  vector<gt::node_ptr> parts;
   for (size_t i = 0; i < rows.size(); ++i) {
     if (i)
-      out << " union all ";
-    out << "select " << rows[i].k << " k, " << rows[i].v << " v from dual";
+      parts.push_back(gt::text(" union all "));
+    parts.push_back(gt::choice({
+      gt::seq({ gt::text("select "), gt::text(std::to_string(rows[i].k)),
+                gt::text(" k, "), gt::text(std::to_string(rows[i].v)),
+                gt::text(" v from dual") }),
+      gt::seq({ gt::text("select "), gt::text(std::to_string(rows[i].k)),
+                gt::text(" as k, "), gt::text(std::to_string(rows[i].v)),
+                gt::text(" as v from dual") }),
+    }));
   }
-  if (rows.empty())
-    out << "select 1 k, 1 v from dual where 1 = 0";
-  return out.str();
+  return gt::render(gt::seq(std::move(parts)));
 }
 
 struct oracle_outer_join_stmt : prod {
@@ -3760,36 +4014,51 @@ struct oracle_outer_join_stmt : prod {
       null_flags.swap(fflags);
     }
 
-    ostringstream q;
-    q << "select " << la << ".v lv, " << ra << ".v rv from ("
-      << left_sql << ") " << la << ", (" << right_sql << ") " << ra;
-    if (ansi_join) {
-      q << (right_preserved ? " right join " : " left join ")
-        << "(" << right_sql << ") " << ra << "x on " << la << ".k = " << ra
-        << "x.k";
-      // The duplicated inline table is kept in a derived view so the
-      // ANSI and Oracle (+) shapes have identical aliases.
-      q.str("");
-      q.clear();
-      q << "select " << la << ".v lv, " << ra << ".v rv from ("
-        << left_sql << ") " << la << (right_preserved ? " right join " : " left join ")
-        << "(" << right_sql << ") " << ra << " on " << la << ".k = "
-        << ra << ".k";
-      if (has_filter)
-        q << " where " << (right_preserved ? ra : la) << ".v > "
-          << threshold;
-    } else {
-      q.str("");
-      q.clear();
-      q << "select " << la << ".v lv, " << ra << ".v rv from ("
-        << left_sql << ") " << la << ", (" << right_sql << ") " << ra
-        << " where " << (right_preserved
-                             ? la + ".k(+) = " + ra + ".k"
-                             : la + ".k = " + ra + ".k(+)");
-      if (has_filter)
-        q << " and " << (right_preserved ? ra : la) << ".v > "
-          << threshold;
+    vector<gt::node_ptr> projections = {
+      gt::seq({ gt::text(la), gt::text(".v lv, "), gt::text(ra),
+                gt::text(".v rv") }),
+      gt::seq({ gt::text(la), gt::text(".v as lv, "), gt::text(ra),
+                gt::text(".v as rv") }),
+    };
+    string jtype = right_preserved ? " right join " : " left join ";
+    string on_side = right_preserved ? ra : la;
+    gt::node_ptr ansi_node = gt::seq({
+      gt::text("select "), gt::choice(std::move(projections)),
+      gt::text(" from ("), gt::text(left_sql), gt::text(") "),
+      gt::text(la), gt::text(jtype), gt::text("("), gt::text(right_sql),
+      gt::text(") "), gt::text(ra), gt::text(" on "), gt::text(la),
+      gt::text(".k = "), gt::text(ra), gt::text(".k"),
+      gt::optional(gt::seq({
+        gt::text(" where "), gt::text(on_side), gt::text(".v > "),
+        gt::text(std::to_string(threshold)),
+      }), has_filter ? 100 : 0),
+    });
+    gt::node_ptr plus_node = gt::seq({
+      gt::text("select "), gt::text(la), gt::text(".v lv, "),
+      gt::text(ra), gt::text(".v rv from ("), gt::text(left_sql),
+      gt::text(") "), gt::text(la), gt::text(", ("), gt::text(right_sql),
+      gt::text(") "), gt::text(ra), gt::text(" where "),
+      gt::text(right_preserved ? la + ".k(+) = " + ra + ".k"
+                                : la + ".k = " + ra + ".k(+)"),
+      gt::text(" and "), gt::text(on_side), gt::text(".v > "),
+      gt::text(std::to_string(threshold)),
+    });
+    if (!has_filter) {
+      // Remove the filter clause from the grammar when disabled.
+      plus_node = gt::seq({
+        gt::text("select "), gt::text(la), gt::text(".v lv, "),
+        gt::text(ra), gt::text(".v rv from ("), gt::text(left_sql),
+        gt::text(") "), gt::text(la), gt::text(", ("), gt::text(right_sql),
+        gt::text(") "), gt::text(ra), gt::text(" where "),
+        gt::text(right_preserved ? la + ".k(+) = " + ra + ".k"
+                                  : la + ".k = " + ra + ".k(+)"),
+      });
     }
+    gt::node_ptr core_q = gt::choice({ ansi_node, plus_node });
+    string q = gt::render(gt::choice({
+      core_q,
+      gt::seq({ gt::text("select * from ("), core_q, gt::text(") jq") }),
+    }));
 
     long long sum_lv = 0, sum_rv = 0;
     long long count_lv = 0, count_rv = 0;
@@ -3819,8 +4088,10 @@ struct oracle_outer_join_stmt : prod {
                     to_string(count_rv));
     conds.push_back("(select coalesce(sum(coalesce(lv, 0) + coalesce(rv, 0)), 0) from " +
                     cte + ") = " + to_string(sum_join));
-    text = "with " + cte + " as (" + q.str() + ") " +
-           oracle_check_query(conds);
+    text = gt::render(gt::seq({
+      gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
+      oracle_condition_tree(conds),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3833,47 +4104,58 @@ struct oracle_package_state_stmt : prod {
     string name = oracle_name(s, "sqlsmith_pkg_st");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     long long k2 = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    switch (oracle_int(0, 2)) {
-    case 0:
-      out << "create or replace package " << name
-          << " as gv integer := " << k
-          << "; function f return integer; end;"
-          << " create or replace package body " << name
-          << " as function f return integer is begin return gv; end;"
-          << " begin gv := " << k2 << "; end;"
-          << " select case when " << name << ".f() = " << k2
-          << " then 1 else 0 end from dual";
-      break;
-    case 1: {
-      string tok = oracle_random_text(false, false);
-      if (tok.empty())
-        tok = "p";
-      tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 20)));
-      out << "create or replace package " << name
-          << " as type rt is record (a integer, b varchar2(20));"
-          << " function f return integer; end;"
-          << " create or replace package body " << name
-          << " as function f return integer is r rt; begin r.a := " << k
-          << "; r.b := " << oracle_sql_string(tok) << "; return r.a; end; end;"
-          << " select case when " << name << ".f() = " << k
-          << " then 1 else 0 end from dual";
-      break;
-    }
-    default:
-      out << "create or replace package " << name
-          << " as procedure p_noarg; procedure p_int(i integer);"
-          << " procedure p_txt(t varchar2); function f return integer; end;"
-          << " create or replace package body " << name
-          << " as procedure p_noarg is begin null; end;"
-          << " procedure p_int(i integer) is begin null; end;"
-          << " procedure p_txt(t varchar2) is begin null; end;"
-          << " function f return integer is begin return " << k << "; end; end;"
-          << " select case when " << name << ".f() = " << k
-          << " then 1 else 0 end from dual";
-      break;
-    }
-    text = out.str();
+    string ks = std::to_string(k);
+    string k2s = std::to_string(k2);
+    string tok = oracle_random_text(false, false);
+    if (tok.empty())
+      tok = "p";
+    tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 20)));
+    string toks = oracle_sql_string(tok);
+    string fn = gt::identifier("f", 20);
+    string pkg_param = gt::identifier("i", 20);
+    auto cond_for = [&](const string &val) {
+      vector<string> conds = { "(" + name + "." + fn + "()) = " + val };
+      return oracle_condition_tree(conds);
+    };
+    vector<gt::node_ptr> variants = {
+      gt::seq({
+        gt::text("create or replace package "), gt::text(name),
+        gt::text(" as gv integer := "), gt::text(ks),
+        gt::text("; function "), gt::text(fn),
+        gt::text(" return integer; end; create or replace package body "),
+        gt::text(name), gt::text(" as function "), gt::text(fn),
+        gt::text(" return integer is begin return gv; end; begin gv := "),
+        gt::text(k2s), gt::text("; end; "), cond_for(k2s),
+      }),
+      gt::seq({
+        gt::text("create or replace package "), gt::text(name),
+        gt::text(" as type rt is record (a integer, b varchar2(20));"
+                 " function "),
+        gt::text(fn),
+        gt::text(" return integer; end; create or replace package body "),
+        gt::text(name), gt::text(" as function "), gt::text(fn),
+        gt::text(" return integer is r rt; begin r.a := "), gt::text(ks),
+        gt::text("; r.b := "), gt::text(toks),
+        gt::text("; return r.a; end; end; "), cond_for(ks),
+      }),
+      gt::seq({
+        gt::text("create or replace package "), gt::text(name),
+        gt::text(" as procedure p_noarg; procedure p_int("),
+        gt::text(pkg_param),
+        gt::text(" integer); procedure p_txt(t varchar2); function "),
+        gt::text(fn),
+        gt::text(" return integer; end; create or replace package body "),
+        gt::text(name), gt::text(" as procedure p_noarg is begin null; end;"
+                 " procedure p_int("),
+        gt::text(pkg_param), gt::text(" integer) is begin null; end;"
+                 " procedure p_txt(t varchar2) is begin null; end;"
+                 " function "),
+        gt::text(fn),
+        gt::text(" return integer is begin return "), gt::text(ks),
+        gt::text("; end; end; "), cond_for(ks),
+      }),
+    };
+    text = gt::render(gt::choice(std::move(variants)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3886,26 +4168,51 @@ struct oracle_connect_by_stmt : prod {
     string token = oracle_token();
     if (oracle_chance(1, 4)) {
       int n = oracle_int(1, 10);
-      long long mult = 1;
-      string expr = "level";
-      if (oracle_chance(1, 2)) {
-        mult = oracle_int(2, 7);
-        expr = "level * " + to_string(mult);
-      }
-      string q = "select level lvl, " + expr + " v from dual"
-                 " connect by level <= " + to_string(n);
-      string cte = "h_" + token;
+      int mode = oracle_int(0, 2);
+      long long mult = mode == 0 ? 1 : oracle_int(2, 7);
+      string ns = std::to_string(n);
+      string expr = gt::render(
+          mode == 0 ? gt::text("level")
+                    : (mode == 1 ? gt::seq({ gt::text("level * "),
+                                             gt::text(std::to_string(mult)) })
+                                 : gt::seq({ gt::text("level + "),
+                                             gt::text(std::to_string(mult)) })));
+      string q = gt::render(gt::choice({
+        gt::seq({
+          gt::text("select level lvl, "), gt::text(expr),
+          gt::text(" v from dual connect by level <= "), gt::text(ns),
+        }),
+        gt::seq({
+          gt::text("select level lvl, "), gt::text(expr),
+          gt::text(" v from dual start with 1 = 1 connect by level <= "),
+          gt::text(ns),
+        }),
+        gt::seq({
+          gt::text("select level lvl, "), gt::text(expr),
+          gt::text(" v from dual connect by prior level = level - 1"
+                   " and level <= "), gt::text(ns),
+        }),
+      }));
       long long sumv = 0;
-      for (int i = 1; i <= n; ++i)
-        sumv += i * mult;
+      for (int i = 1; i <= n; ++i) {
+        if (expr == "level")
+          sumv += i;
+        else if (expr.rfind("level * ", 0) == 0)
+          sumv += i * mult;
+        else
+          sumv += i + mult;
+      }
+      string cte = "h_" + token;
       vector<string> conds = {
         "(select count(*) from " + cte + ") = " + to_string(n),
         "(select max(lvl) from " + cte + ") = " + to_string(n),
         "(select coalesce(sum(v), 0) from " + cte + ") = " +
             to_string(sumv)
       };
-      text = "with " + cte + " as (" + q + ") " +
-             oracle_check_query(conds);
+      text = gt::render(gt::seq({
+        gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
+        oracle_condition_tree(conds),
+      }));
       return;
     }
     int n = oracle_int(1, 9);
@@ -3939,18 +4246,38 @@ struct oracle_connect_by_stmt : prod {
                                                     sizeof(safe_delims[0])) -
                                       1)];
     string tree_alias = "tr_" + token;
-    ostringstream tree;
+    vector<gt::node_ptr> tree_nodes;
     for (int i = 0; i < n; ++i) {
       if (i)
-        tree << " union all ";
-      tree << "select " << ids[static_cast<size_t>(i)] << " id, ";
+        tree_nodes.push_back(gt::text(" union all "));
+      vector<gt::node_ptr> row = {
+        gt::text("select "), gt::text(std::to_string(ids[static_cast<size_t>(i)])),
+        gt::text(" id, "),
+      };
       if (i == 0)
-        tree << "cast(null as number) pid";
+        row.push_back(gt::text("cast(null as number) pid"));
       else
-        tree << ids[static_cast<size_t>(parent[static_cast<size_t>(i)])];
-      tree << ", " << oracle_sql_string(labels[static_cast<size_t>(i)])
-           << " lbl from dual";
+        row.push_back(gt::text(std::to_string(
+            ids[static_cast<size_t>(parent[static_cast<size_t>(i)])])));
+      row.push_back(gt::text(", "));
+      row.push_back(gt::text(oracle_sql_string(labels[static_cast<size_t>(i)])));
+      row.push_back(gt::text(" lbl from dual"));
+      tree_nodes.push_back(gt::choice({
+        gt::seq(std::move(row)),
+        gt::seq({
+          gt::text("select "),
+          gt::text(std::to_string(ids[static_cast<size_t>(i)])),
+          gt::text(" as id, "),
+          gt::text(i == 0 ? "cast(null as number) as pid"
+                          : std::to_string(ids[static_cast<size_t>(
+                                parent[static_cast<size_t>(i)])]) + " as pid"),
+          gt::text(", "),
+          gt::text(oracle_sql_string(labels[static_cast<size_t>(i)])),
+          gt::text(" as lbl from dual"),
+        }),
+      }));
     }
+    string tree_sql = gt::render(gt::seq(std::move(tree_nodes)));
     vector<string> paths(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
       paths[static_cast<size_t>(i)] =
@@ -3959,13 +4286,20 @@ struct oracle_connect_by_stmt : prod {
                        delim + labels[static_cast<size_t>(i)];
     }
     bool order_siblings = oracle_chance(1, 2);
-    ostringstream hq;
-    hq << "select level lvl, id, lbl, sys_connect_by_path(lbl, "
-       << oracle_sql_string(delim) << ") path from (" << tree.str()
-       << ") " << tree_alias << " start with pid is null"
-       << " connect by prior id = pid and level <= " << limit;
-    if (order_siblings)
-      hq << " order siblings by lbl";
+    gt::node_ptr core_hq = gt::seq({
+      gt::text("select level lvl, id, lbl, sys_connect_by_path(lbl, "),
+      gt::text(oracle_sql_string(delim)), gt::text(") path from ("),
+      gt::text(tree_sql), gt::text(") "), gt::text(tree_alias),
+      gt::text(" start with pid is null connect by prior id = pid and level <= "),
+      gt::text(std::to_string(limit)),
+      gt::optional(gt::text(" order siblings by lbl"), order_siblings ? 100 : 0),
+    });
+    string hq = gt::render(gt::choice({
+      core_hq,
+      gt::seq({ gt::text("select * from ("), core_hq, gt::text(") hq") }),
+      gt::seq({ gt::text("select lvl, id, lbl, path from ("), core_hq,
+                gt::text(") hq") }),
+    }));
     long long expected_count = 0;
     long long expected_levels = 0;
     long long expected_id_sum = 0;
@@ -3991,8 +4325,10 @@ struct oracle_connect_by_stmt : prod {
     if (!max_path.empty())
       conds.push_back("(select max(path) from " + cte + ") = " +
                       oracle_sql_string(max_path));
-    text = "with " + cte + " as (" + hq.str() + ") " +
-           oracle_check_query(conds);
+    text = gt::render(gt::seq({
+      gt::text("with " + cte + " as ("), gt::text(hq), gt::text(") "),
+      oracle_condition_tree(conds),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4068,20 +4404,20 @@ struct oracle_minus_stmt : prod {
       if (!found)
         result.push_back(r);
     }
-    ostringstream cols_sql;
+    vector<gt::node_ptr> col_nodes;
     for (size_t i = 0; i < chosen.size(); ++i) {
       if (i)
-        cols_sql << ", ";
-      cols_sql << all_cols[static_cast<size_t>(chosen[i])];
+        col_nodes.push_back(gt::text(", "));
+      col_nodes.push_back(gt::text(all_cols[static_cast<size_t>(chosen[i])]));
     }
+    string cols_sql = gt::render(gt::seq(std::move(col_nodes)));
     string left_sql = oracle_qrows_inline_sql(left);
     string right_sql = oracle_qrows_inline_sql(right);
-    string la = "la_" + token;
-    string rb = "rb_" + token;
-    string q = "select " + cols_sql.str() + " from (" + left_sql + ") " + la +
-               " minus select " + cols_sql.str() + " from (" + right_sql +
-               ") " + rb;
-    if (oracle_chance(1, 2)) {
+    string la = gt::identifier("la", 30);
+    string rb = gt::identifier("rb", 30);
+    bool do_order = oracle_chance(1, 2);
+    string order_clause;
+    if (do_order) {
       int order_idx = oracle_int(0, static_cast<int>(chosen.size()) - 1);
       int col = chosen[static_cast<size_t>(order_idx)];
       bool desc = oracle_chance(1, 2);
@@ -4096,9 +4432,32 @@ struct oracle_minus_stmt : prod {
       int fetch_n = oracle_int(1, std::max(1, static_cast<int>(result.size()) + 2));
       if (fetch_n < static_cast<int>(result.size()))
         result.resize(static_cast<size_t>(fetch_n));
-      q += " order by " + colname + (desc ? " desc" : "") +
-           " fetch first " + to_string(fetch_n) + " rows only";
+      order_clause = gt::render(gt::seq({
+        gt::text(" order by "), gt::text(colname),
+        gt::optional(gt::text(" desc"), desc ? 100 : 0),
+        gt::text(" fetch first "), gt::text(std::to_string(fetch_n)),
+        gt::text(" rows only"),
+      }));
     }
+    gt::node_ptr minus_core = gt::seq({
+      gt::text("select "), gt::text(cols_sql), gt::text(" from ("),
+      gt::text(left_sql), gt::text(") "), gt::text(la),
+      gt::text(" minus select "), gt::text(cols_sql), gt::text(" from ("),
+      gt::text(right_sql), gt::text(") "), gt::text(rb),
+      gt::text(order_clause),
+    });
+    gt::node_ptr minus_with = gt::seq({
+      gt::text("with l as ("), gt::text(left_sql), gt::text("), r as ("),
+      gt::text(right_sql), gt::text(") select "), gt::text(cols_sql),
+      gt::text(" from l minus select "), gt::text(cols_sql), gt::text(" from r"),
+      gt::text(order_clause),
+    });
+    string q = gt::render(gt::choice({
+      minus_core,
+      gt::seq({ gt::text("select * from ("), minus_core, gt::text(") mq"),
+                gt::text(order_clause) }),
+      minus_with,
+    }));
     string cte = "m_" + token;
     vector<string> conds;
     conds.push_back("(select count(*) from " + cte + ") = " +
@@ -4167,10 +4526,16 @@ struct oracle_minus_stmt : prod {
                         ") = " + oracle_sql_string(mx));
       }
     }
-    string check = oracle_check_query(conds);
-    if (oracle_chance(1, 3))
-      check = "select * from (" + check + ") chk_" + token;
-    text = "with " + cte + " as (" + q + ") " + check;
+    gt::node_ptr base_check = oracle_condition_tree(conds);
+    string check = gt::render(gt::choice({
+      base_check,
+      gt::seq({ gt::text("select * from ("), base_check,
+                gt::text(") chk") }),
+    }));
+    text = gt::render(gt::seq({
+      gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
+      gt::text(check),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4181,9 +4546,25 @@ struct oracle_create_synonym_stmt : prod {
   oracle_create_synonym_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string name = oracle_name(s, "sqlsmith_syn");
-    text = "create or replace synonym " + name + " for dual;"
-           " select case when (select dummy from " + name +
-           ") = 'X' then 1 else 0 end from dual";
+    vector<gt::node_ptr> targets = {
+      gt::text("dual"),
+      gt::text("sys.dual"),
+    };
+    vector<gt::node_ptr> creates = {
+      gt::seq({
+        gt::text("create "), gt::optional(gt::text("or replace "), 70),
+        gt::text("synonym "), gt::text(name), gt::text(" for "),
+        gt::choice(std::move(targets)), gt::text("; "),
+      }),
+      gt::seq({
+        gt::text("create or replace synonym "), gt::text(name),
+        gt::text(" for dual; "),
+      }),
+    };
+    vector<string> conds = { "(select dummy from " + name + ") = 'X'" };
+    text = gt::render(gt::seq({
+      gt::choice(std::move(creates)), oracle_condition_tree(conds),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4194,48 +4575,84 @@ struct oracle_insert_all_stmt : prod {
   oracle_insert_all_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
-    string t1 = oracle_random_text(false, false);
-    string t2 = oracle_random_text(false, false);
-    if (t1.empty())
-      t1 = "x";
-    if (t2.empty())
-      t2 = "y";
-    t1 = t1.substr(0, static_cast<size_t>(oracle_int(1, 8)));
-    t2 = t2.substr(0, static_cast<size_t>(oracle_int(1, 8)));
     string tbl = oracle_name(s, "sqlsmith_ins");
-    string ddl = "create table " + tbl +
-                 "(id number, name varchar2(10))";
-    string dml;
-    int expected = 1;
-    switch (oracle_int(0, 2)) {
-    case 0:
-      dml = "insert all into " + tbl + "(id, name) values (" +
-            to_string(k) + ", ''" + t1 + "'') into " + tbl +
-            "(id, name) values (" + to_string(k + 1) +
-            ", ''" + t2 + "'') select 1 from dual";
-      expected = 2;
-      break;
-    case 1:
-      dml = "insert all when 1 = 1 then into " + tbl +
-            "(id, name) values (id, ''pos'') select " +
-            to_string(k) + " id from dual";
-      break;
-    default:
-      dml = "insert first when 1 = 1 then into " + tbl +
-            "(id, name) values (id, ''first'') select " +
-            to_string(k) + " id from dual";
-      break;
-    }
-    string drop = "drop table " + tbl;
-    text = "declare cnt integer; begin execute immediate '" + ddl +
-           "'; execute immediate '" + dml +
-           "'; execute immediate 'select count(*) from " + tbl +
-           "' into cnt; if cnt <> " + to_string(expected) +
-           " then raise_application_error(-20001, 'insert count'); end if;"
-           " execute immediate '" + drop +
-           "'; exception when others then begin execute immediate '" + drop +
-           "'; exception when others then null; end; raise; end;"
-           " select 1 from dual";
+    long long v1 = oracle_int64_range(-1000000LL, 1000000LL);
+    long long v2 = oracle_int64_range(-1000000LL, 1000000LL);
+    string ts1 = oracle_sql_string(oracle_token());
+    string ts2 = oracle_sql_string(oracle_token());
+    string ddl = gt::render(gt::seq({
+      gt::text("create table "), gt::text(tbl),
+      gt::text("(id number, name varchar2(16))"),
+    }));
+    int expected = 2;
+    vector<gt::node_ptr> modes = {
+      gt::seq({
+        gt::text("insert all into "), gt::text(tbl),
+        gt::text("(id, name) values ("), gt::text(std::to_string(k)),
+        gt::text(", "), gt::text(ts1), gt::text(") into "), gt::text(tbl),
+        gt::text("(id, name) values ("), gt::text(std::to_string(v1)),
+        gt::text(", "), gt::text(ts2), gt::text(") select 1 from dual"),
+      }),
+      gt::seq({
+        gt::text("insert all when 1 = 1 then into "), gt::text(tbl),
+        gt::text("(id, name) values (id, "),
+        gt::text(oracle_sql_string("pos")), gt::text(") select "),
+        gt::text(std::to_string(k)), gt::text(" id from dual"),
+      }),
+      gt::seq({
+        gt::text("insert first when 1 = 1 then into "), gt::text(tbl),
+        gt::text("(id, name) values (id, "),
+        gt::text(oracle_sql_string("first")), gt::text(") select "),
+        gt::text(std::to_string(k)), gt::text(" id from dual"),
+      }),
+      gt::seq({
+        gt::text("insert all into "), gt::text(tbl),
+        gt::text("(id, name) values ("), gt::text(std::to_string(k)),
+        gt::text(", "), gt::text(ts1), gt::text(") into "), gt::text(tbl),
+        gt::text("(id, name) values ("), gt::text(std::to_string(v2)),
+        gt::text(", "), gt::text(ts2), gt::text(") select 1 from dual"),
+      }),
+    };
+    string dml = gt::render(gt::choice(std::move(modes)));
+    auto esc = [](const string &in) {
+      string out;
+      for (char c : in) {
+        out += c;
+        if (c == '\'')
+          out += '\'';
+      }
+      return out;
+    };
+    string eddl = esc(ddl);
+    string edml = esc(dml);
+    string drop = esc("drop table " + tbl);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare cnt integer; begin execute immediate '"), gt::text(eddl),
+        gt::text("'; execute immediate '"), gt::text(edml),
+        gt::text("'; execute immediate 'select count(*) from "), gt::text(tbl),
+        gt::text("' into cnt; if cnt <> "), gt::text(std::to_string(expected)),
+        gt::text(" then raise_application_error(-20001, 'insert count');"),
+        gt::text(" end if; execute immediate '"), gt::text(drop),
+        gt::text("'; exception when others then begin execute immediate '"),
+        gt::text(drop),
+        gt::text("'; exception when others then null; end; raise; end;"),
+      }),
+      gt::seq({
+        gt::text("declare n number; begin execute immediate '"), gt::text(eddl),
+        gt::text("'; execute immediate '"), gt::text(edml),
+        gt::text("'; execute immediate 'select count(*) from "), gt::text(tbl),
+        gt::text("' into n; if n = "), gt::text(std::to_string(expected)),
+        gt::text(" then null; else raise_application_error(-20001, 'row count');"),
+        gt::text(" end if; execute immediate '"), gt::text(drop),
+        gt::text("'; exception when others then begin execute immediate '"),
+        gt::text(drop),
+        gt::text("'; exception when others then null; end; raise; end;"),
+      }),
+    };
+    text = gt::render(gt::seq({
+      gt::choice(std::move(blocks)), gt::text(" "), oracle_select_one_tree(),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4247,14 +4664,43 @@ struct oracle_bulk_collect_stmt : prod {
     scope = s;
     int n = oracle_int(1, 8);
     long long num = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    out << "declare type t is table of integer; v t; e exception; begin select "
-        << num << " bulk collect into v from (select 1 x from dual";
-    for (int i = 1; i < n; ++i)
-      out << " union all select " << (i + 1) << " from dual";
-    out << "); if v.count <> " << n << " or v(1) <> " << num
-        << " then raise e; end if; end; select 1 from dual";
-    text = out.str();
+    string typ = gt::identifier("t", 20);
+    string var = gt::identifier("v", 20);
+    vector<gt::node_ptr> rows;
+    for (int i = 0; i < n; ++i) {
+      if (i)
+        rows.push_back(gt::text(" union all "));
+      string v = std::to_string(i == 0 ? num
+                                       : oracle_int64_range(-1000LL, 1000LL));
+      rows.push_back(gt::choice({
+        gt::seq({ gt::text("select "), gt::text(v), gt::text(" from dual") }),
+        gt::seq({ gt::text("select cast("), gt::text(v),
+                  gt::text(" as integer) from dual") }),
+        gt::seq({ gt::text("select "), gt::text(v), gt::text(" + 0 from dual") }),
+      }));
+    }
+    gt::node_ptr query = gt::seq({
+      gt::text("select "), gt::text(std::to_string(num)),
+      gt::text(" bulk collect into "), gt::text(var),
+      gt::text(" from ("), gt::seq(std::move(rows)), gt::text(") q"),
+    });
+    gt::node_ptr block = gt::seq({
+      gt::text("declare type "), gt::text(typ),
+      gt::text(" is table of integer; "), gt::text(var), gt::text(" "),
+      gt::text(typ), gt::text("; e exception; begin "), query,
+      gt::text("; if "), gt::text(var), gt::text(".count <> "),
+      gt::text(std::to_string(n)), gt::text(" or "), gt::text(var),
+      gt::text("(1) <> "), gt::text(std::to_string(num)),
+      gt::text(" then raise e; end if; end;"),
+    });
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare prefix number := "), gt::text(gt::int_literal(0, 9)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4266,46 +4712,63 @@ struct oracle_forall_stmt : prod {
     scope = s;
     int n = oracle_int(1, 5);
     vector<long long> vals;
-    ostringstream init;
+    vector<gt::node_ptr> init;
     long long total = 0;
-    init << "t(";
     for (int i = 0; i < n; ++i) {
       long long v = oracle_int64_range(-1000000000LL, 1000000000LL);
       vals.push_back(v);
       total += v;
       if (i)
-        init << ", ";
-      init << v;
+        init.push_back(gt::text(", "));
+      init.push_back(gt::text(std::to_string(v)));
     }
-    init << ")";
     string tbl = oracle_name(s, "sqlsmith_fa");
-    ostringstream out;
-    out << "create table " << tbl
-        << " (v integer); declare type t is table of integer; v t := "
-        << init.str() << "; cnt number; total number; e exception; begin ";
-    switch (oracle_int(0, 2)) {
-    case 0:
-      out << "forall i in 1 .. v.count insert into " << tbl
-          << " (v) values (v(i));";
-      break;
-    case 1:
-      out << "forall i in indices of v execute immediate 'insert into " << tbl
-          << " (v) values (:1)' using v(i);";
-      break;
-    default:
-      out << "forall i in 1 .. v.count execute immediate 'insert into " << tbl
-          << " (v) values (:1)' using v(i);";
-      break;
-    }
-    out << " execute immediate 'select count(*), coalesce(sum(v), 0) from "
-        << tbl << "' into cnt, total;"
-        << " if cnt <> " << n << " or total <> " << total
-        << " then raise e; end if;"
-        << " execute immediate 'drop table " << tbl << "';"
-        << " exception when others then begin execute immediate 'drop table "
-        << tbl << "'; exception when others then null; end; raise; end;"
-        << " select 1 from dual";
-    text = out.str();
+    string typ = gt::identifier("t", 20);
+    string var = gt::identifier("v", 20);
+    vector<gt::node_ptr> forall_forms = {
+      gt::seq({
+        gt::text("forall i in 1 .. "), gt::text(var), gt::text(".count insert into "),
+        gt::text(tbl), gt::text(" (v) values ("), gt::text(var), gt::text("(i));"),
+      }),
+      gt::seq({
+        gt::text("forall i in indices of "), gt::text(var),
+        gt::text(" execute immediate 'insert into "), gt::text(tbl),
+        gt::text(" (v) values (:1)' using "), gt::text(var), gt::text("(i);"),
+      }),
+      gt::seq({
+        gt::text("forall i in 1 .. "), gt::text(var),
+        gt::text(".count execute immediate 'insert into "), gt::text(tbl),
+        gt::text(" (v) values (:1)' using "), gt::text(var), gt::text("(i);"),
+      }),
+    };
+    gt::node_ptr ddl = gt::seq({
+      gt::text("create table "), gt::text(tbl), gt::text(" (v integer);"),
+    });
+    gt::node_ptr body = gt::seq({
+      gt::text("declare type "), gt::text(typ),
+      gt::text(" is table of integer; "), gt::text(var), gt::text(" "),
+      gt::text(typ), gt::text(" := "), gt::text(typ), gt::text("("),
+      gt::seq(std::move(init)),
+      gt::text("); cnt number; total number; e exception; begin "),
+      gt::choice(std::move(forall_forms)),
+      gt::text(" execute immediate 'select count(*), coalesce(sum(v), 0) from "),
+      gt::text(tbl), gt::text("' into cnt, total; if cnt <> "),
+      gt::text(std::to_string(n)), gt::text(" or total <> "),
+      gt::text(std::to_string(total)), gt::text(" then raise e; end if;"),
+      gt::text(" execute immediate 'drop table "), gt::text(tbl),
+      gt::text("'; exception when others then begin execute immediate 'drop table "),
+      gt::text(tbl),
+      gt::text("'; exception when others then null; end; raise; end;"),
+    });
+    text = gt::render(gt::choice({
+      gt::seq({ ddl, gt::text(" "), body, gt::text(" "),
+                oracle_select_one_tree() }),
+      gt::seq({
+        ddl, gt::text(" declare pad number := "), gt::text(gt::int_literal(0, 9)),
+        gt::text("; begin null; end; "), body, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4315,15 +4778,43 @@ struct oracle_varray_stmt : prod {
   string text;
   oracle_varray_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    int n = oracle_int(2, 8);
-    long long a = oracle_int64_range(-1000000000LL, 1000000000LL);
-    long long b = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    out << "declare type a is varray(" << n << ") of integer; v a := a("
-        << a << ", " << b << "); e exception; begin if v.count <> 2 or v(1) <> "
-        << a << " or v(2) <> " << b
-        << " then raise e; end if; end; select 1 from dual";
-    text = out.str();
+    int cap = oracle_int(2, 8);
+    int m = oracle_int(1, std::min(cap, 4));
+    vector<long long> vals;
+    vector<gt::node_ptr> ctor;
+    vector<gt::node_ptr> checks;
+    for (int i = 0; i < m; ++i) {
+      long long v = oracle_int64_range(-1000000000LL, 1000000000LL);
+      vals.push_back(v);
+      if (i) {
+        ctor.push_back(gt::text(", "));
+        checks.push_back(gt::text(" or "));
+      }
+      ctor.push_back(gt::text(std::to_string(v)));
+      checks.push_back(gt::seq({
+        gt::text("v("), gt::text(std::to_string(i + 1)), gt::text(") <> "),
+        gt::text(std::to_string(v)),
+      }));
+    }
+    string typ = gt::identifier("a", 20);
+    string var = gt::identifier("v", 20);
+    gt::node_ptr block = gt::seq({
+      gt::text("declare type "), gt::text(typ), gt::text(" is varray("),
+      gt::text(std::to_string(cap)), gt::text(") of integer; "),
+      gt::text(var), gt::text(" "), gt::text(typ), gt::text(" := "),
+      gt::text(typ), gt::text("("), gt::seq(std::move(ctor)),
+      gt::text("); e exception; begin if "), gt::text(var),
+      gt::text(".count <> "), gt::text(std::to_string(m)), gt::text(" or "),
+      gt::seq(std::move(checks)), gt::text(" then raise e; end if; end;"),
+    });
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4333,38 +4824,55 @@ struct oracle_nested_table_stmt : prod {
   string text;
   oracle_nested_table_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    ostringstream out;
-    switch (oracle_int(0, 2)) {
-    case 0: {
-      long long a = oracle_int64_range(-1000000000LL, 1000000000LL);
-      long long b = oracle_int64_range(-1000000000LL, 1000000000LL);
-      out << "declare type a is table of integer; v a := a(" << a << ", "
-          << b << "); e exception; begin if v.count <> 2 or v(1) <> " << a
-          << " or v(2) <> " << b
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    case 1: {
-      string tok = oracle_random_text(false, false);
-      if (tok.empty())
-        tok = "t";
-      tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 20)));
-      string ts = oracle_sql_string(tok);
-      out << "declare type a is table of varchar2(20); v a := a(" << ts
-          << "); e exception; begin if v.count <> 1 or v(1) <> " << ts
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    default: {
-      long long a = oracle_int64_range(-1000000000LL, 1000000000LL);
-      out << "declare type a is table of integer index by pls_integer;"
-          << " v a; e exception; begin v(1) := " << a
-          << "; if not v.exists(1) or v(1) <> " << a
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    }
-    text = out.str();
+    string typ = gt::identifier("a", 20);
+    string var = gt::identifier("v", 20);
+    long long a = oracle_int64_range(-1000000000LL, 1000000000LL);
+    long long b = oracle_int64_range(-1000000000LL, 1000000000LL);
+    string tok = oracle_random_text(false, false);
+    if (tok.empty())
+      tok = "t";
+    tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 20)));
+    string ts = oracle_sql_string(tok);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare type "), gt::text(typ),
+        gt::text(" is table of integer; "), gt::text(var), gt::text(" "),
+        gt::text(typ), gt::text(" := "), gt::text(typ), gt::text("("),
+        gt::text(std::to_string(a)), gt::text(", "), gt::text(std::to_string(b)),
+        gt::text("); e exception; begin if "), gt::text(var),
+        gt::text(".count <> 2 or "), gt::text(var), gt::text("(1) <> "),
+        gt::text(std::to_string(a)), gt::text(" or "), gt::text(var),
+        gt::text("(2) <> "), gt::text(std::to_string(b)),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare type "), gt::text(typ),
+        gt::text(" is table of varchar2(20); "), gt::text(var), gt::text(" "),
+        gt::text(typ), gt::text(" := "), gt::text(typ), gt::text("("),
+        gt::text(ts), gt::text("); e exception; begin if "), gt::text(var),
+        gt::text(".count <> 1 or "), gt::text(var), gt::text("(1) <> "),
+        gt::text(ts), gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare type "), gt::text(typ),
+        gt::text(" is table of integer index by pls_integer; "),
+        gt::text(var), gt::text(" "), gt::text(typ),
+        gt::text("; e exception; begin "), gt::text(var), gt::text("(1) := "),
+        gt::text(std::to_string(a)), gt::text("; if not "), gt::text(var),
+        gt::text(".exists(1) or "), gt::text(var), gt::text("(1) <> "),
+        gt::text(std::to_string(a)),
+        gt::text(" then raise e; end if; end;"),
+      }),
+    };
+    gt::node_ptr block_choice = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
+        gt::text("; begin null; end; "), block_choice, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4377,31 +4885,51 @@ struct oracle_execute_immediate_stmt : prod {
     long long k = oracle_chance(1, 4)
                       ? oracle_int64_range(-99LL, 99LL)
                       : oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    switch (oracle_int(0, 3)) {
-    case 0:
-      out << "declare v number; e exception; begin execute immediate 'select "
-          << k << " from dual' into v; if v <> " << k
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    case 1:
-      out << "declare v number; e exception; begin execute immediate 'select ' || "
-          << k << " || ' from dual' into v; if v <> " << k
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    case 2:
-      out << "declare v number; e exception; begin execute immediate"
-          << " 'select :1 from dual' into v using " << k << "; if v <> " << k
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    default:
-      out << "declare type t is table of varchar2(1); v t; e exception;"
-          << " begin execute immediate 'select dummy from dual'"
-          << " bulk collect into v; if v.count <> 1 or v(1) <> 'X'"
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    text = out.str();
+    string v = gt::identifier("v", 20);
+    string typ = gt::identifier("t", 20);
+    string ks = std::to_string(k);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare "), gt::text(v),
+        gt::text(" number; e exception; begin execute immediate 'select "),
+        gt::text(ks), gt::text(" from dual' into "), gt::text(v),
+        gt::text("; if "), gt::text(v), gt::text(" <> "), gt::text(ks),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare "), gt::text(v),
+        gt::text(" number; e exception; begin execute immediate 'select ' || "),
+        gt::text(ks), gt::text(" || ' from dual' into "), gt::text(v),
+        gt::text("; if "), gt::text(v), gt::text(" <> "), gt::text(ks),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare "), gt::text(v),
+        gt::text(" number; e exception; begin execute immediate"
+                 " 'select :1 from dual' into "),
+        gt::text(v), gt::text(" using "), gt::text(ks), gt::text("; if "),
+        gt::text(v), gt::text(" <> "), gt::text(ks),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare type "), gt::text(typ),
+        gt::text(" is table of varchar2(1); "), gt::text(v),
+        gt::text(" "), gt::text(typ),
+        gt::text("; e exception; begin execute immediate 'select dummy from dual'"
+                 " bulk collect into "),
+        gt::text(v), gt::text("; if "), gt::text(v), gt::text(".count <> 1 or "),
+        gt::text(v), gt::text("(1) <> 'X' then raise e; end if; end;"),
+      }),
+    };
+    gt::node_ptr block = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4411,34 +4939,44 @@ struct oracle_goto_stmt : prod {
   string text;
   oracle_goto_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string lbl = "l_" + oracle_token();
-    ostringstream out;
-    switch (oracle_int(0, 2)) {
-    case 0:
-      out << "declare flag integer := 0; e exception; begin goto " << lbl
-          << "; <<" << lbl << ">> flag := 1; if flag <> 1 then raise e;"
-          << " end if; end; select 1 from dual";
-      break;
-    case 1: {
-      long long v = oracle_chance(1, 2)
-                        ? oracle_int64_range(-9LL, 9LL)
-                        : oracle_int64_range(-1000000000LL, 1000000000LL);
-      int expected = v > 0 ? 10 : 12;
-      out << "declare v number := " << v << "; flag integer := 0;"
-          << " e exception; begin if v > 0 then goto " << lbl
-          << "; end if; flag := 2; <<" << lbl
-          << ">> flag := flag + 10; if flag <> " << expected
-          << " then raise e; end if; end; select 1 from dual";
-      break;
-    }
-    default:
-      out << "declare flag integer := 0; e exception; begin goto " << lbl
-          << "; flag := 2; <<" << lbl
-          << ">> flag := 1; if flag <> 1 then raise e; end if; end;"
-          << " select 1 from dual";
-      break;
-    }
-    text = out.str();
+    string lbl = gt::identifier("l", 30);
+    long long v = oracle_chance(1, 2)
+                      ? oracle_int64_range(-9LL, 9LL)
+                      : oracle_int64_range(-1000000000LL, 1000000000LL);
+    long long w = oracle_int64_range(-1000LL, 1000LL);
+    int expected = v > 0 ? 10 : 12;
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare flag integer := 0; e exception; begin goto "),
+        gt::text(lbl), gt::text("; <<"), gt::text(lbl),
+        gt::text(">> flag := 1; if flag <> 1 then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare v number := "), gt::text(std::to_string(v)),
+        gt::text("; flag integer := 0; e exception; begin if v > 0 then goto "),
+        gt::text(lbl), gt::text("; end if; flag := 2; <<"), gt::text(lbl),
+        gt::text(">> flag := flag + 10; if flag <> "),
+        gt::text(std::to_string(expected)),
+        gt::text(" then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare w number := "), gt::text(std::to_string(w)),
+        gt::text("; flag integer := 0; e exception; begin goto "),
+        gt::text(lbl), gt::text("; flag := 2; <<"), gt::text(lbl),
+        gt::text(">> flag := 1; if flag <> 1 then raise e; end if; end;"),
+      }),
+    };
+    gt::node_ptr block = gt::choice(std::move(blocks));
+    text = gt::render(gt::seq({
+      gt::choice({
+        block,
+        gt::seq({
+          gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
+          gt::text("; begin null; end; "), block,
+        }),
+      }),
+      gt::text(" "), oracle_select_one_tree(),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4449,9 +4987,26 @@ struct oracle_autonomous_tx_stmt : prod {
   oracle_autonomous_tx_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string name = oracle_name(s, "sqlsmith_auto");
-    text = "create or replace procedure " + name +
-           " as pragma autonomous_transaction; begin null; end;"
-           " call " + name + "(); select 1 from dual";
+    gt::node_ptr proc = gt::seq({
+      gt::text("create or replace procedure "), gt::text(name),
+      gt::text(" as pragma autonomous_transaction; begin "),
+      gt::choice({
+        gt::text("null;"),
+        gt::text("commit;"),
+        gt::text("rollback;"),
+        gt::text("null; commit;"),
+      }),
+      gt::text(" end;"),
+    });
+    vector<gt::node_ptr> calls = {
+      gt::seq({ gt::text("call "), gt::text(name), gt::text("();") }),
+      gt::seq({ gt::text("begin "), gt::text(name), gt::text("(); end;") }),
+      gt::seq({ gt::text("call "), gt::text(name), gt::text(";") }),
+    };
+    text = gt::render(gt::seq({
+      proc, gt::text(" "), gt::choice(std::move(calls)), gt::text(" "),
+      oracle_select_one_tree(),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4471,16 +5026,40 @@ struct oracle_raise_exception_using_stmt : prod {
       tok = "msg";
     string toks = oracle_sql_string(tok);
     int num = -(20000 + oracle_int(1, 999));
-    ostringstream out;
-    out << "declare flag integer := 0; got integer := 0;"
-        << " msg varchar2(4000); e exception; begin begin"
-        << " raise_application_error(" << num << ", " << toks
-        << "); exception when others then flag := 1;"
-        << " got := sqlcode; msg := sqlerrm; end;"
-        << " if flag <> 1 or got <> " << num
-        << " or instr(msg, " << toks
-        << ") = 0 then raise e; end if; end; select 1 from dual";
-    text = out.str();
+    string ns = std::to_string(num);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare flag integer := 0; got integer := 0;"
+                 " msg varchar2(4000); e exception; begin begin"
+                 " raise_application_error("),
+        gt::text(ns), gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then flag := 1;"
+                 " got := sqlcode; msg := sqlerrm; end;"
+                 " if flag <> 1 or got <> "),
+        gt::text(ns), gt::text(" or instr(msg, "), gt::text(toks),
+        gt::text(") = 0 then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare flag integer := 0; got integer := 0;"
+                 " msg varchar2(4000); e exception; begin begin begin"
+                 " raise_application_error("),
+        gt::text(ns), gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then raise; end;"
+                 " exception when others then flag := 1; got := sqlcode;"
+                 " msg := sqlerrm; end; if flag <> 1 or got <> "),
+        gt::text(ns), gt::text(" or instr(msg, "), gt::text(toks),
+        gt::text(") = 0 then raise e; end if; end;"),
+      }),
+    };
+    gt::node_ptr block = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare v number := "), gt::text(gt::int_literal(0, 999)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4493,37 +5072,60 @@ struct oracle_predefined_exceptions_stmt : prod {
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     if (k == 0)
       k = 1;
-    ostringstream out;
-    string condname;
-    string body;
-    switch (oracle_int(0, 4)) {
-    case 0:
-      condname = "zero_divide";
-      body = "v := " + to_string(k) + " / 0;";
-      break;
-    case 1:
-      condname = "value_error";
-      body = "v := cast('x" + to_string(k) + "' as integer);";
-      break;
-    case 2:
-      condname = "too_many_rows";
-      body = "select " + to_string(k) + " into v from dual union all select " +
-             to_string(k + 1) + " from dual;";
-      break;
-    case 3:
-      condname = "no_data_found";
-      body = "select " + to_string(k) + " into v from dual where 1 = 2;";
-      break;
-    default:
-      condname = "others";
-      body = "v := 1 / 0;";
-      break;
-    }
-    out << "declare v integer; flag integer := 0; begin begin " << body
-        << " exception when " << condname << " then flag := 1; end;"
-        << " if flag <> 1 then raise_application_error(-20020,"
-        << " 'expected exception'); end if; end; select 1 from dual";
-    text = out.str();
+    string ks = std::to_string(k);
+    string v = gt::identifier("v", 20);
+    vector<gt::node_ptr> bodies = {
+      gt::seq({
+        gt::text("v := "), gt::text(ks), gt::text(" / 0;"),
+      }),
+      gt::seq({
+        gt::text("v := cast('x"), gt::text(ks), gt::text("' as integer);"),
+      }),
+      gt::seq({
+        gt::text("select "), gt::text(ks), gt::text(" into "),
+        gt::text(v), gt::text(" from dual union all select "),
+        gt::text(std::to_string(k + 1)), gt::text(" from dual;"),
+      }),
+      gt::seq({
+        gt::text("select "), gt::text(ks), gt::text(" into "),
+        gt::text(v), gt::text(" from dual where 1 = 2;"),
+      }),
+      gt::seq({ gt::text("v := 1 / 0;") }),
+    };
+    vector<const char *> conds = {
+      "zero_divide", "value_error", "too_many_rows", "no_data_found", "others",
+    };
+    int pick = oracle_int(0, 4);
+    string body = gt::render(bodies[static_cast<size_t>(pick)]);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare "), gt::text(v),
+        gt::text(" integer; flag integer := 0; begin begin "),
+        gt::text(body), gt::text(" exception when "),
+        gt::text(conds[static_cast<size_t>(pick)]),
+        gt::text(" then flag := 1; end;"),
+        gt::text(" if flag <> 1 then raise_application_error(-20020,"
+                 " 'expected exception'); end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare "), gt::text(v),
+        gt::text(" number; seen integer := 0; begin begin begin "),
+        gt::text(body), gt::text(" exception when "),
+        gt::text(conds[static_cast<size_t>(pick)]),
+        gt::text(" then raise; end; exception when others then seen := 1; end;"),
+        gt::text(" if seen <> 1 then raise_application_error(-20021,"
+                 " 'wrapped exception'); end if; end;"),
+      }),
+    };
+    gt::node_ptr block = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4543,15 +5145,43 @@ struct oracle_raise_application_error_stmt : prod {
     if (tok.empty())
       tok = "err";
     string toks = oracle_sql_string(tok);
-    ostringstream out;
-    out << "declare flag integer := 0; got integer := 0;"
-        << " msg varchar2(4000); e exception; begin begin"
-        << " raise_application_error(" << code << ", " << toks
-        << "); exception when others then flag := 1; got := sqlcode;"
-        << " msg := sqlerrm; end; if flag <> 1 or got <> " << code
-        << " or instr(msg, " << toks
-        << ") = 0 then raise e; end if; end; select 1 from dual";
-    text = out.str();
+    string cs = std::to_string(code);
+    vector<gt::node_ptr> blocks = {
+      gt::seq({
+        gt::text("declare flag integer := 0; got integer := 0;"
+                 " msg varchar2(4000); e exception; begin begin"
+                 " raise_application_error("),
+        gt::text(cs), gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then flag := 1; got := sqlcode;"
+                 " msg := sqlerrm; end; if flag <> 1 or got <> "),
+        gt::text(cs), gt::text(" or instr(msg, "), gt::text(toks),
+        gt::text(") = 0 then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare ok boolean := false; e exception; begin begin"
+                 " raise_application_error("),
+        gt::text(cs), gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then ok := (sqlcode = "),
+        gt::text(cs), gt::text("); end; if not ok then raise e; end if; end;"),
+      }),
+      gt::seq({
+        gt::text("declare msg varchar2(4000); e exception; begin begin"
+                 " raise_application_error("),
+        gt::text(cs), gt::text(", "), gt::text(toks),
+        gt::text("); exception when others then msg := sqlerrm; end;"
+                 " if instr(msg, "),
+        gt::text(toks), gt::text(") = 0 then raise e; end if; end;"),
+      }),
+    };
+    gt::node_ptr block = gt::choice(std::move(blocks));
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare pad number := "), gt::text(gt::int_literal(0, 999)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4563,28 +5193,49 @@ struct oracle_object_constructor_stmt : prod {
     scope = s;
     string name = oracle_name(s, "sqlsmith_obj");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
-    ostringstream out;
-    switch (oracle_int(0, 2)) {
-    case 0:
-      out << "create or replace type " << name
-          << " as object (v integer); select case when " << name << "(" << k
-          << ").v = " << k << " then 1 else 0 end from dual";
-      break;
-    case 1:
-      out << "create or replace type " << name
-          << " as object (v integer); select case when " << name << "(" << k
-          << ").v = " << k << " then 1 else 0 end from dual";
-      break;
-    default:
-      out << "create or replace type " << name
-          << " as object (v integer, member function get_v return integer);"
-          << " create or replace type body " << name
-          << " as member function get_v return integer is begin return v; end; end;"
-          << " select case when " << name << "(" << k
-          << ").get_v() = " << k << " then 1 else 0 end from dual";
-      break;
-    }
-    text = out.str();
+    long long k2 = oracle_int64_range(-1000000000LL, 1000000000LL);
+    string ks = std::to_string(k);
+    string ks2 = std::to_string(k2);
+    vector<gt::node_ptr> object_queries = {
+      gt::seq({
+        gt::text("create or replace type "), gt::text(name),
+        gt::text(" as object (v integer); "),
+      }),
+      gt::seq({
+        gt::text("create or replace type "), gt::text(name),
+        gt::text(" as object (v integer, w integer); "),
+      }),
+      gt::seq({
+        gt::text("create or replace type "), gt::text(name),
+        gt::text(" as object (v integer, member function get_v return integer);"),
+        gt::text(" create or replace type body "), gt::text(name),
+        gt::text(" as member function get_v return integer is begin return v; end; end; "),
+      }),
+    };
+    int kind = oracle_int(0, 2);
+    string ddl = gt::render(object_queries[static_cast<size_t>(kind)]);
+    vector<gt::node_ptr> queries = {
+      gt::seq({
+        gt::text("select case when "), gt::text(name), gt::text("("),
+        gt::text(ks), gt::text(").v = "), gt::text(ks),
+        gt::text(" then 1 else 0 end from dual"),
+      }),
+      gt::seq({
+        gt::text("select case when "), gt::text(name), gt::text("("),
+        gt::text(ks), gt::text(", "), gt::text(ks2), gt::text(").v = "),
+        gt::text(ks), gt::text(" then 1 else 0 end from dual"),
+      }),
+      gt::seq({
+        gt::text("select case when "), gt::text(name), gt::text("("),
+        gt::text(ks), gt::text(").get_v() = "), gt::text(ks),
+        gt::text(" then 1 else 0 end from dual"),
+      }),
+    };
+    string query_sql = oracle_vary_select(
+        gt::render(queries[static_cast<size_t>(kind)]));
+    text = gt::render(gt::seq({
+      gt::text(ddl), gt::text(query_sql),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4594,26 +5245,35 @@ struct oracle_dbms_transaction_savepoint_stmt : prod {
   string text;
   oracle_dbms_transaction_savepoint_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string name = "sp_" + oracle_token();
-    ostringstream out;
-    switch (oracle_int(0, 3)) {
-    case 0:
-      out << "begin dbms_transaction.savepoint('" << name << "'); end;";
-      break;
-    case 1:
-      out << "begin dbms_transaction.savepoint('" << name
-          << "'); dbms_transaction.rollback_savepoint('" << name << "'); end;";
-      break;
-    case 2:
-      out << "begin dbms_transaction.savepoint('" << name
-          << "'); dbms_transaction.rollback_savepoint('" << name << "'); end;";
-      break;
-    default:
-      out << "begin dbms_transaction.savepoint('" << name << "'); end;";
-      break;
-    }
-    out << " select 1 from dual";
-    text = out.str();
+    string name = gt::identifier("sp", 30);
+    string nl = oracle_sql_string(name);
+    vector<gt::node_ptr> bodies = {
+      gt::seq({
+        gt::text("begin dbms_transaction.savepoint("), gt::text(nl),
+        gt::text("); end;"),
+      }),
+      gt::seq({
+        gt::text("begin dbms_transaction.savepoint("), gt::text(nl),
+        gt::text("); dbms_transaction.rollback_savepoint("), gt::text(nl),
+        gt::text("); end;"),
+      }),
+      gt::seq({
+        gt::text("declare s varchar2(128) := "), gt::text(nl),
+        gt::text("; begin dbms_transaction.savepoint(s); "),
+        gt::text("dbms_transaction.rollback_savepoint(s); end;"),
+      }),
+      gt::seq({
+        gt::text("begin savepoint "), gt::text(name), gt::text("; end;"),
+      }),
+    };
+    gt::node_ptr body = gt::choice(std::move(bodies));
+    text = gt::render(gt::choice({
+      gt::seq({ body, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("begin savepoint "), gt::text(name), gt::text("; end; "),
+        body, gt::text(" "), oracle_select_one_tree(),
+      }),
+    }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4645,21 +5305,27 @@ struct oracle_pivot_stmt : prod {
                         (agg_kind == 1 ? "max" :
                          (agg_kind == 2 ? "min" : "count"));
       string base = "select k, v from (";
-      ostringstream inline_rows;
+      vector<gt::node_ptr> inline_nodes;
       for (size_t i = 0; i < rows.size(); ++i) {
         if (i)
-          inline_rows << " union all ";
-        inline_rows << "select " << rows[i].first << " k, " << rows[i].second
-                    << " v from dual";
+          inline_nodes.push_back(gt::text(" union all "));
+        inline_nodes.push_back(gt::seq({
+          gt::text("select "), gt::text(std::to_string(rows[i].first)),
+          gt::text(" k, "), gt::text(std::to_string(rows[i].second)),
+          gt::text(" v from dual"),
+        }));
       }
-      base += inline_rows.str() + ")";
-      ostringstream for_in;
+      base += gt::render(gt::seq(std::move(inline_nodes))) + ")";
+      vector<gt::node_ptr> for_in_nodes;
       vector<pair<string, long long> > expected;
       for (size_t i = 0; i < keys.size(); ++i) {
         if (i)
-          for_in << ", ";
+          for_in_nodes.push_back(gt::text(", "));
         string alias = "p_" + token + "_" + to_string(i);
-        for_in << keys[i] << " as " << alias;
+        for_in_nodes.push_back(gt::seq({
+          gt::text(std::to_string(keys[i])), gt::text(" as "),
+          gt::text(alias),
+        }));
         long long agg_val = agg_kind == 0 ? 0 : (agg_kind == 1 ?
             std::numeric_limits<long long>::min() :
             agg_kind == 2 ? std::numeric_limits<long long>::max() : 0);
@@ -4682,36 +5348,70 @@ struct oracle_pivot_stmt : prod {
         }
         expected.push_back({alias, agg_val});
       }
-      string q = "select * from (" + base + ") pivot(" + agg +
-                 "(v) for k in (" + for_in.str() + "))";
+      string for_in_sql = gt::render(gt::seq(std::move(for_in_nodes)));
+      string agg_expr = string(agg) + "(v)";
+      string q = gt::render(gt::choice({
+        gt::seq({
+          gt::text("select * from ("), gt::text(base), gt::text(") pivot("),
+          gt::text(agg_expr), gt::text(" for k in ("), gt::text(for_in_sql),
+          gt::text("))"),
+        }),
+        gt::seq({
+          gt::text("select * from (select * from ("), gt::text(base),
+          gt::text(") b) pivot("), gt::text(agg_expr),
+          gt::text(" for k in ("), gt::text(for_in_sql), gt::text("))"),
+        }),
+        gt::seq({
+          gt::text("select p.* from ("), gt::text(base), gt::text(") pivot("),
+          gt::text(agg_expr), gt::text(" for k in ("), gt::text(for_in_sql),
+          gt::text(")) p"),
+        }),
+      }));
       conds.push_back("(select count(*) from " + cte + ") = 1");
       for (auto &e : expected)
         conds.push_back("(select " + e.first + " from " + cte + ") = " +
                         to_string(e.second));
-      text = "with " + cte + " as (" + q + ") " + oracle_check_query(conds);
+      text = gt::render(gt::seq({
+        gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
+        oracle_condition_tree(conds),
+      }));
     } else {
       int ncols = oracle_int(2, 4);
       vector<long long> vals;
       vector<string> cols;
+      vector<gt::node_ptr> sel_nodes;
+      vector<gt::node_ptr> for_in_nodes;
       for (int i = 0; i < ncols; ++i) {
         vals.push_back(oracle_row_random_int());
-        cols.push_back("c_" + token + "_" + to_string(i));
+        cols.push_back("c_" + token + "_" + std::to_string(i));
+        if (i) {
+          sel_nodes.push_back(gt::text(", "));
+          for_in_nodes.push_back(gt::text(", "));
+        }
+        sel_nodes.push_back(gt::choice({
+          gt::seq({ gt::text(std::to_string(vals.back())), gt::text(" "),
+                    gt::text(cols.back()) }),
+          gt::seq({ gt::text("cast("),
+                    gt::text(std::to_string(vals.back())),
+                    gt::text(" as number) "), gt::text(cols.back()) }),
+        }));
+        for_in_nodes.push_back(gt::text(cols.back()));
       }
-      ostringstream sel;
-      for (int i = 0; i < ncols; ++i) {
-        if (i)
-          sel << ", ";
-        sel << vals[static_cast<size_t>(i)] << " " << cols[static_cast<size_t>(i)];
-      }
-      ostringstream for_in;
-      for (int i = 0; i < ncols; ++i) {
-        if (i)
-          for_in << ", ";
-        for_in << cols[static_cast<size_t>(i)];
-      }
-      string base = "select " + sel.str() + " from dual";
-      string q = "select * from (" + base + ") unpivot(v for k in (" +
-                 for_in.str() + "))";
+      string base = gt::render(gt::seq({
+        gt::text("select "), gt::seq(std::move(sel_nodes)),
+        gt::text(" from dual"),
+      }));
+      string for_in_sql = gt::render(gt::seq(std::move(for_in_nodes)));
+      string q = gt::render(gt::choice({
+        gt::seq({
+          gt::text("select * from ("), gt::text(base),
+          gt::text(") unpivot(v for k in ("), gt::text(for_in_sql), gt::text("))"),
+        }),
+        gt::seq({
+          gt::text("select * from (select * from ("), gt::text(base),
+          gt::text(") b) unpivot(v for k in ("), gt::text(for_in_sql), gt::text("))"),
+        }),
+      }));
       long long sum = 0, mx = vals[0], mn = vals[0];
       for (long long v : vals) {
         sum += v;
@@ -4724,7 +5424,10 @@ struct oracle_pivot_stmt : prod {
                       to_string(sum));
       conds.push_back("(select max(v) from " + cte + ") = " + to_string(mx));
       conds.push_back("(select min(v) from " + cte + ") = " + to_string(mn));
-      text = "with " + cte + " as (" + q + ") " + oracle_check_query(conds);
+      text = gt::render(gt::seq({
+        gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
+        oracle_condition_tree(conds),
+      }));
     }
   }
   bool result_checked() const override { return true; }
@@ -4745,12 +5448,15 @@ struct oracle_keep_dense_rank_stmt : prod {
       if (nrows >= 3 && oracle_chance(1, 2))
         rows[2].second = rows[0].second;
     }
-    ostringstream inline_rows;
+    vector<gt::node_ptr> inline_nodes;
     for (size_t i = 0; i < rows.size(); ++i) {
       if (i)
-        inline_rows << " union all ";
-      inline_rows << "select " << rows[i].first << " x, " << rows[i].second
-                  << " y from dual";
+        inline_nodes.push_back(gt::text(" union all "));
+      inline_nodes.push_back(gt::seq({
+        gt::text("select "), gt::text(std::to_string(rows[i].first)),
+        gt::text(" x, "), gt::text(std::to_string(rows[i].second)),
+        gt::text(" y from dual"),
+      }));
     }
     bool first = oracle_chance(1, 2);
     bool asc = oracle_chance(1, 2);
@@ -4787,10 +5493,21 @@ struct oracle_keep_dense_rank_stmt : prod {
       else
         ++result;
     }
-    string q = string("select ") + agg +
-               " keep(dense_rank " + (first ? "first" : "last") +
-               " order by y " + (asc ? "asc" : "desc") + ") from (" +
-               inline_rows.str() + ")";
+    string inline_sql = gt::render(gt::seq(std::move(inline_nodes)));
+    string q = gt::render(gt::choice({
+      gt::seq({
+        gt::text("select "), gt::text(agg), gt::text(" keep(dense_rank "),
+        gt::text(first ? "first" : "last"), gt::text(" order by y "),
+        gt::text(asc ? "asc" : "desc"), gt::text(") from ("),
+        gt::text(inline_sql), gt::text(")"),
+      }),
+      gt::seq({
+        gt::text("select "), gt::text(agg), gt::text(" keep(dense_rank "),
+        gt::text(first ? "first" : "last"), gt::text(" order by y "),
+        gt::text(asc ? "asc" : "desc"), gt::text(") from (select * from ("),
+        gt::text(inline_sql), gt::text(") b)"),
+      }),
+    }));
     text = oracle_check_query_varied({oracle_check_equal(q, to_string(result))});
   }
   bool result_checked() const override { return true; }
@@ -4802,20 +5519,33 @@ struct oracle_xmlagg_getclobval_stmt : prod {
   oracle_xmlagg_getclobval_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string tok = oracle_ascii_token();
-    string expr;
-    switch (oracle_int(0, 1)) {
-    case 0:
-      expr = "xmlagg(xmlelement(e, to_char(" +
-             to_string(oracle_int64_range(-1000000, 1000000)) +
-             "))).getclobval()";
-      break;
-    default:
-      expr = "xmlagg(xmlelement(e, " + oracle_sql_string(tok) +
-             ")).getclobval()";
-      break;
-    }
-    text = oracle_check_query_varied(
-        {"length(" + expr + ") > 0"});
+    string tag = gt::identifier("e", 20);
+    long long k = oracle_int64_range(-1000000LL, 1000000LL);
+    gt::node_ptr content = gt::choice({
+      gt::seq({ gt::text("to_char("), gt::text(std::to_string(k)),
+                gt::text(")") }),
+      gt::text(oracle_sql_string(tok)),
+      gt::seq({ gt::text("cast("), gt::text(std::to_string(k)),
+                gt::text(" as varchar2(40))") }),
+    });
+    gt::node_ptr expr = gt::choice({
+      gt::seq({ gt::text("xmlagg(xmlelement("), gt::text(tag),
+                gt::text(", "), content, gt::text(")).getclobval()") }),
+      gt::seq({ gt::text("xmlagg(xmlelement("), gt::text(tag),
+                gt::text(", "), content, gt::text(", "), content,
+                gt::text(")).getclobval()") }),
+      gt::seq({ gt::text("xmlagg(xmlelement("), gt::text(tag),
+                gt::text(", cast("), gt::text(std::to_string(k)),
+                gt::text(" as varchar2(40)))).getclobval()") }),
+    });
+    string expr_sql = gt::render(expr);
+    vector<gt::node_ptr> cond_nodes = {
+      gt::seq({ gt::text("length("), gt::text(expr_sql), gt::text(") > 0") }),
+      gt::seq({ gt::text(expr_sql), gt::text(" is not null") }),
+      gt::seq({ gt::text("length("), gt::text(expr_sql),
+                gt::text(") >= 1") }),
+    };
+    text = oracle_check_query_varied({gt::render(gt::choice(std::move(cond_nodes)))});
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4827,18 +5557,48 @@ struct oracle_utl_raw_cast_varchar2_stmt : prod {
     scope = s;
     string tok = oracle_ascii_token();
     string hex = oracle_ascii_hex(tok);
-    vector<string> conds = {
-      oracle_check_string(
-          "utl_raw.cast_to_varchar2(utl_raw.cast_to_raw(" +
-              oracle_sql_string(tok) + "))",
-          tok),
-      oracle_check_string(
-          "utl_raw.cast_to_varchar2(hextoraw('" + hex + "'))", tok),
-      oracle_check_string(
-          "rawtohex(utl_raw.cast_to_raw(" + oracle_sql_string(tok) + "))",
-          hex)
+    string toks = oracle_sql_string(tok);
+    string raw_tok = gt::render(gt::choice({
+      gt::seq({ gt::text("utl_raw.cast_to_raw("), gt::text(toks),
+                gt::text(")") }),
+      gt::seq({ gt::text("hextoraw('"), gt::text(hex), gt::text("')") }),
+      gt::seq({ gt::text("utl_raw.cast_to_raw(cast("), gt::text(toks),
+                gt::text(" as varchar2(4000)))") }),
+    }));
+    vector<gt::node_ptr> conds = {
+      gt::seq({
+        gt::text("(utl_raw.cast_to_varchar2("), gt::text(raw_tok),
+        gt::text(")) = "), gt::text(toks),
+      }),
+      gt::seq({
+        gt::text("(utl_raw.cast_to_varchar2(utl_raw.cast_to_raw("),
+        gt::text(toks), gt::text("))) = "), gt::text(toks),
+      }),
+      gt::seq({
+        gt::text("(utl_raw.cast_to_varchar2(hextoraw('"), gt::text(hex),
+        gt::text("'))) = "), gt::text(toks),
+      }),
+      gt::seq({
+        gt::text("(rawtohex(utl_raw.cast_to_raw("), gt::text(toks),
+        gt::text("))) = '"), gt::text(hex), gt::text("'"),
+      }),
+      gt::seq({
+        gt::text("(utl_raw.length(utl_raw.cast_to_raw("), gt::text(toks),
+        gt::text("))) > 0"),
+      }),
     };
-    text = oracle_check_query_varied({oracle_pick(conds)});
+    string cond = gt::render(gt::choice(std::move(conds)));
+    vector<gt::node_ptr> all_conds = {
+      gt::text(cond),
+      gt::seq({ gt::text(cond), gt::text(" and "),
+                gt::text(gt::render(gt::choice({
+                  gt::seq({ gt::text("length(utl_raw.cast_to_raw("),
+                            gt::text(toks), gt::text(")) > 0") }),
+                  gt::seq({ gt::text("utl_raw.length(utl_raw.cast_to_raw("),
+                            gt::text(toks), gt::text(")) > 0") }),
+                }))) }),
+    };
+    text = oracle_check_query_varied({gt::render(gt::choice(std::move(all_conds)))});
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -5468,75 +6228,68 @@ string oracle_make_checked_condition()
 string oracle_check_query_varied(const vector<string> &conditions)
 {
   string base = oracle_check_query(conditions);
-  switch (oracle_int(0, 2)) {
-  case 0:
-    return base;
-  case 1:
-    return "select * from (" + base + ") q";
-  default: {
-    size_t pos = base.rfind(" from dual");
-    if (pos != string::npos)
-      base.replace(pos, string(" from dual").size(), " from base");
-    return "with base as (select 1 x from dual) " + base;
-  }
-  }
+  string with_base = base;
+  size_t pos = with_base.rfind(" from dual");
+  if (pos != string::npos)
+    with_base.replace(pos, string(" from dual").size(), " from base");
+  return gt::render(gt::choice({
+    gt::text(base),
+    gt::seq({ gt::text("select * from ("), gt::text(base),
+              gt::text(") q") }),
+    gt::seq({ gt::text("with base as (select 1 x from dual) "),
+              gt::text(with_base) }),
+    gt::seq({ gt::text("select * from (select * from ("), gt::text(base),
+              gt::text(") q0) q1") }),
+  }));
 }
 
 struct oracle_failure_input_stmt : prod {
   string text;
   oracle_failure_input_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    string type, expr;
-    switch (oracle_int(0, 10)) {
-    case 0:
-      type = "number";
-      expr = "to_number('not_a_number')";
-      break;
-    case 1:
-      type = "date";
-      expr = "to_date('2024-13-40', 'YYYY-MM-DD')";
-      break;
-    case 2:
-      type = "timestamp";
-      expr = "to_timestamp('bad', 'YYYY-MM-DD HH24:MI:SS')";
-      break;
-    case 3:
-      type = "raw(2000)";
-      expr = "hextoraw('xyz')";
-      break;
-    case 4:
-      type = "integer";
-      expr = "cast('not_integer' as integer)";
-      break;
-    case 5:
-      type = "number";
-      expr = "to_binary_double('not_a_double')";
-      break;
-    case 6:
-      type = "date";
-      expr = "trunc(date '2024-01-01', 'BADFMT')";
-      break;
-    case 7:
-      type = "date";
-      expr = "next_day(date '2024-01-01', 'NOTADAY')";
-      break;
-    case 8:
-      type = "interval year to month";
-      expr = "to_yminterval('bad')";
-      break;
-    case 9:
-      type = "interval day to second";
-      expr = "to_dsinterval('bad')";
-      break;
-    default:
-      type = "number";
-      expr = "to_number('$1,234.50', 'BADFMT')";
-      break;
+    vector<pair<string, string> > cases = {
+      {"number", "to_number('not_a_number')"},
+      {"date", "to_date('2024-13-40', 'YYYY-MM-DD')"},
+      {"timestamp", "to_timestamp('bad', 'YYYY-MM-DD HH24:MI:SS')"},
+      {"raw(2000)", "hextoraw('xyz')"},
+      {"integer", "cast('not_integer' as integer)"},
+      {"number", "to_binary_double('not_a_double')"},
+      {"date", "trunc(date '2024-01-01', 'BADFMT')"},
+      {"date", "next_day(date '2024-01-01', 'NOTADAY')"},
+      {"interval year to month", "to_yminterval('bad')"},
+      {"interval day to second", "to_dsinterval('bad')"},
+      {"number", "to_number('$1,234.50', 'BADFMT')"},
+    };
+    vector<gt::node_ptr> variants;
+    for (size_t i = 0; i < cases.size(); ++i) {
+      string v = gt::identifier("v", 20);
+      string ok = gt::identifier("ok", 20);
+      vector<gt::node_ptr> checks = {
+        gt::seq({
+          gt::text("declare "), gt::text(v), gt::text(" "), gt::text(cases[i].first),
+          gt::text("; "), gt::text(ok),
+          gt::text(" integer := 0; e exception; begin begin "), gt::text(v),
+          gt::text(" := "), gt::text(cases[i].second),
+          gt::text("; exception when others then "), gt::text(ok),
+          gt::text(" := 1; end; if "), gt::text(ok),
+          gt::text(" = 0 then raise e; end if; end;"),
+        }),
+        gt::seq({
+          gt::text("declare "), gt::text(v), gt::text(" "), gt::text(cases[i].first),
+          gt::text("; "), gt::text(ok),
+          gt::text(" integer := 0; e exception; begin begin begin "),
+          gt::text(v), gt::text(" := "), gt::text(cases[i].second),
+          gt::text("; exception when others then raise; end;"),
+          gt::text(" exception when others then "), gt::text(ok),
+          gt::text(" := 1; end; if "), gt::text(ok),
+          gt::text(" = 0 then raise e; end if; end;"),
+        }),
+      };
+      variants.push_back(gt::seq({
+        gt::choice(std::move(checks)), gt::text(" "), oracle_select_one_tree(),
+      }));
     }
-    text = "declare v " + type +
-           "; ok integer := 0; e exception; begin begin v := " + expr +
-           "; exception when others then ok := 1; end;"
-           " if ok = 0 then raise e; end if; end; select 1 from dual";
+    text = gt::render(gt::choice(std::move(variants)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -6759,10 +7512,17 @@ string oracle_structured_query_text()
                            oracle_sql_string(needle) + ") > 0 then 1 end)") +
                     " = " + to_string(contains));
   }
-  string check = oracle_check_query(conds);
-  if (oracle_chance(1, 3))
-    check = "select * from (" + check + ") chk_" + token;
-  prefix += pname + " as (" + cur + ") ";
+  gt::node_ptr base_check = oracle_condition_tree(conds);
+  string check = gt::render(gt::choice({
+    base_check,
+    gt::seq({ gt::text("select * from ("), base_check,
+              gt::text(") chk") }),
+    gt::seq({ gt::text("select * from ("), base_check,
+              gt::text(") chk where 1 = 1") }),
+  }));
+  prefix += gt::render(gt::seq({
+    gt::text(pname), gt::text(" as ("), gt::text(cur), gt::text(") "),
+  }));
   return prefix + check;
 }
 
@@ -6778,9 +7538,14 @@ struct oracle_structured_query_stmt : prod {
 
 string oracle_builtin_matrix_condition()
 {
-  switch (oracle_int(0, 6)) {
-  case 0:
-    return oracle_pick({
+  vector<gt::node_ptr> groups;
+  auto add = [&](std::initializer_list<string> vals) {
+    vector<gt::node_ptr> nodes;
+    for (auto &v : vals)
+      nodes.push_back(gt::text(v));
+    groups.push_back(gt::choice(std::move(nodes)));
+  };
+  add({
         oracle_check_equal("ascii('A')", "65"),
         oracle_check_string("asciistr('abc')", "abc"),
         oracle_check_string("asciistr('中')", "\\4E2D"),
@@ -6790,8 +7555,7 @@ string oracle_builtin_matrix_condition()
         oracle_check_string("lower('ÄBC')", "äbc"),
         oracle_check_string("upper('äbc')", "ÄBC"),
         oracle_check_equal("ascii('中')", "14989485")});
-  case 1:
-    return oracle_pick({
+  add({
         oracle_check_equal("length('abc')", "3"),
         oracle_check_equal("lengthb('abc')", "3"),
         oracle_check_equal("lengthb('中文')", "6"),
@@ -6801,8 +7565,7 @@ string oracle_builtin_matrix_condition()
         oracle_check_string("lpad('中', 3, '文')", "文文中"),
         oracle_check_string("rpad('中', 3, '文')", "中文文"),
         oracle_check_equal("vsize('中文')", "6")});
-  case 2:
-    return oracle_pick({
+  add({
         oracle_check_string("ltrim('  x')", "x"),
         oracle_check_string("rtrim('x  ')", "x"),
         oracle_check_string("trim('  x  ')", "x"),
@@ -6810,16 +7573,14 @@ string oracle_builtin_matrix_condition()
         oracle_check_string("translate('abc', 'ab', 'XY')", "XYc"),
         oracle_check_string("replace('abc', 'b', null)", "ac"),
         oracle_check_is_null("translate('abc', '', 'x')")});
-  case 3:
-    return oracle_pick({
+  add({
         oracle_check_string("compose('a')", "a"),
         oracle_check_string("decompose('abc')", "abc"),
         oracle_check_string("to_single_byte('abc')", "abc"),
         oracle_check_string("to_multi_byte('abc')", "ａｂｃ"),
         oracle_check_string("to_single_byte('ＡＢＣ')", "ABC"),
         oracle_check_string("to_multi_byte('ABC')", "ＡＢＣ")});
-  case 4:
-    return oracle_pick({
+  add({
         oracle_check_equal("bitand(6, 3)", "2"),
         oracle_check_equal("bitand(-1, 3)", "3"),
         oracle_check_equal("nanvl(1, 2)", "1"),
@@ -6847,8 +7608,7 @@ string oracle_builtin_matrix_condition()
         oracle_check_equal("to_number('$1,234.50', '$9,999.99')", "1234.5"),
         oracle_check_string("to_char(1234.5, 'TM9')", "1234.5"),
         oracle_check_string("to_char(123, 'XXXX')", "   7B")});
-  case 5:
-    return oracle_pick({
+  add({
         "user is not null",
         "uid is not null",
         "current_date is not null",
@@ -6858,13 +7618,12 @@ string oracle_builtin_matrix_condition()
         "sessiontimezone is not null",
         "dbtimezone is not null",
         "sys_context('userenv', 'current_schema') is not null"});
-  default:
-    return oracle_pick({
+  add({
         oracle_check_equal("length(to_clob('abc'))", "3"),
         oracle_check_equal("length(to_blob('abc'))", "3"),
         oracle_check_equal("length(to_blob('616263'))", "6"),
         oracle_check_string("to_char(to_clob('abc'))", "abc")});
-  }
+  return gt::render(gt::choice(std::move(groups)));
 }
 
 struct oracle_builtin_function_matrix_stmt : prod {
@@ -6885,102 +7644,106 @@ struct oracle_datatype_declarations_stmt : prod {
   string text;
   oracle_datatype_declarations_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    ostringstream out;
-    // Keep each datatype family in its own random scenario.  Previously one
-    // bundled block included every Oracle datatype, so an unsupported type
-    // (for example ROWID/UROWID) prevented all other datatype paths from ever
-    // executing or producing coverage evidence.
-    switch (oracle_int(0, 8)) {
-    case 0: {
-      long long k = oracle_int64_range(-999999999LL, 999999999LL);
-      out << "declare a number; b number(10,2); c binary_float; "
-          << "d binary_double; y integer; exc exception; begin a := " << k
-          << "; b := 2.5; c := 1.5; d := 2.5; y := " << k
-          << "; if a <> " << k << " or b <> 2.5 or c <> 1.5 or d <> 2.5 "
-          << "or y <> " << k << " then raise exc; end if; end;";
-      break;
-    }
-    case 1: {
-      string d = oracle_date_literal_safe();
-      string ts = oracle_timestamp_literal_safe();
-      out << "declare e date; f timestamp; g timestamp with time zone; "
-          << "h timestamp with local time zone; "
-          << "i interval year to month; j interval day to second; "
-          << "exc exception; begin e := date '" << d << "'; f := timestamp '"
-          << ts << "'; g := timestamp '" << ts << " +00:00'; h := timestamp '"
-          << ts << "'; i := interval '2-3' year to month; "
-          << "j := interval '2 03:04:05' day to second; if e <> date '" << d
-          << "' or f <> timestamp '" << ts
-          << "' or i <> interval '2-3' year to month "
-          << "or j <> interval '2 03:04:05' day to second "
-          << "or g is null or h is null then raise exc; end if; end;";
-      break;
-    }
-    case 2: {
-      string tok = oracle_ascii_token();
-      if (tok.empty())
-        tok = "ab";
-      if (tok.size() > 4)
-        tok.resize(4);
-      string lit = oracle_sql_string(tok);
-      out << "declare k char(5); l varchar2(10); m nchar(5); "
-          << "u varchar2(10); exc exception; begin k := "
-          << lit << "; l := " << lit << "; m := " << lit
-          << "; u := '中文'; if trim(k) <> " << lit << " or l <> " << lit
-          << " or trim(m) <> " << lit
-          << " or u <> '中文' then raise exc; end if; end;";
-      break;
-    }
-    case 3: {
-      string tok = oracle_ascii_token();
-      if (tok.empty())
-        tok = "abc";
-      if (tok.size() > 8)
-        tok.resize(8);
-      string lit = oracle_sql_string(tok);
-      out << "declare o raw(4); p long raw; q clob; r blob; exc exception; "
-          << "begin o := hextoraw('ABCD'); p := hextoraw('AB'); q := to_clob("
-          << lit << "); r := to_blob(" << lit << "); if rawtohex(o) <> 'ABCD' "
-          << "or p is null or q is null or r is null or length(q) <> "
-          << tok.size() << " or length(r) <> " << tok.size()
-          << " then raise exc; end if; end;";
-      break;
-    }
-    case 4:
-      out << "declare u xmltype; exc exception; begin "
-          << "u := xmltype('<root><n>1</n></root>'); "
-          << "if u is null then raise exc; end if; end;";
-      break;
-    case 5:
-      out << "declare b boolean := true; c boolean; exc exception; begin "
-          << "c := (1 = 1); if not b or not c then raise exc; end if; "
-          << "c := false; if c then raise exc; end if; end;";
-      break;
-    case 6:
-      out << "declare r rowid; u urowid; exc exception; begin "
-          << "if r is not null or u is not null then raise exc; end if; end;";
-      break;
-    case 7: {
-      long long pv = oracle_int64_range(-1000000LL, 1000000LL);
-      long long qv = oracle_int64_range(0LL, 1000000LL);
-      out << "declare p pls_integer; q simple_integer; exc exception; begin "
-          << "p := " << pv << "; q := " << qv << "; if p <> " << pv
-          << " or q <> " << qv << " then raise exc; end if; end;";
-      break;
-    }
-    default: {
-      string tok = oracle_ascii_token();
-      if (tok.empty())
-        tok = "ab";
-      if (tok.size() > 4)
-        tok.resize(4);
-      string lit = oracle_sql_string(tok);
-      out << "declare n nvarchar2(10); exc exception; begin n := " << lit
-          << "; if n <> " << lit << " then raise exc; end if; end;";
-      break;
-    }
-    }
-    text = out.str() + " select 1 from dual";
+    vector<gt::node_ptr> blocks;
+    long long k = oracle_int64_range(-999999999LL, 999999999LL);
+    string ks = std::to_string(k);
+    blocks.push_back(gt::seq({
+      gt::text("declare a number; b number(10,2); c binary_float;"
+               " d binary_double; y integer; exc exception; begin a := "),
+      gt::text(ks),
+      gt::text("; b := 2.5; c := 1.5; d := 2.5; y := "), gt::text(ks),
+      gt::text("; if a <> "), gt::text(ks),
+      gt::text(" or b <> 2.5 or c <> 1.5 or d <> 2.5 or y <> "), gt::text(ks),
+      gt::text(" then raise exc; end if; end;"),
+    }));
+    string d = oracle_date_literal_safe();
+    string ts = oracle_timestamp_literal_safe();
+    blocks.push_back(gt::seq({
+      gt::text("declare e date; f timestamp; g timestamp with time zone;"
+               " h timestamp with local time zone; i interval year to month;"
+               " j interval day to second; exc exception; begin e := date '"),
+      gt::text(d), gt::text("'; f := timestamp '"), gt::text(ts),
+      gt::text("'; g := timestamp '"), gt::text(ts),
+      gt::text(" +00:00'; h := timestamp '"), gt::text(ts),
+      gt::text("'; i := interval '2-3' year to month;"
+               " j := interval '2 03:04:05' day to second; if e <> date '"),
+      gt::text(d), gt::text("' or f <> timestamp '"), gt::text(ts),
+      gt::text("' or i <> interval '2-3' year to month"
+               " or j <> interval '2 03:04:05' day to second"
+               " or g is null or h is null then raise exc; end if; end;"),
+    }));
+    string tok = oracle_ascii_token();
+    if (tok.empty())
+      tok = "ab";
+    if (tok.size() > 4)
+      tok.resize(4);
+    string lit = oracle_sql_string(tok);
+    blocks.push_back(gt::seq({
+      gt::text("declare k char(5); l varchar2(10); m nchar(5);"
+               " u varchar2(10); exc exception; begin k := "),
+      gt::text(lit), gt::text("; l := "), gt::text(lit), gt::text("; m := "),
+      gt::text(lit), gt::text("; u := '中文'; if trim(k) <> "), gt::text(lit),
+      gt::text(" or l <> "), gt::text(lit), gt::text(" or trim(m) <> "),
+      gt::text(lit),
+      gt::text(" or u <> '中文' then raise exc; end if; end;"),
+    }));
+    string tok2 = oracle_ascii_token();
+    if (tok2.empty())
+      tok2 = "abc";
+    if (tok2.size() > 8)
+      tok2.resize(8);
+    string lit2 = oracle_sql_string(tok2);
+    blocks.push_back(gt::seq({
+      gt::text("declare o raw(4); p long raw; q clob; r blob; exc exception;"
+               " begin o := hextoraw('ABCD'); p := hextoraw('AB');"
+               " q := to_clob("),
+      gt::text(lit2), gt::text("); r := to_blob("), gt::text(lit2),
+      gt::text("); if rawtohex(o) <> 'ABCD' or p is null or q is null"
+               " or r is null or length(q) <> "),
+      gt::text(std::to_string(tok2.size())), gt::text(" or length(r) <> "),
+      gt::text(std::to_string(tok2.size())),
+      gt::text(" then raise exc; end if; end;"),
+    }));
+    blocks.push_back(gt::seq({
+      gt::text("declare u xmltype; exc exception; begin"
+               " u := xmltype('<root><n>1</n></root>');"
+               " if u is null then raise exc; end if; end;"),
+    }));
+    blocks.push_back(gt::seq({
+      gt::text("declare b boolean := true; c boolean; exc exception; begin"
+               " c := (1 = 1); if not b or not c then raise exc; end if;"
+               " c := false; if c then raise exc; end if; end;"),
+    }));
+    blocks.push_back(gt::seq({
+      gt::text("declare r rowid; u urowid; exc exception; begin"
+               " if r is not null or u is not null then raise exc; end if; end;"),
+    }));
+    long long pv = oracle_int64_range(-1000000LL, 1000000LL);
+    long long qv = oracle_int64_range(0LL, 1000000LL);
+    blocks.push_back(gt::seq({
+      gt::text("declare p pls_integer; q simple_integer; exc exception; begin"
+               " p := "),
+      gt::text(std::to_string(pv)), gt::text("; q := "),
+      gt::text(std::to_string(qv)), gt::text("; if p <> "),
+      gt::text(std::to_string(pv)), gt::text(" or q <> "),
+      gt::text(std::to_string(qv)),
+      gt::text(" then raise exc; end if; end;"),
+    }));
+    blocks.push_back(gt::seq({
+      gt::text("declare n nvarchar2(10); exc exception; begin n := "),
+      gt::text(lit), gt::text("; if n <> "), gt::text(lit),
+      gt::text(" then raise exc; end if; end;"),
+    }));
+    gt::node_ptr block = gt::choice(std::move(blocks));
+    vector<gt::node_ptr> wrappers = {
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare pad number := "), gt::text(gt::int_literal(0, 99)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    };
+    text = gt::render(gt::choice(std::move(wrappers)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }

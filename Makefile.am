@@ -19,6 +19,7 @@ sqlsmith_SOURCES = relmodel.cc schema.cc $(DUT)	 			\
     dialect.cc dialect.hh ivory_oracle.cc ivory_oracle.hh \
     oracle_official.cc oracle_official.hh \
     random.cc prod.cc query_depth.cc query_depth.hh expr.cc grammar.cc grammar_ext.cc grammar_ext.hh grammar_manifest.hh \
+    grammar_tree.cc grammar_tree.hh \
     keyword_manifest.cc keyword_manifest.hh package_meta.cc package_meta.hh live_pretest.cc live_pretest.hh \
     run_report.cc run_report.hh live_verify.cc live_verify.hh sql_minimizer.cc sql_minimizer.hh \
     oracle_grammar.cc oracle_official_grammar.cc log.cc dump.cc impedance.cc sqlsmith.cc
@@ -40,7 +41,7 @@ EXTRA_DIST = gitrev.h dump.hh expr.hh grammar.hh log.hh prod.hh		\
     keyword_manifest.hh keyword_manifest.cc package_meta.hh package_meta.cc \
     live_pretest.hh live_pretest.cc run_report.hh run_report.cc \
     live_verify.hh live_verify.cc sql_minimizer.hh sql_minimizer.cc \
-    grammar_ext.hh grammar_ext.cc grammar_manifest.hh oracle_grammar.cc oracle_official_grammar.cc \
+    grammar_ext.hh grammar_ext.cc grammar_tree.hh grammar_tree.cc grammar_manifest.hh oracle_grammar.cc oracle_official_grammar.cc \
     ci/run_live_matrix.sh ci/compare_baseline.py README.md README.zh-CN.md
 
 gitrev.h: $(HEADERS) $(SOURCES)

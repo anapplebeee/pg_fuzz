@@ -4689,6 +4689,7 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       }
     }
     try {
+      oracle_set_active_scope(s);
       shared_ptr<prod> generated = chosen->make(s);
       if (const skip_filter::list *skip = skip_filter::active()) {
         if (!skip->empty()) {

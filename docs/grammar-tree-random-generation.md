@@ -81,6 +81,27 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - 语句包装：检查语句通过 `oracle_condition_tree`/`oracle_check_query_varied`
   随机选择直接查询、派生表包装、CTE 包装等，但不会产生重复的 `WITH`。
 
+#### 3.2.1 静态语法家族的实时目录约束
+
+`oracle_grammar.cc` 中一部分语法家族（如系统函数矩阵、package 调用块、游标、
+类型声明、`RAISE_APPLICATION_ERROR` 等）包含按 Oracle 语法编写的固定成员名。
+为避免 `ivorysql_oracle` 生成 IvorySQL 实际不存在的函数、package 成员或类型，
+这些家族在运行期通过 `oracle_live_catalog_active()` 判断当前是否需要遵循实时目录：
+
+- 启用条件：生成器为 `ivorysql_oracle`，或生成器为 `oracle` 且开启
+  `--skip-ivory-unsupported`；
+- 目录来源：`pg_proc`、`sys.pg_package.pkgsrc` 以及当前 `scope` 中已加载的类型；
+- 判断接口：`oracle_pkg_member_available`、`oracle_builtin_function_available`、
+  `oracle_type_available` 与 `oracle_sql_references_unavailable_function`；
+- 降级策略：优先选择目录中可用的成员/类型；若整个家族在当前目录下没有可用
+  分支，则通过家族 `available` 谓语跳过该家族，或在随机表达式中回退到合法叶子，
+  而不是生成不存在的对象名；
+- 官方 Oracle 生成器（未开启 `--skip-ivory-unsupported`）不做该目录约束，
+  仍按完整 Oracle 语法集合生成。
+
+该约束只限制“对象是否存在”，不会过滤 IvorySQL 已登记但行为/语法尚不兼容的
+语句家族，因此语法兼容缺口仍会由 `ivorysql_oracle` 和差分测试暴露出来。
+
 ### 3.3 Oracle 官方语法生成器
 
 `oracle_official_grammar.cc` 中的 14 个 `oracle_official_*` 家族从 Oracle 21c 官方

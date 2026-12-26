@@ -115,6 +115,138 @@ string oracle_pick(const vector<string> &choices)
   return choices[oracle_int(0, static_cast<int>(choices.size()) - 1)];
 }
 
+scope *oracle_active_scope = nullptr;
+
+string oracle_lower(string s)
+{
+  for (char &c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+bool oracle_live_catalog_active(scope *s = nullptr)
+{
+  scope *act = s ? s : oracle_active_scope;
+  if (!act || !act->schema || !act->schema->generator)
+    return false;
+  generator_kind kind = act->schema->generator->kind();
+  if (kind == generator_kind::ivorysql_oracle)
+    return true;
+  if (kind == generator_kind::oracle && skip_ivory_unsupported_enabled())
+    return true;
+  return false;
+}
+
+bool oracle_pkg_member_available(scope *s, const string &pkg,
+                                 const string &member)
+{
+  if (!oracle_live_catalog_active(s))
+    return true;
+  scope *act = s ? s : oracle_active_scope;
+  if (!act || !act->schema)
+    return true;
+  string p = oracle_lower(pkg);
+  string m = oracle_lower(member);
+  for (const auto &t : act->schema->builtin.targets) {
+    if (!t.targetable)
+      continue;
+    if (oracle_lower(t.package) == p && oracle_lower(t.name) == m)
+      return true;
+  }
+  return false;
+}
+
+bool oracle_package_available(scope *s, const string &pkg)
+{
+  if (!oracle_live_catalog_active(s))
+    return true;
+  scope *act = s ? s : oracle_active_scope;
+  if (!act || !act->schema)
+    return true;
+  string p = oracle_lower(pkg);
+  for (const auto &t : act->schema->builtin.targets) {
+    if (!t.targetable)
+      continue;
+    if (oracle_lower(t.package) == p)
+      return true;
+  }
+  return false;
+}
+
+bool oracle_builtin_function_available(scope *s, const string &name)
+{
+  if (!oracle_live_catalog_active(s))
+    return true;
+  scope *act = s ? s : oracle_active_scope;
+  if (!act || !act->schema)
+    return true;
+  string n = oracle_lower(name);
+  for (const auto &t : act->schema->builtin.targets) {
+    if (!t.package.empty())
+      continue;
+    if (!t.targetable)
+      continue;
+    if (oracle_lower(t.name) == n)
+      return true;
+  }
+  for (const auto &r : act->schema->routines)
+    if (oracle_lower(r.name) == n)
+      return true;
+  for (const auto &r : act->schema->set_routines)
+    if (oracle_lower(r.name) == n)
+      return true;
+  return false;
+}
+
+bool oracle_type_available(scope *s, const string &name)
+{
+  if (!oracle_live_catalog_active(s))
+    return true;
+  scope *act = s ? s : oracle_active_scope;
+  if (!act || !act->schema)
+    return true;
+  return act->schema->find_type(name) != nullptr;
+}
+
+bool oracle_sql_references_unavailable_function(const string &sql,
+                                                scope *s = nullptr)
+{
+  if (!oracle_live_catalog_active(s))
+    return false;
+  string low = oracle_lower(sql);
+  for (const char *fn : {"remainder", "soundex", "raise_application_error",
+                         "dblink_exec"}) {
+    string needle = string(fn) + "(";
+    if (low.find(needle) != string::npos &&
+        !oracle_builtin_function_available(s, fn))
+      return true;
+  }
+  static const char *pkgs[] = {
+    "utl_raw", "utl_encode", "utl_match", "utl_url", "dbms_utility",
+    "dbms_output", "dbms_random", "dbms_application_info", "dbms_scheduler",
+    "utl_file", "dbms_transaction", "dbms_lock", "dbms_session"
+  };
+  for (const char *pkg : pkgs) {
+    string needle = string(pkg) + ".";
+    size_t pos = 0;
+    while ((pos = low.find(needle, pos)) != string::npos) {
+      size_t start = pos + needle.size();
+      size_t end = start;
+      while (end < low.size() &&
+             (std::isalnum(static_cast<unsigned char>(low[end])) ||
+              low[end] == '_'))
+        ++end;
+      if (end > start) {
+        string member = low.substr(start, end - start);
+        if (!oracle_pkg_member_available(s, pkg, member))
+          return true;
+      }
+      pos = start;
+    }
+  }
+  return false;
+}
+
 string oracle_date_literal_safe();
 string oracle_timestamp_literal_safe();
 bool oracle_add_ll(long long a, long long b, long long &out);
@@ -340,7 +472,16 @@ string oracle_base64_encode(const string &raw)
 
 string oracle_base64_hex(const string &raw)
 {
-  return oracle_ascii_hex(oracle_base64_encode(raw));
+  // Verified on Oracle 21c AL32UTF8: UTL_ENCODE.BASE64_ENCODE emits 64-char
+  // lines separated by CRLF, with no trailing newline after the final line.
+  string b64 = oracle_base64_encode(raw);
+  string wrapped;
+  for (size_t i = 0; i < b64.size(); i += 64) {
+    if (i)
+      wrapped += "\r\n";
+    wrapped.append(b64, i, 64);
+  }
+  return oracle_ascii_hex(wrapped);
 }
 
 int oracle_levenshtein(const string &a, const string &b);
@@ -556,7 +697,7 @@ string oracle_select(const vector<string> &exprs)
   }));
 }
 
-string oracle_vary_select(const string &base, bool allow_union = true)
+string oracle_vary_select(const string &base, bool allow_union = false)
 {
   vector<gt::node_ptr> alternatives = {
     gt::text(base),
@@ -965,9 +1106,13 @@ string oracle_call_arg_literal(sqltype *t)
            to_string(oracle_int(0, 23)) + ":" +
            to_string(oracle_int(0, 59)) + ":" +
            to_string(oracle_int(0, 59)) + "' day to second";
-  if (n == "bytea" || n == "blob")
-    return "utl_raw.cast_to_raw(" +
-           oracle_sql_string(oracle_random_text(false, true)) + ")";
+  if (n == "bytea" || n == "blob") {
+    if (oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_raw"))
+      return "utl_raw.cast_to_raw(" +
+             oracle_sql_string(oracle_random_text(false, true)) + ")";
+    return "hextoraw('" + oracle_random_hex(
+        static_cast<size_t>(oracle_int(1, 24))) + "')";
+  }
   if (n == "raw")
     return "hextoraw('" + oracle_random_hex(
         static_cast<size_t>(oracle_int(0, 24))) + "')";
@@ -1780,6 +1925,8 @@ oracle_rand_expr oracle_str_expr(int depth, bool ascii_only = false)
     return e;
   }
   case 10: {
+    if (!oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_varchar2"))
+      return oracle_str_leaf(ascii_only);
     oracle_rand_expr a = oracle_str_expr(depth - 1, ascii_only);
     string raw = a.val.text;
     if (raw.empty())
@@ -1893,6 +2040,8 @@ oracle_rand_expr oracle_raw_expr(int depth)
   int op = oracle_int(0, 3);
   switch (op) {
   case 0: {
+    if (!oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_raw"))
+      return oracle_raw_leaf();
     oracle_rand_expr a = oracle_raw_leaf();
     string ascii = oracle_random_text(false, false);
     if (ascii.empty())
@@ -1904,6 +2053,8 @@ oracle_rand_expr oracle_raw_expr(int depth)
     return e;
   }
   case 1: {
+    if (!oracle_pkg_member_available(nullptr, "utl_raw", "substr"))
+      return oracle_raw_leaf();
     oracle_rand_expr a = oracle_raw_expr(depth - 1);
     int n = static_cast<int>(a.val.text.size());
     if (n <= 0)
@@ -1920,6 +2071,9 @@ oracle_rand_expr oracle_raw_expr(int depth)
     return e;
   }
   case 2: {
+    if (!oracle_pkg_member_available(nullptr, "utl_encode", "base64_encode") ||
+        !oracle_pkg_member_available(nullptr, "utl_encode", "base64_decode"))
+      return oracle_raw_leaf();
     oracle_rand_expr a = oracle_raw_expr(depth - 1);
     oracle_rand_expr e;
     e.sql = "utl_encode.base64_decode(utl_encode.base64_encode(" + a.sql +
@@ -1928,6 +2082,8 @@ oracle_rand_expr oracle_raw_expr(int depth)
     return e;
   }
   default: {
+    if (!oracle_pkg_member_available(nullptr, "utl_raw", "concat"))
+      return oracle_raw_leaf();
     oracle_rand_expr a = oracle_raw_expr(depth - 1);
     oracle_rand_expr b = oracle_raw_expr(depth - 1);
     oracle_rand_expr e;
@@ -1954,8 +2110,11 @@ string oracle_expr_matches_value(const oracle_rand_expr &e)
   case oracle_vkind::v_date:
     return "(" + e.sql + ") = date '" + e.val.text + "'";
   case oracle_vkind::v_raw:
-    if (e.val.text.empty())
-      return "coalesce(utl_raw.length(" + e.sql + "), 0) = 0";
+    if (e.val.text.empty()) {
+      if (oracle_pkg_member_available(nullptr, "utl_raw", "length"))
+        return "coalesce(utl_raw.length(" + e.sql + "), 0) = 0";
+      return "coalesce(length(rawtohex(" + e.sql + ")), 0) = 0";
+    }
     return "rawtohex(" + e.sql + ") = '" + oracle_hex_of_bytes(e.val.text) +
            "'";
   }
@@ -2038,9 +2197,13 @@ string oracle_random_expression_check()
   }
   if (kind == 9) {
     oracle_rand_expr e = oracle_raw_expr(depth - 1);
-    if (oracle_chance(1, 2))
+    if (oracle_pkg_member_available(nullptr, "utl_raw", "length") &&
+        oracle_chance(1, 2))
       return "utl_raw.length(" + e.sql + ") = " +
              to_string(e.val.text.size());
+    if (oracle_chance(1, 2))
+      return "length(rawtohex(" + e.sql + ")) = " +
+             to_string(2 * e.val.text.size());
     int which = oracle_int(0, 2);
     if (which == 0) {
       oracle_rand_expr a = oracle_str_expr(depth - 1, true);
@@ -2106,6 +2269,10 @@ string oracle_random_expression_check()
     return oracle_expr_matches_value(e);
   }
   if (kind == 11) {
+    if (!oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_raw")) {
+      oracle_rand_expr e = oracle_str_expr(depth - 1, false);
+      return oracle_expr_matches_value(e);
+    }
     // Oracle CHR(n) is the minimal big-endian byte sequence of n, not the
     // UTF-8 encoding of Unicode code point n. Check it through RAW bytes so
     // the expectation is exact for every code point.
@@ -2402,9 +2569,10 @@ struct oracle_plsql_cursor_stmt : prod {
       gt::text(" then raise e; end if; end;"),
       oracle_select_one_tree(),
     });
-    text = gt::render(gt::choice({
-      branch0, branch1, branch2, branch3,
-    }));
+    vector<gt::node_ptr> branches = { branch0, branch1, branch2 };
+    if (oracle_type_available(s, "sys_refcursor"))
+      branches.push_back(branch3);
+    text = gt::render(gt::choice(std::move(branches)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2772,7 +2940,9 @@ struct oracle_dual_select_stmt : prod {
       conds.push_back(cond);
     }
     string q = oracle_check_query(conds);
-    text = oracle_vary_select(q, true);
+    // Self-check queries must return exactly one row; a UNION ALL wrapper would
+    // duplicate the row and turn a passing check into a spurious mismatch.
+    text = oracle_vary_select(q, false);
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2842,49 +3012,55 @@ struct oracle_pkg_random_func_stmt : prod {
     string opt1(1, opts[oracle_int(0, static_cast<int>(sizeof(opts)) - 2)]);
     string lo = std::to_string(a), hi = std::to_string(b);
     string lens = std::to_string(len);
-    vector<gt::node_ptr> exprs = {
-      gt::text("dbms_random.normal()"),
-      gt::text("dbms_random.random()"),
-      gt::text("dbms_random.value()"),
-      gt::seq({ gt::text("dbms_random.value("), gt::text(lo), gt::text(", "),
-                gt::text(hi), gt::text(")") }),
-      gt::seq({ gt::text("cast(dbms_random.value("), gt::text(lo),
-                gt::text(", "), gt::text(hi),
-                gt::text(") as number(28,8))") }),
-      gt::seq({ gt::text("dbms_random.string('"), gt::text(opt1),
-                gt::text("', "), gt::text(lens), gt::text(")") }),
+    struct random_item {
+      const char *member;
+      gt::node_ptr expr;
+      int kind;
+    };
+    vector<random_item> items = {
+      { "normal", gt::text("dbms_random.normal()"), 0 },
+      { "random", gt::text("dbms_random.random()"), 0 },
+      { "value", gt::text("dbms_random.value()"), 2 },
+      { "value",
+        gt::seq({ gt::text("dbms_random.value("), gt::text(lo), gt::text(", "),
+                  gt::text(hi), gt::text(")") }), 3 },
+      { "value",
+        gt::seq({ gt::text("cast(dbms_random.value("), gt::text(lo),
+                  gt::text(", "), gt::text(hi),
+                  gt::text(") as number(28,8))") }), 3 },
+      { "string",
+        gt::seq({ gt::text("dbms_random.string('"), gt::text(opt1),
+                  gt::text("', "), gt::text(lens), gt::text(")") }), 4 },
     };
     vector<gt::node_ptr> conds;
-    for (size_t i = 0; i < exprs.size(); ++i) {
-      if (i == 0 || i == 1) {
+    for (auto &item : items) {
+      if (!oracle_pkg_member_available(s, "dbms_random", item.member))
+        continue;
+      if (item.kind == 0) {
         conds.push_back(gt::seq({
-          gt::text("(select count(*) from (select "), exprs[i],
+          gt::text("(select count(*) from (select "), item.expr,
           gt::text(" v from dual) where v is not null) = 1"),
         }));
-      } else if (i == 2) {
+      } else if (item.kind == 2) {
         conds.push_back(gt::seq({
-          gt::text("(select count(*) from (select "), exprs[i],
+          gt::text("(select count(*) from (select "), item.expr,
           gt::text(" v from dual) where v >= 0 and v <= 1) = 1"),
         }));
-      } else if (i == 3 || i == 4) {
+      } else if (item.kind == 3) {
         conds.push_back(gt::seq({
-          gt::text("(select count(*) from (select "), exprs[i],
+          gt::text("(select count(*) from (select "), item.expr,
           gt::text(" v from dual) where v >= "), gt::text(lo),
           gt::text(" and v <= "), gt::text(hi), gt::text(") = 1"),
         }));
       } else {
         conds.push_back(gt::seq({
-          gt::text("length("), exprs[i], gt::text(") = "), gt::text(lens),
+          gt::text("length("), item.expr, gt::text(") = "), gt::text(lens),
         }));
       }
     }
-    string cond = gt::render(gt::choice({
-      gt::choice(std::move(conds)),
-      gt::seq({
-        gt::text("length(dbms_random.string('"), gt::text(opt1),
-        gt::text("', "), gt::text(lens), gt::text(")) = "), gt::text(lens),
-      }),
-    }));
+    if (conds.empty())
+      throw runtime_error("dbms_random has no callable members");
+    string cond = gt::render(gt::choice(std::move(conds)));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -2922,54 +3098,90 @@ struct oracle_pkg_diag_func_stmt : prod {
         uesc += c;
       }
     }
-    string cond;
-    vector<gt::node_ptr> cond_nodes = {
-      gt::text(oracle_check_is_null("dbms_utility.format_error_backtrace()")),
-      gt::choice({
+    bool has_bt = oracle_pkg_member_available(
+        s, "dbms_utility", "format_error_backtrace");
+    bool has_stack = oracle_pkg_member_available(
+        s, "dbms_utility", "format_error_stack");
+    bool has_edit =
+        oracle_pkg_member_available(s, "utl_match", "edit_distance");
+    bool has_sim = oracle_pkg_member_available(
+        s, "utl_match", "edit_distance_similarity");
+    bool has_jaro =
+        oracle_pkg_member_available(s, "utl_match", "jaro_winkler");
+    bool has_escape = oracle_pkg_member_available(s, "utl_url", "escape");
+    bool has_unescape = oracle_pkg_member_available(s, "utl_url", "unescape");
+    vector<gt::node_ptr> cond_nodes;
+    if (has_bt)
+      cond_nodes.push_back(
+          gt::text(oracle_check_is_null("dbms_utility.format_error_backtrace()")));
+    if (has_edit && has_sim)
+      cond_nodes.push_back(gt::choice({
         gt::text(oracle_check_equal(
             "utl_match.edit_distance(" + w1s + ", " + w2s + ")",
             std::to_string(dist))),
         gt::text(oracle_check_equal(
             "utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
             std::to_string(similarity))),
-      }),
-      gt::choice({
+      }));
+    else if (has_edit)
+      cond_nodes.push_back(gt::text(oracle_check_equal(
+          "utl_match.edit_distance(" + w1s + ", " + w2s + ")",
+          std::to_string(dist))));
+    if (has_escape && has_unescape)
+      cond_nodes.push_back(gt::choice({
         gt::text(oracle_check_string(
             "utl_url.escape(" + oracle_sql_string(uraw) + ")", uesc)),
         gt::text(oracle_check_string(
             "utl_url.unescape(" + oracle_sql_string(uesc) + ", 'UTF8')",
             uraw)),
-      }),
-      gt::text(oracle_check_is_null("dbms_utility.format_error_stack()")),
-      gt::text(oracle_check_equal(
-          "utl_match.edit_distance(" + w1s + ", " + w1s + ")", "0")),
-      gt::text(oracle_check_string(
-          "to_char(utl_match.jaro_winkler('abc', 'abc'))", "1.0E+000")),
-      gt::choice({
+      }));
+    else if (has_escape)
+      cond_nodes.push_back(gt::text(oracle_check_string(
+          "utl_url.escape(" + oracle_sql_string(uraw) + ")", uesc)));
+    else if (has_unescape)
+      cond_nodes.push_back(gt::text(oracle_check_string(
+          "utl_url.unescape(" + oracle_sql_string(uesc) + ", 'UTF8')",
+          uraw)));
+    if (has_stack)
+      cond_nodes.push_back(
+          gt::text(oracle_check_is_null("dbms_utility.format_error_stack()")));
+    if (has_edit)
+      cond_nodes.push_back(gt::text(oracle_check_equal(
+          "utl_match.edit_distance(" + w1s + ", " + w1s + ")", "0")));
+    if (has_jaro)
+      cond_nodes.push_back(gt::text(oracle_check_string(
+          "to_char(utl_match.jaro_winkler('abc', 'abc'))", "1.0E+000")));
+    if (has_sim && has_unescape)
+      cond_nodes.push_back(gt::choice({
         gt::text(oracle_check_equal(
             "utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
             std::to_string(similarity))),
         gt::text(oracle_check_string(
             "utl_url.unescape(" + oracle_sql_string(uesc) + ", 'UTF8')",
             uraw)),
-      }),
-    };
+      }));
+    if (cond_nodes.empty())
+      throw runtime_error("diagnostic package members are unavailable");
     gt::node_ptr pick_cond = gt::choice(std::move(cond_nodes));
-    cond = gt::render(gt::choice({
-      pick_cond,
-      gt::seq({ gt::text(oracle_check_equal(
-                    "utl_match.edit_distance(" + w1s + ", " + w2s + ")",
-                    std::to_string(dist))),
-                gt::text(" and "),
-                gt::text(oracle_check_is_null(
-                    "dbms_utility.format_error_stack()")) }),
-      gt::seq({ gt::text(oracle_check_string(
-                    "utl_url.escape(" + oracle_sql_string(uraw) + ")", uesc)),
-                gt::text(" and "),
-                gt::text(oracle_check_equal(
-                    "utl_match.edit_distance(" + w1s + ", " + w1s + ")",
-                    "0")) }),
-    }));
+    vector<gt::node_ptr> composed;
+    composed.push_back(pick_cond);
+    if (has_edit && has_stack)
+      composed.push_back(gt::seq({
+        gt::text(oracle_check_equal(
+            "utl_match.edit_distance(" + w1s + ", " + w2s + ")",
+            std::to_string(dist))),
+        gt::text(" and "),
+        gt::text(oracle_check_is_null("dbms_utility.format_error_stack()")),
+      }));
+    if (has_escape && has_edit)
+      composed.push_back(gt::seq({
+        gt::text(oracle_check_string(
+            "utl_url.escape(" + oracle_sql_string(uraw) + ")", uesc)),
+        gt::text(" and "),
+        gt::text(oracle_check_equal(
+            "utl_match.edit_distance(" + w1s + ", " + w1s + ")", "0")),
+      }));
+    string cond = gt::render(gt::choice(std::move(composed)));
     text = oracle_check_query_varied({cond});
   }
   bool result_checked() const override { return true; }
@@ -2986,37 +3198,56 @@ struct oracle_pkg_raw_func_stmt : prod {
     tok = tok.substr(0, static_cast<size_t>(oracle_int(1, 40)));
     string val = oracle_sql_string(tok);
     string hex = oracle_ascii_hex(tok);
-    gt::node_ptr raw = gt::choice({
-      gt::seq({ gt::text("utl_raw.cast_to_raw("), gt::text(val),
-                gt::text(")") }),
-      gt::seq({ gt::text("hextoraw('"), gt::text(hex), gt::text("')") }),
-    });
-    vector<gt::node_ptr> conds = {
-      gt::seq({
-        gt::text("rawtohex("), raw, gt::text(") = '"), gt::text(hex),
-        gt::text("'"),
-      }),
-      gt::seq({
+    bool can_cast_raw =
+        oracle_pkg_member_available(s, "utl_raw", "cast_to_raw");
+    bool can_cast_varchar2 =
+        oracle_pkg_member_available(s, "utl_raw", "cast_to_varchar2");
+    bool can_b64_encode =
+        oracle_pkg_member_available(s, "utl_encode", "base64_encode");
+    bool can_b64_decode =
+        oracle_pkg_member_available(s, "utl_encode", "base64_decode");
+    bool can_raw_length =
+        oracle_pkg_member_available(s, "utl_raw", "length");
+    bool can_bit_and =
+        oracle_pkg_member_available(s, "utl_raw", "bit_and");
+    vector<gt::node_ptr> raw_choices;
+    if (can_cast_raw)
+      raw_choices.push_back(
+          gt::seq({ gt::text("utl_raw.cast_to_raw("), gt::text(val),
+                    gt::text(")") }));
+    raw_choices.push_back(
+        gt::seq({ gt::text("hextoraw('"), gt::text(hex), gt::text("')") }));
+    gt::node_ptr raw = gt::choice(std::move(raw_choices));
+    vector<gt::node_ptr> conds;
+    conds.push_back(gt::seq({
+      gt::text("rawtohex("), raw, gt::text(") = '"), gt::text(hex),
+      gt::text("'"),
+    }));
+    if (can_cast_varchar2)
+      conds.push_back(gt::seq({
         gt::text("utl_raw.cast_to_varchar2("), raw, gt::text(") = "),
         gt::text(val),
-      }),
-      gt::seq({
+      }));
+    if (can_b64_encode)
+      conds.push_back(gt::seq({
         gt::text("rawtohex(utl_encode.base64_encode("), raw,
         gt::text(")) = '"), gt::text(oracle_base64_hex(tok)), gt::text("'"),
-      }),
-      gt::seq({
+      }));
+    if (can_b64_encode && can_b64_decode)
+      conds.push_back(gt::seq({
         gt::text("rawtohex(utl_encode.base64_decode(utl_encode.base64_encode("),
         raw, gt::text("))) = '"), gt::text(hex), gt::text("'"),
-      }),
-      gt::seq({
+      }));
+    if (can_raw_length)
+      conds.push_back(gt::seq({
         gt::text("utl_raw.length("), raw, gt::text(") = "),
         gt::text(std::to_string(tok.size())),
-      }),
-      gt::seq({
+      }));
+    if (can_bit_and)
+      conds.push_back(gt::seq({
         gt::text("rawtohex(utl_raw.bit_and("), raw, gt::text(", "), raw,
         gt::text(")) = '"), gt::text(hex), gt::text("'"),
-      }),
-    };
+      }));
     string cond = gt::render(gt::choice(std::move(conds)));
     text = oracle_check_query_varied({cond});
   }
@@ -3032,27 +3263,48 @@ struct oracle_pkg_safe_call_stmt : prod {
     int k = oracle_int(1, 10000);
     string ks = std::to_string(k);
     string ts = oracle_sql_string(tok);
-    vector<gt::node_ptr> calls = {
-      gt::seq({ gt::text("dbms_output.enable("), gt::text(ks), gt::text(")") }),
-      gt::text("dbms_output.disable()"),
-      gt::seq({ gt::text("dbms_output.put_line("), gt::text(ts), gt::text(")") }),
-      gt::seq({ gt::text("dbms_output.put("), gt::text(ts), gt::text(")") }),
-      gt::text("dbms_output.new_line()"),
-      gt::seq({ gt::text("dbms_random.initialize("), gt::text(ks), gt::text(")") }),
-      gt::seq({ gt::text("dbms_random.seed(cast("), gt::text(ks),
-                gt::text(" as number))") }),
-      gt::seq({ gt::text("dbms_random.seed(cast("), gt::text(ts),
-                gt::text(" as varchar2(12)))") }),
-      gt::text("dbms_random.terminate()"),
-      gt::seq({ gt::text("dbms_application_info.set_client_info("),
-                gt::text(ts), gt::text(")") }),
-      gt::seq({ gt::text("dbms_application_info.set_action("),
-                gt::text(ts), gt::text(")") }),
-      gt::seq({ gt::text("dbms_application_info.set_module("), gt::text(ts),
-                gt::text(", "),
-                gt::text(oracle_sql_string("act_" + tok)), gt::text(")") }),
-      gt::text("utl_file.fclose_all()"),
+    vector<gt::node_ptr> calls;
+    auto add_call = [&](const char *pkg, const char *member,
+                        gt::node_ptr node) {
+      if (oracle_pkg_member_available(s, pkg, member))
+        calls.push_back(std::move(node));
     };
+    add_call("dbms_output", "enable",
+             gt::seq({ gt::text("dbms_output.enable("), gt::text(ks),
+                       gt::text(")") }));
+    add_call("dbms_output", "disable", gt::text("dbms_output.disable()"));
+    add_call("dbms_output", "put_line",
+             gt::seq({ gt::text("dbms_output.put_line("), gt::text(ts),
+                       gt::text(")") }));
+    add_call("dbms_output", "put",
+             gt::seq({ gt::text("dbms_output.put("), gt::text(ts),
+                       gt::text(")") }));
+    add_call("dbms_output", "new_line", gt::text("dbms_output.new_line()"));
+    add_call("dbms_random", "initialize",
+             gt::seq({ gt::text("dbms_random.initialize("), gt::text(ks),
+                       gt::text(")") }));
+    add_call("dbms_random", "seed",
+             gt::seq({ gt::text("dbms_random.seed(cast("), gt::text(ks),
+                       gt::text(" as number))") }));
+    add_call("dbms_random", "seed",
+             gt::seq({ gt::text("dbms_random.seed(cast("), gt::text(ts),
+                       gt::text(" as varchar2(12)))") }));
+    add_call("dbms_random", "terminate",
+             gt::text("dbms_random.terminate()"));
+    add_call("dbms_application_info", "set_client_info",
+             gt::seq({ gt::text("dbms_application_info.set_client_info("),
+                       gt::text(ts), gt::text(")") }));
+    add_call("dbms_application_info", "set_action",
+             gt::seq({ gt::text("dbms_application_info.set_action("),
+                       gt::text(ts), gt::text(")") }));
+    add_call("dbms_application_info", "set_module",
+             gt::seq({ gt::text("dbms_application_info.set_module("),
+                       gt::text(ts), gt::text(", "),
+                       gt::text(oracle_sql_string("act_" + tok)),
+                       gt::text(")") }));
+    add_call("utl_file", "fclose_all", gt::text("utl_file.fclose_all()"));
+    if (calls.empty())
+      throw runtime_error("no callable safe package members");
     gt::node_ptr chosen = gt::choice(std::move(calls));
     gt::node_ptr call_sql = gt::seq({
       gt::text("call "), chosen, gt::text(";"), oracle_select_one_tree(),
@@ -3078,50 +3330,78 @@ struct oracle_pkg_state_block_stmt : prod {
     string tok2s = oracle_sql_string(tok + "_2");
     int hour = oracle_int(0, 23);
     long long k = oracle_int64_range(1, 100000);
-    vector<gt::node_ptr> blocks = {
-      gt::seq({
+    vector<gt::node_ptr> blocks;
+    auto has_members = [&](const char *pkg,
+                           std::initializer_list<const char *> members) {
+      for (const char *m : members)
+        if (!oracle_pkg_member_available(s, pkg, m))
+          return false;
+      return true;
+    };
+    if (has_members("dbms_output",
+                    { "enable", "put_line", "get_line", "disable" }))
+      blocks.push_back(gt::seq({
         gt::text("declare line varchar2(4000); st integer; begin dbms_output.enable("),
         gt::text(std::to_string(k)), gt::text("); dbms_output.put_line("),
         gt::text(toks), gt::text("); dbms_output.get_line(line, st); dbms_output.disable(); end;"),
-      }),
-      gt::seq({
+      }));
+    if (oracle_type_available(s, "chararr") &&
+        has_members("dbms_output",
+                    { "enable", "put_line", "get_lines", "disable" }))
+      blocks.push_back(gt::seq({
         gt::text("declare l dbms_output.chararr; n integer := 2; begin dbms_output.enable("),
         gt::text(std::to_string(k)), gt::text("); dbms_output.put_line("),
         gt::text(toks), gt::text("); dbms_output.put_line("), gt::text(tok2s),
         gt::text("); dbms_output.get_lines(l, n); dbms_output.disable(); end;"),
-      }),
-      gt::seq({
-        gt::text("declare t1 number; t2 number; begin t1 := dbms_utility.get_time();"),
+      }));
+    if (oracle_pkg_member_available(s, "dbms_utility", "get_time")) {
+      bool has_rae =
+          oracle_builtin_function_available(s, "raise_application_error");
+      blocks.push_back(gt::seq({
+        gt::text("declare t1 number; t2 number; exc exception; begin t1 := dbms_utility.get_time();"),
         gt::text(" t2 := dbms_utility.get_time(); if t2 < t1 then "),
-        gt::text("raise_application_error(-20000, 'utility time'); end if; end;"),
-      }),
-      gt::seq({
+        gt::text(has_rae ? "raise_application_error(-20000, 'utility time');"
+                         : "raise exc;"),
+        gt::text(" end if; end;"),
+      }));
+    }
+    if (oracle_pkg_member_available(s, "dbms_scheduler",
+                                    "evaluate_calendar_string"))
+      blocks.push_back(gt::seq({
         gt::text("declare d timestamp with time zone; begin dbms_scheduler.evaluate_calendar_string("),
         gt::text("'FREQ=DAILY;BYHOUR="), gt::text(std::to_string(hour)),
         gt::text("', to_timestamp_tz('2024-01-01 00:00:00 +00:00',"),
         gt::text(" 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), "),
         gt::text("to_timestamp_tz('2024-01-01 00:00:00 +00:00',"),
         gt::text(" 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), d); end;"),
-      }),
-      gt::seq({
+      }));
+    if (has_members("utl_file", { "is_open", "fclose_all" }))
+      blocks.push_back(gt::seq({
         gt::text("declare f utl_file.file_type; b boolean; begin b := "),
         gt::text("utl_file.is_open(f); utl_file.fclose_all(); end;"),
-      }),
-      gt::seq({
-        gt::text("declare v number; begin dbms_random.initialize("),
+      }));
+    if (has_members("dbms_random", { "initialize", "random", "terminate" })) {
+      bool has_rae =
+          oracle_builtin_function_available(s, "raise_application_error");
+      blocks.push_back(gt::seq({
+        gt::text("declare v number; exc exception; begin dbms_random.initialize("),
         gt::text(std::to_string(k)),
         gt::text("); v := dbms_random.random(); dbms_random.terminate(); "),
-        gt::text("if v is null then raise_application_error(-20000, 'random'); "),
+        gt::text(has_rae
+                     ? "if v is null then raise_application_error(-20000, 'random'); "
+                     : "if v is null then raise exc; "),
         gt::text("end if; end;"),
-      }),
-    };
-    text = gt::render(gt::choice({
-      gt::seq({ gt::choice(std::move(blocks)), gt::text(" "),
-                oracle_select_one_tree() }),
-      gt::seq({ gt::text("declare dummy number := "),
-                gt::text(gt::int_literal(0, 99)), gt::text("; begin null; end; "),
-                oracle_select_one_tree() }),
+      }));
+    }
+    vector<gt::node_ptr> variants;
+    if (!blocks.empty())
+      variants.push_back(gt::seq({ gt::choice(std::move(blocks)),
+                                   gt::text(" "), oracle_select_one_tree() }));
+    variants.push_back(gt::seq({
+      gt::text("declare dummy number := "), gt::text(gt::int_literal(0, 99)),
+      gt::text("; begin null; end; "), oracle_select_one_tree(),
     }));
+    text = gt::render(gt::choice(std::move(variants)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3385,22 +3665,30 @@ struct oracle_sys_function_matrix_stmt : prod {
     w2 = w2.substr(0, 24);
     string w1s = oracle_sql_string(w1);
     string w2s = oracle_sql_string(w2);
+    bool can_cast_raw =
+        oracle_pkg_member_available(s, "utl_raw", "cast_to_raw");
+    if (!can_cast_raw)
+      throw runtime_error("utl_raw.cast_to_raw is unavailable");
     string raw = "sys.utl_raw.cast_to_raw(" + w1s + ")";
     vector<gt::node_ptr> variants;
     {
       string sub = w1.substr(1, 3);
       string rev = w1;
       std::reverse(rev.begin(), rev.end());
-      variants.push_back(oracle_conditions_node({oracle_check_string(
-          "sys.utl_raw.cast_to_varchar2(" + raw + ")", w1)}));
-      variants.push_back(oracle_conditions_node({oracle_check_equal(
-          "sys.utl_raw.length(" + raw + ")", to_string(w1.size()))}));
-      variants.push_back(oracle_conditions_node({oracle_check_string(
-          "rawtohex(sys.utl_raw.substr(" + raw + ", 2, 3))",
-          oracle_ascii_hex(sub))}));
-      variants.push_back(oracle_conditions_node({oracle_check_string(
-          "rawtohex(sys.utl_raw.reverse(" + raw + "))",
-          oracle_ascii_hex(rev))}));
+      if (oracle_pkg_member_available(s, "utl_raw", "cast_to_varchar2"))
+        variants.push_back(oracle_conditions_node({oracle_check_string(
+            "sys.utl_raw.cast_to_varchar2(" + raw + ")", w1)}));
+      if (oracle_pkg_member_available(s, "utl_raw", "length"))
+        variants.push_back(oracle_conditions_node({oracle_check_equal(
+            "sys.utl_raw.length(" + raw + ")", to_string(w1.size()))}));
+      if (oracle_pkg_member_available(s, "utl_raw", "substr"))
+        variants.push_back(oracle_conditions_node({oracle_check_string(
+            "rawtohex(sys.utl_raw.substr(" + raw + ", 2, 3))",
+            oracle_ascii_hex(sub))}));
+      if (oracle_pkg_member_available(s, "utl_raw", "reverse"))
+        variants.push_back(oracle_conditions_node({oracle_check_string(
+            "rawtohex(sys.utl_raw.reverse(" + raw + "))",
+            oracle_ascii_hex(rev))}));
       variants.push_back(oracle_conditions_node({oracle_check_string(
           "rawtohex(" + raw + ")", oracle_ascii_hex(w1))}));
     }
@@ -3408,65 +3696,84 @@ struct oracle_sys_function_matrix_stmt : prod {
       int dist = oracle_levenshtein(w1, w2);
       int maxlen = static_cast<int>(std::max(w1.size(), w2.size()));
       int sim = dist == 0 ? 100 : std::max(0, 100 - (100 * dist) / maxlen);
-      variants.push_back(oracle_conditions_node({oracle_check_equal(
-          "sys.utl_match.edit_distance(" + w1s + ", " + w2s + ")",
-          to_string(dist))}));
-      variants.push_back(oracle_conditions_node({oracle_check_equal(
-          "sys.utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
-          to_string(sim))}));
-      variants.push_back(oracle_condition_node(
-          "sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
-          ") >= 0 and sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
-          ") <= 1"));
-      variants.push_back(oracle_condition_node(
-          "sys.utl_match.jaro_winkler_similarity(" + w1s + ", " + w2s +
-          ") >= 0 and sys.utl_match.jaro_winkler_similarity(" + w1s +
-          ", " + w2s + ") <= 100"));
+      if (oracle_pkg_member_available(s, "utl_match", "edit_distance"))
+        variants.push_back(oracle_conditions_node({oracle_check_equal(
+            "sys.utl_match.edit_distance(" + w1s + ", " + w2s + ")",
+            to_string(dist))}));
+      if (oracle_pkg_member_available(s, "utl_match",
+                                      "edit_distance_similarity"))
+        variants.push_back(oracle_conditions_node({oracle_check_equal(
+            "sys.utl_match.edit_distance_similarity(" + w1s + ", " + w2s + ")",
+            to_string(sim))}));
+      if (oracle_pkg_member_available(s, "utl_match", "jaro_winkler"))
+        variants.push_back(oracle_condition_node(
+            "sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
+            ") >= 0 and sys.utl_match.jaro_winkler(" + w1s + ", " + w2s +
+            ") <= 1"));
+      if (oracle_pkg_member_available(s, "utl_match",
+                                      "jaro_winkler_similarity"))
+        variants.push_back(oracle_condition_node(
+            "sys.utl_match.jaro_winkler_similarity(" + w1s + ", " + w2s +
+            ") >= 0 and sys.utl_match.jaro_winkler_similarity(" + w1s +
+            ", " + w2s + ") <= 100"));
     }
     {
+      bool has_b64e =
+          oracle_pkg_member_available(s, "utl_encode", "base64_encode");
+      bool has_b64d =
+          oracle_pkg_member_available(s, "utl_encode", "base64_decode");
       string enc = oracle_base64_hex(w1);
-      variants.push_back(oracle_conditions_node({oracle_check_string(
-          "rawtohex(sys.utl_encode.base64_encode(" + raw + "))", enc)}));
-      variants.push_back(oracle_conditions_node({oracle_check_string(
-          "sys.utl_raw.cast_to_varchar2(sys.utl_encode.base64_decode("
-          "sys.utl_encode.base64_encode(" + raw + ")))", w1)}));
-      variants.push_back(oracle_conditions_node({oracle_check_string(
-          "rawtohex(sys.utl_encode.base64_decode("
-          "sys.utl_encode.base64_encode(" + raw + ")))",
-          oracle_ascii_hex(w1))}));
+      if (has_b64e)
+        variants.push_back(oracle_conditions_node({oracle_check_string(
+            "rawtohex(sys.utl_encode.base64_encode(" + raw + "))", enc)}));
+      if (has_b64e && has_b64d &&
+          oracle_pkg_member_available(s, "utl_raw", "cast_to_varchar2"))
+        variants.push_back(oracle_conditions_node({oracle_check_string(
+            "sys.utl_raw.cast_to_varchar2(sys.utl_encode.base64_decode("
+            "sys.utl_encode.base64_encode(" + raw + ")))", w1)}));
+      if (has_b64e && has_b64d)
+        variants.push_back(oracle_conditions_node({oracle_check_string(
+            "rawtohex(sys.utl_encode.base64_decode("
+            "sys.utl_encode.base64_encode(" + raw + ")))",
+            oracle_ascii_hex(w1))}));
     }
     {
-      int op = oracle_int(0, 3);
+      static const char *members[] = { "bit_and", "bit_or", "bit_xor",
+                                       "convert" };
       int n = oracle_int(1, 8);
-      string b1, b2, br;
-      for (int i = 0; i < n; ++i) {
-        unsigned char x = static_cast<unsigned char>(oracle_int(0, 255));
-        unsigned char y = static_cast<unsigned char>(oracle_int(0, 255));
-        unsigned char r = op == 0 ? (x & y) : (op == 1 ? (x | y) : (x ^ y));
-        b1 += static_cast<char>(x);
-        b2 += static_cast<char>(y);
-        br += static_cast<char>(r);
+      for (int op = 0; op < 4; ++op) {
+        if (!oracle_pkg_member_available(s, "utl_raw", members[op]))
+          continue;
+        string b1, b2, br;
+        for (int i = 0; i < n; ++i) {
+          unsigned char x = static_cast<unsigned char>(oracle_int(0, 255));
+          unsigned char y = static_cast<unsigned char>(oracle_int(0, 255));
+          unsigned char r = op == 0 ? (x & y) : (op == 1 ? (x | y) : (x ^ y));
+          b1 += static_cast<char>(x);
+          b2 += static_cast<char>(y);
+          br += static_cast<char>(r);
+        }
+        string h1 = oracle_ascii_hex(b1);
+        string h2 = oracle_ascii_hex(b2);
+        string hx1 = "hextoraw('" + h1 + "')";
+        string hx2 = "hextoraw('" + h2 + "')";
+        if (op == 0)
+          variants.push_back(oracle_conditions_node({oracle_check_string(
+              "rawtohex(sys.utl_raw.bit_and(" + hx1 + ", " + hx2 + "))",
+              oracle_ascii_hex(br))}));
+        else if (op == 1)
+          variants.push_back(oracle_conditions_node({oracle_check_string(
+              "rawtohex(sys.utl_raw.bit_or(" + hx1 + ", " + hx2 + "))",
+              oracle_ascii_hex(br))}));
+        else if (op == 2)
+          variants.push_back(oracle_conditions_node({oracle_check_string(
+              "rawtohex(sys.utl_raw.bit_xor(" + hx1 + ", " + hx2 + "))",
+              oracle_ascii_hex(br))}));
+        else
+          variants.push_back(oracle_conditions_node({oracle_check_string(
+              "rawtohex(sys.utl_raw.convert(" + raw +
+              ", 'US7ASCII', 'US7ASCII'))", oracle_ascii_hex(w1))}));
       }
-      string h1 = oracle_ascii_hex(b1);
-      string h2 = oracle_ascii_hex(b2);
-      string hx1 = "hextoraw('" + h1 + "')";
-      string hx2 = "hextoraw('" + h2 + "')";
-      if (op == 0)
-        variants.push_back(oracle_conditions_node({oracle_check_string(
-            "rawtohex(sys.utl_raw.bit_and(" + hx1 + ", " + hx2 + "))",
-            oracle_ascii_hex(br))}));
-      else if (op == 1)
-        variants.push_back(oracle_conditions_node({oracle_check_string(
-            "rawtohex(sys.utl_raw.bit_or(" + hx1 + ", " + hx2 + "))",
-            oracle_ascii_hex(br))}));
-      else if (op == 2)
-        variants.push_back(oracle_conditions_node({oracle_check_string(
-            "rawtohex(sys.utl_raw.bit_xor(" + hx1 + ", " + hx2 + "))",
-            oracle_ascii_hex(br))}));
-      else
-        variants.push_back(oracle_conditions_node({oracle_check_string(
-            "rawtohex(sys.utl_raw.convert(" + raw +
-            ", 'US7ASCII', 'US7ASCII'))", oracle_ascii_hex(w1))}));
     }
     string cond = gt::render(gt::choice(std::move(variants)));
     text = oracle_check_query_varied({cond});
@@ -4626,24 +4933,34 @@ struct oracle_insert_all_stmt : prod {
     string eddl = esc(ddl);
     string edml = esc(dml);
     string drop = esc("drop table " + tbl);
+    bool has_rae =
+        oracle_builtin_function_available(s, "raise_application_error");
+    string fail1 =
+        has_rae ? "raise_application_error(-20001, 'insert count');"
+                : "raise exc;";
+    string fail2 =
+        has_rae ? "raise_application_error(-20001, 'row count');"
+                : "raise exc;";
     vector<gt::node_ptr> blocks = {
       gt::seq({
-        gt::text("declare cnt integer; begin execute immediate '"), gt::text(eddl),
+        gt::text("declare cnt integer; exc exception; begin execute immediate '"),
+        gt::text(eddl),
         gt::text("'; execute immediate '"), gt::text(edml),
         gt::text("'; execute immediate 'select count(*) from "), gt::text(tbl),
         gt::text("' into cnt; if cnt <> "), gt::text(std::to_string(expected)),
-        gt::text(" then raise_application_error(-20001, 'insert count');"),
+        gt::text(" then "), gt::text(fail1),
         gt::text(" end if; execute immediate '"), gt::text(drop),
         gt::text("'; exception when others then begin execute immediate '"),
         gt::text(drop),
         gt::text("'; exception when others then null; end; raise; end;"),
       }),
       gt::seq({
-        gt::text("declare n number; begin execute immediate '"), gt::text(eddl),
+        gt::text("declare n number; exc exception; begin execute immediate '"),
+        gt::text(eddl),
         gt::text("'; execute immediate '"), gt::text(edml),
         gt::text("'; execute immediate 'select count(*) from "), gt::text(tbl),
         gt::text("' into n; if n = "), gt::text(std::to_string(expected)),
-        gt::text(" then null; else raise_application_error(-20001, 'row count');"),
+        gt::text(" then null; else "), gt::text(fail2),
         gt::text(" end if; execute immediate '"), gt::text(drop),
         gt::text("'; exception when others then begin execute immediate '"),
         gt::text(drop),
@@ -4853,7 +5170,9 @@ struct oracle_nested_table_stmt : prod {
         gt::text(".count <> 1 or "), gt::text(var), gt::text("(1) <> "),
         gt::text(ts), gt::text(" then raise e; end if; end;"),
       }),
-      gt::seq({
+    };
+    if (oracle_type_available(s, "pls_integer"))
+      blocks.push_back(gt::seq({
         gt::text("declare type "), gt::text(typ),
         gt::text(" is table of integer index by pls_integer; "),
         gt::text(var), gt::text(" "), gt::text(typ),
@@ -4862,8 +5181,7 @@ struct oracle_nested_table_stmt : prod {
         gt::text(".exists(1) or "), gt::text(var), gt::text("(1) <> "),
         gt::text(std::to_string(a)),
         gt::text(" then raise e; end if; end;"),
-      }),
-    };
+      }));
     gt::node_ptr block_choice = gt::choice(std::move(blocks));
     text = gt::render(gt::choice({
       gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
@@ -5074,12 +5392,15 @@ struct oracle_predefined_exceptions_stmt : prod {
       k = 1;
     string ks = std::to_string(k);
     string v = gt::identifier("v", 20);
+    bool has_rae =
+        oracle_builtin_function_available(s, "raise_application_error");
     vector<gt::node_ptr> bodies = {
       gt::seq({
-        gt::text("v := "), gt::text(ks), gt::text(" / 0;"),
+        gt::text(v), gt::text(" := "), gt::text(ks), gt::text(" / 0;"),
       }),
       gt::seq({
-        gt::text("v := cast('x"), gt::text(ks), gt::text("' as integer);"),
+        gt::text(v), gt::text(" := cast('x"), gt::text(ks),
+        gt::text("' as integer);"),
       }),
       gt::seq({
         gt::text("select "), gt::text(ks), gt::text(" into "),
@@ -5090,31 +5411,37 @@ struct oracle_predefined_exceptions_stmt : prod {
         gt::text("select "), gt::text(ks), gt::text(" into "),
         gt::text(v), gt::text(" from dual where 1 = 2;"),
       }),
-      gt::seq({ gt::text("v := 1 / 0;") }),
+      gt::seq({ gt::text(v), gt::text(" := 1 / 0;") }),
     };
     vector<const char *> conds = {
       "zero_divide", "value_error", "too_many_rows", "no_data_found", "others",
     };
     int pick = oracle_int(0, 4);
     string body = gt::render(bodies[static_cast<size_t>(pick)]);
+    string fail1 =
+        has_rae ? "raise_application_error(-20020, 'expected exception');"
+                : "raise exc;";
+    string fail2 =
+        has_rae ? "raise_application_error(-20021, 'wrapped exception');"
+                : "raise exc;";
     vector<gt::node_ptr> blocks = {
       gt::seq({
         gt::text("declare "), gt::text(v),
-        gt::text(" integer; flag integer := 0; begin begin "),
+        gt::text(" integer; flag integer := 0; exc exception; begin begin "),
         gt::text(body), gt::text(" exception when "),
         gt::text(conds[static_cast<size_t>(pick)]),
         gt::text(" then flag := 1; end;"),
-        gt::text(" if flag <> 1 then raise_application_error(-20020,"
-                 " 'expected exception'); end if; end;"),
+        gt::text(" if flag <> 1 then "), gt::text(fail1),
+        gt::text(" end if; end;"),
       }),
       gt::seq({
         gt::text("declare "), gt::text(v),
-        gt::text(" number; seen integer := 0; begin begin begin "),
+        gt::text(" number; seen integer := 0; exc exception; begin begin begin "),
         gt::text(body), gt::text(" exception when "),
         gt::text(conds[static_cast<size_t>(pick)]),
         gt::text(" then raise; end; exception when others then seen := 1; end;"),
-        gt::text(" if seen <> 1 then raise_application_error(-20021,"
-                 " 'wrapped exception'); end if; end;"),
+        gt::text(" if seen <> 1 then "), gt::text(fail2),
+        gt::text(" end if; end;"),
       }),
     };
     gt::node_ptr block = gt::choice(std::move(blocks));
@@ -5555,49 +5882,66 @@ struct oracle_utl_raw_cast_varchar2_stmt : prod {
   string text;
   oracle_utl_raw_cast_varchar2_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
+    bool has_cast_varchar2 =
+        oracle_pkg_member_available(s, "utl_raw", "cast_to_varchar2");
+    if (!has_cast_varchar2)
+      throw runtime_error("utl_raw.cast_to_varchar2 is unavailable");
+    bool can_cast_raw =
+        oracle_pkg_member_available(s, "utl_raw", "cast_to_raw");
     string tok = oracle_ascii_token();
     string hex = oracle_ascii_hex(tok);
     string toks = oracle_sql_string(tok);
-    string raw_tok = gt::render(gt::choice({
-      gt::seq({ gt::text("utl_raw.cast_to_raw("), gt::text(toks),
-                gt::text(")") }),
-      gt::seq({ gt::text("hextoraw('"), gt::text(hex), gt::text("')") }),
-      gt::seq({ gt::text("utl_raw.cast_to_raw(cast("), gt::text(toks),
-                gt::text(" as varchar2(4000)))") }),
+    vector<gt::node_ptr> raw_choices;
+    if (can_cast_raw) {
+      raw_choices.push_back(gt::seq({ gt::text("utl_raw.cast_to_raw("),
+                                      gt::text(toks), gt::text(")") }));
+      raw_choices.push_back(gt::seq({
+          gt::text("utl_raw.cast_to_raw(cast("), gt::text(toks),
+          gt::text(" as varchar2(4000)))") }));
+    }
+    raw_choices.push_back(gt::seq(
+        { gt::text("hextoraw('"), gt::text(hex), gt::text("')") }));
+    string raw_tok = gt::render(gt::choice(std::move(raw_choices)));
+    vector<gt::node_ptr> conds;
+    conds.push_back(gt::seq({
+      gt::text("(utl_raw.cast_to_varchar2("), gt::text(raw_tok),
+      gt::text(")) = "), gt::text(toks),
     }));
-    vector<gt::node_ptr> conds = {
-      gt::seq({
-        gt::text("(utl_raw.cast_to_varchar2("), gt::text(raw_tok),
-        gt::text(")) = "), gt::text(toks),
-      }),
-      gt::seq({
+    if (can_cast_raw) {
+      conds.push_back(gt::seq({
         gt::text("(utl_raw.cast_to_varchar2(utl_raw.cast_to_raw("),
         gt::text(toks), gt::text("))) = "), gt::text(toks),
-      }),
-      gt::seq({
-        gt::text("(utl_raw.cast_to_varchar2(hextoraw('"), gt::text(hex),
-        gt::text("'))) = "), gt::text(toks),
-      }),
-      gt::seq({
+      }));
+      conds.push_back(gt::seq({
         gt::text("(rawtohex(utl_raw.cast_to_raw("), gt::text(toks),
         gt::text("))) = '"), gt::text(hex), gt::text("'"),
-      }),
-      gt::seq({
-        gt::text("(utl_raw.length(utl_raw.cast_to_raw("), gt::text(toks),
-        gt::text("))) > 0"),
-      }),
-    };
+      }));
+      if (oracle_pkg_member_available(s, "utl_raw", "length"))
+        conds.push_back(gt::seq({
+          gt::text("(utl_raw.length(utl_raw.cast_to_raw("), gt::text(toks),
+          gt::text("))) > 0"),
+        }));
+    }
+    conds.push_back(gt::seq({
+      gt::text("(utl_raw.cast_to_varchar2(hextoraw('"), gt::text(hex),
+      gt::text("'))) = "), gt::text(toks),
+    }));
     string cond = gt::render(gt::choice(std::move(conds)));
-    vector<gt::node_ptr> all_conds = {
-      gt::text(cond),
-      gt::seq({ gt::text(cond), gt::text(" and "),
-                gt::text(gt::render(gt::choice({
-                  gt::seq({ gt::text("length(utl_raw.cast_to_raw("),
-                            gt::text(toks), gt::text(")) > 0") }),
-                  gt::seq({ gt::text("utl_raw.length(utl_raw.cast_to_raw("),
-                            gt::text(toks), gt::text(")) > 0") }),
-                }))) }),
-    };
+    vector<gt::node_ptr> all_conds = { gt::text(cond) };
+    if (can_cast_raw) {
+      vector<gt::node_ptr> sanity = {
+        gt::seq({ gt::text("length(utl_raw.cast_to_raw("),
+                  gt::text(toks), gt::text(")) > 0") }),
+      };
+      if (oracle_pkg_member_available(s, "utl_raw", "length"))
+        sanity.push_back(gt::seq({
+          gt::text("utl_raw.length(utl_raw.cast_to_raw("), gt::text(toks),
+          gt::text(")) > 0") }));
+      all_conds.push_back(gt::seq({
+        gt::text(cond), gt::text(" and "),
+        gt::text(gt::render(gt::choice(std::move(sanity)))),
+      }));
+    }
     text = oracle_check_query_varied({gt::render(gt::choice(std::move(all_conds)))});
   }
   bool result_checked() const override { return true; }
@@ -5679,9 +6023,23 @@ int oracle_first_digit_pos(const string &s)
   return 0;
 }
 
+string oracle_targeted_checked_condition_impl();
 string oracle_targeted_checked_condition();
 
 string oracle_targeted_checked_condition()
+{
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    string cond = oracle_targeted_checked_condition_impl();
+    if (!oracle_sql_references_unavailable_function(cond))
+      return cond;
+  }
+  long long a = oracle_int64_range(-1000000LL, 1000000LL);
+  long long b = oracle_int64_range(-1000000LL, 1000000LL);
+  return oracle_check_equal("(" + to_string(a) + " + " + to_string(b) + ")",
+                            to_string(a + b));
+}
+
+string oracle_targeted_checked_condition_impl()
 {
   switch (oracle_int(0, 20)) {
   case 0: {
@@ -7580,7 +7938,7 @@ string oracle_builtin_matrix_condition()
         oracle_check_string("to_multi_byte('abc')", "ａｂｃ"),
         oracle_check_string("to_single_byte('ＡＢＣ')", "ABC"),
         oracle_check_string("to_multi_byte('ABC')", "ＡＢＣ")});
-  add({
+  vector<string> num_conds = {
         oracle_check_equal("bitand(6, 3)", "2"),
         oracle_check_equal("bitand(-1, 3)", "3"),
         oracle_check_equal("nanvl(1, 2)", "1"),
@@ -7602,12 +7960,21 @@ string oracle_builtin_matrix_condition()
         oracle_check_equal("ceil(1.2)", "2"),
         oracle_check_equal("greatest(1, 2)", "2"),
         oracle_check_equal("least(1, 2)", "1"),
-        oracle_check_equal("remainder(7, 3)", "1"),
-        oracle_check_equal("remainder(5, 3)", "-1"),
-        oracle_check_string("soundex('Smith')", "S530"),
         oracle_check_equal("to_number('$1,234.50', '$9,999.99')", "1234.5"),
         oracle_check_string("to_char(1234.5, 'TM9')", "1234.5"),
-        oracle_check_string("to_char(123, 'XXXX')", "   7B")});
+        oracle_check_string("to_char(123, 'XXXX')", "   7B")};
+  if (oracle_builtin_function_available(nullptr, "remainder")) {
+    num_conds.push_back(oracle_check_equal("remainder(7, 3)", "1"));
+    num_conds.push_back(oracle_check_equal("remainder(5, 3)", "-1"));
+  }
+  if (oracle_builtin_function_available(nullptr, "soundex"))
+    num_conds.push_back(oracle_check_string("soundex('Smith')", "S530"));
+  {
+    vector<gt::node_ptr> nodes;
+    for (auto &v : num_conds)
+      nodes.push_back(gt::text(v));
+    groups.push_back(gt::choice(std::move(nodes)));
+  }
   add({
         "user is not null",
         "uid is not null",
@@ -7720,20 +8087,23 @@ struct oracle_datatype_declarations_stmt : prod {
     }));
     long long pv = oracle_int64_range(-1000000LL, 1000000LL);
     long long qv = oracle_int64_range(0LL, 1000000LL);
-    blocks.push_back(gt::seq({
-      gt::text("declare p pls_integer; q simple_integer; exc exception; begin"
-               " p := "),
-      gt::text(std::to_string(pv)), gt::text("; q := "),
-      gt::text(std::to_string(qv)), gt::text("; if p <> "),
-      gt::text(std::to_string(pv)), gt::text(" or q <> "),
-      gt::text(std::to_string(qv)),
-      gt::text(" then raise exc; end if; end;"),
-    }));
-    blocks.push_back(gt::seq({
-      gt::text("declare n nvarchar2(10); exc exception; begin n := "),
-      gt::text(lit), gt::text("; if n <> "), gt::text(lit),
-      gt::text(" then raise exc; end if; end;"),
-    }));
+    if (oracle_type_available(s, "pls_integer") &&
+        oracle_type_available(s, "simple_integer"))
+      blocks.push_back(gt::seq({
+        gt::text("declare p pls_integer; q simple_integer; exc exception; begin"
+                 " p := "),
+        gt::text(std::to_string(pv)), gt::text("; q := "),
+        gt::text(std::to_string(qv)), gt::text("; if p <> "),
+        gt::text(std::to_string(pv)), gt::text(" or q <> "),
+        gt::text(std::to_string(qv)),
+        gt::text(" then raise exc; end if; end;"),
+      }));
+    if (oracle_type_available(s, "nvarchar2"))
+      blocks.push_back(gt::seq({
+        gt::text("declare n nvarchar2(10); exc exception; begin n := "),
+        gt::text(lit), gt::text("; if n <> "), gt::text(lit),
+        gt::text(" then raise exc; end if; end;"),
+      }));
     gt::node_ptr block = gt::choice(std::move(blocks));
     vector<gt::node_ptr> wrappers = {
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
@@ -7952,8 +8322,13 @@ string oracle_bc_literal(const string &canon_raw)
   if (canon == "raw")
     return "hextoraw('" + oracle_random_hex(
         static_cast<size_t>(oracle_int(0, 24))) + "')";
-  if (canon == "bytea" || canon == "blob")
-    return "utl_raw.cast_to_raw(" + oracle_sql_string(oracle_bc_word(1, 24)) + ")";
+  if (canon == "bytea" || canon == "blob") {
+    if (oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_raw"))
+      return "utl_raw.cast_to_raw(" +
+             oracle_sql_string(oracle_bc_word(1, 24)) + ")";
+    return "hextoraw('" + oracle_random_hex(
+        static_cast<size_t>(oracle_int(1, 24))) + "')";
+  }
   if (canon == "time" || canon == "timetz")
     return "'" + to_string(oracle_int(0, 23)) + ":" +
            to_string(oracle_int(0, 59)) + ":" +
@@ -8169,7 +8544,9 @@ bool oracle_bc_typical_arg(const builtin_catalog::target &t, size_t idx,
       fn == "orabytea_to_raw_with_typmod") {
     if (idx == 0)
       expr = fn == "orabytea_to_raw_with_typmod"
-          ? "utl_raw.cast_to_raw('ab')"
+          ? (oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_raw")
+                 ? "utl_raw.cast_to_raw('ab')"
+                 : "hextoraw('6162')")
           : oracle_sql_string("abc");
     else if (idx == 1 && oracle_bc_type_is_integer(ty))
       expr = "30";
@@ -8677,7 +9054,9 @@ string oracle_bc_build_utl_encode(const builtin_catalog::target &t,
 {
   string tok = oracle_bc_lower_word(1, 20);
   string q = oracle_sql_string(tok);
-  string raw = "utl_raw.cast_to_raw(" + q + ")";
+  string raw = oracle_pkg_member_available(nullptr, "utl_raw", "cast_to_raw")
+                   ? "utl_raw.cast_to_raw(" + q + ")"
+                   : "hextoraw('" + oracle_ascii_hex(tok) + "')";
   check_kind = "binary_exact";
   if (t.name == "base64_encode") {
     string enc = oracle_bc_pkg_call(t, {raw});
@@ -9507,7 +9886,10 @@ string oracle_bc_build_utl_file(const builtin_catalog::target &t,
     open_write("f");
     if (t.name == "put_raw") {
       // Raw bytes pass through put_raw; read back as text.
-      string raw = "utl_raw.cast_to_raw(" + qtok + ")";
+      string raw = oracle_pkg_member_available(nullptr, "utl_raw",
+                                              "cast_to_raw")
+                       ? "utl_raw.cast_to_raw(" + qtok + ")"
+                       : "hextoraw('" + oracle_ascii_hex(tok) + "')";
       body << oracle_bc_pkg_call(t, {"f", raw}) << "; ";
     } else {
       body << oracle_bc_pkg_call(t, {"f", qtok}) << "; ";
@@ -9727,9 +10109,73 @@ const builtin_catalog::target *oracle_builtin_pick(scope *s, int kind_mask)
 
 } // namespace
 
+void oracle_set_active_scope(struct scope *s)
+{
+  oracle_active_scope = s;
+}
+
+bool oracle_available_pkg_random(scope *s)
+{
+  return oracle_pkg_member_available(s, "dbms_random", "normal") ||
+         oracle_pkg_member_available(s, "dbms_random", "random") ||
+         oracle_pkg_member_available(s, "dbms_random", "value") ||
+         oracle_pkg_member_available(s, "dbms_random", "string");
+}
+
+bool oracle_available_pkg_diag(scope *s)
+{
+  return oracle_pkg_member_available(s, "dbms_utility",
+                                     "format_error_backtrace") ||
+         oracle_pkg_member_available(s, "dbms_utility", "format_error_stack") ||
+         oracle_pkg_member_available(s, "utl_match", "edit_distance") ||
+         oracle_pkg_member_available(s, "utl_match",
+                                     "edit_distance_similarity") ||
+         oracle_pkg_member_available(s, "utl_match", "jaro_winkler") ||
+         oracle_pkg_member_available(s, "utl_url", "escape") ||
+         oracle_pkg_member_available(s, "utl_url", "unescape");
+}
+
+bool oracle_available_pkg_safe(scope *s)
+{
+  return oracle_pkg_member_available(s, "dbms_output", "enable") ||
+         oracle_pkg_member_available(s, "dbms_output", "disable") ||
+         oracle_pkg_member_available(s, "dbms_output", "put_line") ||
+         oracle_pkg_member_available(s, "dbms_output", "put") ||
+         oracle_pkg_member_available(s, "dbms_output", "new_line") ||
+         oracle_pkg_member_available(s, "dbms_random", "initialize") ||
+         oracle_pkg_member_available(s, "dbms_random", "seed") ||
+         oracle_pkg_member_available(s, "dbms_random", "terminate") ||
+         oracle_pkg_member_available(s, "dbms_application_info",
+                                     "set_client_info") ||
+         oracle_pkg_member_available(s, "dbms_application_info", "set_action") ||
+         oracle_pkg_member_available(s, "dbms_application_info", "set_module") ||
+         oracle_pkg_member_available(s, "utl_file", "fclose_all");
+}
+
+bool oracle_available_sys_matrix(scope *s)
+{
+  return oracle_pkg_member_available(s, "utl_raw", "cast_to_raw");
+}
+
+bool oracle_available_utl_raw_cast_varchar2(scope *s)
+{
+  return oracle_pkg_member_available(s, "utl_raw", "cast_to_varchar2");
+}
+
+bool oracle_available_raise_application_error(scope *s)
+{
+  return oracle_builtin_function_available(s, "raise_application_error");
+}
+
+bool oracle_available_autonomous_tx(scope *s)
+{
+  return oracle_builtin_function_available(s, "dblink_exec");
+}
+
 shared_ptr<prod> make_builtin_target_production(
     struct scope *s, const builtin_catalog::target &target, bool typical_inputs)
 {
+  oracle_set_active_scope(s);
   return make_shared<oracle_builtin_target_prod>((prod *)0, s, target,
                                                 typical_inputs);
 }
@@ -9817,13 +10263,13 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_pkg_random_func", "SelectStmt",
       "Oracle SELECT built-in DBMS_RANDOM functions",
-      2, true, oracle_available_always,
+      2, true, oracle_available_pkg_random,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_pkg_random_func_stmt>((prod *)0, s);
       } },
     { "oracle_pkg_diag_func", "SelectStmt",
       "Oracle SELECT DBMS_UTILITY/UTL_MATCH/UTL_URL functions",
-      2, true, oracle_available_always,
+      2, true, oracle_available_pkg_diag,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_pkg_diag_func_stmt>((prod *)0, s);
       } },
@@ -9835,7 +10281,7 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_pkg_safe_call", "CallStmt",
       "Oracle CALL safe built-in package procedures",
-      2, true, oracle_available_always,
+      2, true, oracle_available_pkg_safe,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_pkg_safe_call_stmt>((prod *)0, s);
       } },
@@ -9865,7 +10311,7 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_sys_function_matrix", "SelectStmt",
       "Oracle schema-qualified sys.utl_raw/utl_match/utl_encode function matrix",
-      1, true, oracle_available_always,
+      1, true, oracle_available_sys_matrix,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_sys_function_matrix_stmt>((prod *)0, s);
       } },
@@ -9889,7 +10335,7 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_exception_block", "DoStmt",
       "Oracle PL/SQL RAISE/user exception/PRAGMA EXCEPTION_INIT/NO_DATA_FOUND",
-      1, true, oracle_available_always,
+      1, true, oracle_available_raise_application_error,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_exception_block_stmt>((prod *)0, s);
       } },
@@ -9991,13 +10437,13 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_autonomous_tx", "CreateFunctionStmt",
       "Oracle PRAGMA AUTONOMOUS_TRANSACTION routine",
-      1, true, oracle_available_always,
+      1, true, oracle_available_autonomous_tx,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_autonomous_tx_stmt>((prod *)0, s);
       } },
     { "oracle_raise_exception_using", "DoStmt",
       "Oracle RAISE EXCEPTION USING message/errnum",
-      1, true, oracle_available_always,
+      1, true, oracle_available_raise_application_error,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_raise_exception_using_stmt>((prod *)0, s);
       } },
@@ -10009,7 +10455,7 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_raise_application_error", "DoStmt",
       "Oracle RAISE_APPLICATION_ERROR with error code and message",
-      1, true, oracle_available_always,
+      1, true, oracle_available_raise_application_error,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_raise_application_error_stmt>((prod *)0, s);
       } },
@@ -10045,7 +10491,7 @@ vector<statement_family> oracle_statement_families()
       } },
     { "oracle_utl_raw_cast_varchar2", "SelectStmt",
       "Oracle UTL_RAW.CAST_TO_VARCHAR2/CAST_TO_RAW round trip",
-      2, true, oracle_available_always,
+      2, true, oracle_available_utl_raw_cast_varchar2,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_utl_raw_cast_varchar2_stmt>((prod *)0, s);
       } },

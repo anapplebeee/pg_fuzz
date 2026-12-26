@@ -356,6 +356,37 @@ def main(argv):
         block = oracle_src[start:next_struct if next_struct != -1 else None]
         assert "gt::" in block, family_struct
 
+    # Regression: static Oracle-compatibility families must consult the live
+    # catalog (pg_proc / sys.pg_package.pkgsrc) instead of emitting hardcoded
+    # package members, built-ins, or types that IvorySQL does not install.
+    ext_src = Path(__file__).with_name("grammar_ext.cc").read_text(
+        encoding="utf-8")
+    assert "oracle_set_active_scope(s);" in ext_src
+    ext_hh = Path(__file__).with_name("grammar_ext.hh").read_text(
+        encoding="utf-8")
+    assert "oracle_set_active_scope" in ext_hh
+    for helper in (
+        "bool oracle_live_catalog_active(",
+        "bool oracle_pkg_member_available(",
+        "bool oracle_builtin_function_available(",
+        "bool oracle_type_available(",
+        "bool oracle_sql_references_unavailable_function(",
+        "bool oracle_available_raise_application_error(",
+    ):
+        assert helper in oracle_src, helper
+    sys_start = oracle_src.index("struct oracle_sys_function_matrix_stmt")
+    sys_end = oracle_src.index("struct oracle_func_sys_extra_stmt", sys_start)
+    sys_block = oracle_src[sys_start:sys_end]
+    assert "oracle_pkg_member_available(s, \"utl_raw\"" in sys_block
+    assert "oracle_pkg_member_available(s, \"utl_encode\"" in sys_block
+    b64_start = oracle_src.index("string oracle_base64_hex(")
+    b64_end = oracle_src.index("return oracle_ascii_hex(wrapped);",
+                               b64_start)
+    b64_block = oracle_src[b64_start:b64_end]
+    # Oracle 21c verified: CRLF only between 64-char lines, no trailing newline.
+    assert 'wrapped += "\\r\\n";' in b64_block
+    assert "wrapped.push_back('\\n')" not in b64_block
+
     print("native grammar coverage OK: families=%d live=%d "
           "pg=%d/%d (live %d, families %d) "
           "ivorysql_oracle=%d/%d (live %d, families %d) "

@@ -64,6 +64,9 @@ std::vector<statement_family> ivory_oracle_statement_families();
 /// Complete Oracle Database official-syntax family table (existing Oracle
 /// families plus Oracle-official-only additions).
 std::vector<statement_family> oracle_official_statement_families();
+/// Record the active scope so static Oracle expression helpers can consult the
+/// live built-in catalog when deciding which packages/functions/types exist.
+void oracle_set_active_scope(struct scope *s);
 /// True when an Oracle family is supported by IvorySQL rather than requiring
 /// the official Oracle-only generator. Used by --skip-ivory-unsupported.
 bool oracle_family_ivorysql_supported(const char *name);

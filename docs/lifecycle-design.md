@@ -52,7 +52,7 @@
 | `type_value.hh/.cc` | 类型值域建模与 normal/boundary/failure 字面量生成 |
 | `postgres.hh/.cc` | 从真实系统表加载类型、cast、函数/procedure、package、运算符和对象名，`reload_test_schema` 刷新 |
 | `schema.hh/.cc`、`relmodel.hh` | 生成器侧的内存 catalog：类型、表、列、例程、对象名、cast 白名单 |
-| `dialect.hh/.cc`、`ivory_oracle.*`、`oracle_official.*` | 三个生成器（`pg`、`ivorysql_oracle`、`oracle`）及语法家族 |
+| `meta_generator.hh/.cc`、`dialect.hh/.cc`、`ivory_oracle.*`、`oracle_official.*` | 生成器分层：`meta_generator` 提供方言无关契约与公共 cast 入口；`pg_generator` 在 `meta_generator` 上定义 PostgreSQL 策略；`ivory_oracle_generator` 继承 `pg_generator`；`oracle_official_generator` 直接继承 `meta_generator` |
 | `grammar_ext.cc`、`grammar.cc`、`expr.cc` | 语法家族随机生成、表达式随机生成、按列类型随机 INSERT |
 | `run_report.hh/.cc` | JSON/JSONL 证据、错误分类去重、复现文件、RNG 状态、清理台账 |
 
@@ -128,11 +128,13 @@ PG 模式允许额外的 PG 标量类型（`boolean`、`time`/`timetz`、`interv
 
 ### 3.1 三生成器
 
-| 生成器 | 选择方式 | 语法来源 |
-| --- | --- | --- |
-| `pg` | 默认（非 Oracle 模式）或 `--generator=pg` | PostgreSQL gram 文件 + 语法家族 |
-| `ivorysql_oracle` | 自动识别 `ivorysql.compatible_mode=oracle` 或 `--generator=ivorysql_oracle` | IvorySQL 共享 Oracle 语法家族 + `ora_gram.y`/`pl_gram.y` 对应家族 |
-| `oracle` | 仅显式 `--generator=oracle` | Oracle 官方资料/语法家族；优先级最低 |
+| 生成器 | 选择方式 | 继承层级 | 语法来源 |
+| --- | --- | --- | --- |
+| `pg` | 默认（非 Oracle 模式）或 `--generator=pg` | `pg_generator → meta_generator` | PostgreSQL gram 文件 + 语法家族 |
+| `ivorysql_oracle` | 自动识别 `ivorysql.compatible_mode=oracle` 或 `--generator=ivorysql_oracle` | `ivory_oracle_generator → pg_generator → meta_generator` | IvorySQL 共享 Oracle 语法家族 + `ora_gram.y`/`pl_gram.y` 对应家族 |
+| `oracle` | 仅显式 `--generator=oracle` | `oracle_official_generator → meta_generator` | Oracle 官方资料/语法家族；优先级最低 |
+
+`meta_generator` 只保留跨方言公共契约（schema 绑定、cast 分发、保守默认策略），不携带 PostgreSQL 特有能力；`pg_generator` 显式实现 PostgreSQL 策略，`oracle_official_generator` 不经过 `pg_generator`，避免继承 PG 专属语法策略。
 
 `oracle` 生成器当前不作为主要验证目标，后续优化时再补充真实 Oracle 的深度对比。
 
@@ -150,7 +152,7 @@ PG 模式允许额外的 PG 标量类型（`boolean`、`time`/`timetz`、`interv
 
 - **类型**：`schema_pqxx` 从 `pg_type`、`pg_enum` 和 domain 基类型加载 `type_value::spec`，并通过 `find_type_spec` 供 `const_expr`/`insert_stmt`/`pre_test` 使用。
 - **cast**：加载 `pg_cast` 形成 `catalog_casts`；`allow_cast()` 在目录已加载时通过 `schema::catalog_cast_allowed` 判断，同时保留 Oracle 模式对 `timestamptz -> timestamp` 等受限转换的规则。
-- **对象名**：从系统表加载 schema/database/tablespace/role 列表，语法家族通过安全引用和目录选择器选择真实对象名；DDL 临时对象使用随机生成的唯一标识符，并尽量放入隔离 schema。
+- **对象名**：从系统表加载 schema/database/tablespace/role 列表，语法家族通过安全引用和目录选择器选择真实对象名；`test_doing` 中 DDL `CREATE` 语句要创建/操作的一次性目标对象（表、列、索引、policy、statistics、trigger、rule 等）不需要从系统表获取，通过 `make_random_ddl_table()` 随机生成表名和列名，并在同一条语句内先创建临时目标表；列类型仍从实时类型目录获取。
 - **表/列**：来自 `pg_class`、`pg_attribute` 与约束目录；列类型声明来自 `format_type(atttypid, atttypmod)`。
 
 ### 3.4 执行与结果校验

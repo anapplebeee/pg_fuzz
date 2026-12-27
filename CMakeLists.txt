@@ -23,7 +23,8 @@ target_sources(sqlsmith PRIVATE
         run_report.cc run_report.hh live_verify.cc live_verify.hh
         sql_minimizer.cc sql_minimizer.hh
         log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc
-        dialect.cc dialect.hh ivory_oracle.cc ivory_oracle.hh
+        dialect.cc dialect.hh meta_generator.cc meta_generator.hh
+        ivory_oracle.cc ivory_oracle.hh
         oracle_official.cc oracle_official.hh)
 
 target_link_libraries(sqlsmith PostgreSQL::PostgreSQL)

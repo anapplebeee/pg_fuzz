@@ -87,7 +87,7 @@ struct schema {
   /// functions, built-in package members and standalone procedures).
   builtin_catalog::catalog builtin;
 
-  std::shared_ptr<grammar_generator> generator =
+  std::shared_ptr<meta_generator> generator =
       std::make_shared<pg_generator>();
 
   // pg_catalog type names are loaded through quote_ident(), so reserved

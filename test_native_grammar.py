@@ -356,11 +356,46 @@ def main(argv):
         block = oracle_src[start:next_struct if next_struct != -1 else None]
         assert "gt::" in block, family_struct
 
+    # Regression: generator hierarchy stays meta_generator -> pg_generator
+    # -> ivory_oracle_generator and meta_generator -> oracle_official_generator.
+    meta_h = Path(__file__).with_name("meta_generator.hh").read_text(
+        encoding="utf-8")
+    dialect_h = Path(__file__).with_name("dialect.hh").read_text(
+        encoding="utf-8")
+    ivory_h = Path(__file__).with_name("ivory_oracle.hh").read_text(
+        encoding="utf-8")
+    oracle_h = Path(__file__).with_name("oracle_official.hh").read_text(
+        encoding="utf-8")
+    assert "struct meta_generator {" in meta_h
+    assert "virtual generator_kind kind() const = 0;" in meta_h
+    assert "struct pg_generator : meta_generator {" in dialect_h
+    assert "struct ivory_oracle_generator : pg_generator {" in ivory_h
+    assert "struct oracle_official_generator : meta_generator {" in oracle_h
+    assert "struct oracle_official_generator : pg_generator" not in oracle_h
+
+    # Regression: DDL CREATE families in test_doing generate their disposable
+    # target table/columns directly instead of selecting catalog base tables.
+    ext_src = Path(__file__).with_name("grammar_ext.cc").read_text(
+        encoding="utf-8")
+    for ddl_struct in (
+        "create_index_stmt", "create_policy_stmt", "create_stats_stmt",
+        "create_trigger_stmt", "reindex_stmt", "create_rule_stmt",
+        "alter_policy_stmt", "alter_statistics_stmt",
+    ):
+        start = ext_src.index("struct " + ddl_struct)
+        next_struct = ext_src.find("\nstruct ", start + 1)
+        block = ext_src[start:next_struct if next_struct != -1 else None]
+        assert "make_random_ddl_table(" in block, ddl_struct
+        assert "pick_user_base_table(" not in block, ddl_struct
+        assert "base_tables" not in block, ddl_struct
+    drop_start = ext_src.index("drop_stmt::drop_stmt(")
+    drop_end = ext_src.index("\nstruct ", drop_start)
+    drop_block = ext_src[drop_start:drop_end]
+    assert "pick_user_base_table(" not in drop_block
+
     # Regression: static Oracle-compatibility families must consult the live
     # catalog (pg_proc / sys.pg_package.pkgsrc) instead of emitting hardcoded
     # package members, built-ins, or types that IvorySQL does not install.
-    ext_src = Path(__file__).with_name("grammar_ext.cc").read_text(
-        encoding="utf-8")
     assert "oracle_set_active_scope(s);" in ext_src
     ext_hh = Path(__file__).with_name("grammar_ext.hh").read_text(
         encoding="utf-8")

@@ -113,6 +113,24 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 该生成器与 `ivorysql_oracle` 分离，支持 `--skip-ivory-unsupported` 跳过 IvorySQL
 未实现的功能。
 
+### 3.4 生成器分层与 DDL 临时对象
+
+生成器策略按三层抽象组织：
+
+- `meta_generator`（`meta_generator.hh/.cc`）：方言无关基类，定义 `kind()`、
+  目录绑定、公共 cast 判定入口和保守默认策略；
+- `pg_generator`（`dialect.hh/.cc`）：继承 `meta_generator`，显式声明 PostgreSQL
+  策略（`DISTINCT ON`、UNLOGGED、PL/pgSQL、MERGE 多 WHEN 等）；
+- `ivory_oracle_generator` 继承 `pg_generator`，只覆盖 IvorySQL Oracle 兼容差异；
+  `oracle_official_generator` 直接继承 `meta_generator`，不继承 PostgreSQL 策略。
+
+`test_doing` 中的 DDL `CREATE` 家族（`create_index`、`create_policy`、
+`create_statistics`、`create_trigger`、`create_rule`、`reindex`、
+`alter_policy`、`alter_statistics`、`drop` 等）不再从 `pg_class`/`pg_attribute`
+选取目标基表，而是用 `make_random_ddl_table()` 随机生成表名、列名（列类型仍来自
+实时目录），并在同一语句内先 `CREATE TABLE` 再执行目标 DDL；语句在事务中回滚，
+不依赖 `pre_test` 夹具，也不会残留对象。
+
 ## 4. 语义断言与定向覆盖的边界
 
 以下部分不是“随机 SQL 语句骨架”，因此保留确定性片段：
@@ -134,7 +152,11 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 
 - 验证 `grammar_tree` 的 text/seq/choice/optional/repeat/identifier/quoted_text/int_literal API；
 - 验证 Oracle 关键语句家族源码含 `gt::` 构造，防止回退为固定字符串拼接；
-- 验证 datatype 声明、结构化查询等复杂家族保留随机场景。
+- 验证 datatype 声明、结构化查询等复杂家族保留随机场景；
+- 验证生成器继承关系为 `ivory_oracle_generator -> pg_generator -> meta_generator`
+  与 `oracle_official_generator -> meta_generator`；
+- 验证 DDL `CREATE` 家族使用 `make_random_ddl_table()` 生成目标对象，且不再调用
+  `pick_user_base_table()`/读取 `base_tables`。
 
 ### 5.2 真实数据库 smoke 与骨架多样性
 
@@ -144,6 +166,11 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - `ctest --output-on-failure`：8/8 通过；
 - PG16 smoke：生成 4817 条，unexpected=0；
 - IvorySQL Oracle 模式 smoke：生成 6336 条，unexpected 为已知不支持语法/功能类别；
+- `--pre-test=0` DDL 随机目标对象 smoke：PG16 500 条 unexpected=0，
+  `create_index`/`create_policy`/`create_statistics`/`create_trigger`/`create_rule`/
+  `reindex`/`alter_statistics` 均实际命中且全部 `ok`；IvorySQL Oracle 250 条中
+  `create_index`/`create_policy`/`create_statistics`/`create_rule` 等随机目标对象语句
+  也实际执行成功；
 - 归一化常量与随机标识符后统计唯一骨架：Oracle 家族均不再是单一骨架；
   只有 PostgreSQL gram 本身只有单一结构的命令（如 `CHECKPOINT`、`LOAD`、
   `DROP TABLESPACE` 等）保持 1-2 个归一化骨架，它们使用语法树终端产生式。

@@ -44,6 +44,48 @@ sqltype *pick_ddl_type(prod *p)
   return random_pick(types);
 }
 
+/// Disposable table used as the target of a DDL CREATE statement in
+/// test_doing.  DDL-created objects do not exist in the system catalog yet,
+/// so their table/column names are generated here instead of being selected
+/// from pg_class/pg_attribute.  Column types still come from the live type
+/// catalog via pick_ddl_type().  The table is created in the same statement
+/// (and transaction) as the DDL that targets it, so no catalog fixture or
+/// persistent side effect is required.
+struct random_ddl_table {
+  string name;
+  vector<string> columns;
+  string create_sql;
+};
+
+random_ddl_table make_random_ddl_table(prod *p, int min_cols, int max_cols,
+                                        const string &prefix)
+{
+  random_ddl_table tab;
+  tab.name = gt::identifier(prefix);
+  int count = gt::random_int(min_cols, max_cols);
+  vector<gt::node_ptr> col_nodes;
+  for (int i = 0; i < count; ++i) {
+    string cname = gt::identifier("c" + to_string(i), 55);
+    tab.columns.push_back(cname);
+    sqltype *type = pick_ddl_type(p);
+    col_nodes.push_back(gt::seq({
+      gt::text(cname), gt::text(" "), gt::text(type->name),
+      gt::optional(gt::text(" not null"), 45),
+    }));
+  }
+  vector<gt::node_ptr> parts = {
+    gt::text("create table "), gt::text(tab.name), gt::text(" ("),
+  };
+  for (size_t i = 0; i < col_nodes.size(); ++i) {
+    if (i)
+      parts.push_back(gt::text(", "));
+    parts.push_back(col_nodes[i]);
+  }
+  parts.push_back(gt::text(")"));
+  tab.create_sql = gt::render(gt::seq(std::move(parts)));
+  return tab;
+}
+
 string render_prod(prod &p)
 {
   ostringstream out;
@@ -912,9 +954,7 @@ create_table_stmt::create_table_stmt(prod *p, struct scope *s) : prod(p)
   int ncols = 1 + (d6() % 4);
   for (int i = 0; i < ncols; ++i) {
     coldef c;
-    ostringstream cname;
-    cname << "c" << i;
-    c.name = cname.str();
+    c.name = gt::identifier("c" + to_string(i), 55);
     c.type = pick_ddl_type(this);
     c.not_null = (d6() > 3);
     if (d6() > 3)
@@ -991,16 +1031,17 @@ create_view_stmt::create_view_stmt(prod *p, struct scope *s) : prod(p)
 
 struct create_index_stmt : prod {
   struct scope myscope;
-  table *tab = 0;
+  string table_name;
+  string create_table_sql;
   string name;
   bool unique = false;
   string where_clause;
   vector<string> cols;
   create_index_stmt(prod *p, struct scope *s);
   virtual void out(ostream &out) {
-    out << "create ";
+    out << create_table_sql << "; create ";
     if (unique) out << "unique ";
-    out << "index " << name << " on " << tab->ident() << " (";
+    out << "index " << name << " on " << table_name << " (";
     for (size_t i = 0; i < cols.size(); ++i) {
       if (i) out << ", ";
       out << cols[i];
@@ -1020,22 +1061,31 @@ create_index_stmt::create_index_stmt(prod *p, struct scope *s)
   scope = &myscope;
   myscope.tables = s->tables;
   myscope.refs.clear();
-  tab = pick_user_base_table(s);
+  random_ddl_table tab = make_random_ddl_table(this, 1, 3,
+                                                "sqlsmith_idx_tbl");
+  table_name = tab.name;
+  create_table_sql = tab.create_sql;
   name = gt::identifier("sqlsmith_idx");
   unique = (d6() > 4);
   int n = 1 + (d6() % 2);
   static const char *dirs[] = { "", " asc", " desc" };
   static const char *nulls[] = { "", " nulls first", " nulls last" };
-  for (int i = 0; i < n; ++i) {
-    column &c = random_pick(tab->columns());
-    string item = c.name;
+  vector<string> remaining = tab.columns;
+  for (int i = 0; i < n && !remaining.empty(); ++i) {
+    int pick = gt::random_int(0, static_cast<int>(remaining.size()) - 1);
+    string cname = s->schema->generator->render_column_name(
+        remaining[static_cast<size_t>(pick)]);
+    remaining.erase(remaining.begin() + pick);
+    string item = cname;
     item += dirs[d6() % 3];
     item += nulls[d6() % 3];
     cols.push_back(item);
   }
   if (d6() > 3) {
-    column &c = random_pick(tab->columns());
-    where_clause = c.name + " is not null";
+    int pick = gt::random_int(0, static_cast<int>(tab.columns.size()) - 1);
+    where_clause =
+        s->schema->generator->render_column_name(
+            tab.columns[static_cast<size_t>(pick)]) + " is not null";
   }
 }
 
@@ -1145,34 +1195,29 @@ drop_stmt::drop_stmt(prod *p, struct scope *s) : prod(p)
     });
   };
   int kind = gt::random_int(0, 5);
-  if (kind == 0 || kind == 1 || kind == 2) {
-    table *tab = pick_user_base_table(s);
-    column *col = 0;
-    for (auto &c : tab->columns())
-      if (c.type && type_supports_ordering(c.type)) {
-        col = &c;
-        break;
-      }
-    if (!col)
-      col = &tab->columns()[0];
+  if (kind == 0 || kind == 1) {
     string name = gt::identifier("sqlsmith_drop");
+    string col = gt::identifier("c");
     if (kind == 0) {
       text = gt::render(prefixed_drop("table", name,
-        "create table " + name + " (c integer)"));
-    } else if (kind == 1) {
-      text = gt::render(prefixed_drop("view", name,
-        "create view " + name + " as select 1 as c"));
+        "create table " + name + " (" + col + " integer)"));
     } else {
-      text = gt::render(gt::seq({
-        gt::text("create index "), gt::text(name), gt::text(" on "),
-        gt::text(tab->ident()), gt::text(" ("),
-        gt::text(s->schema->generator->render_column_name(col->name)),
-        gt::text("); drop index "), gt::optional(gt::text("if exists "), 35),
-        gt::text(tab->schema + "." + name),
-        gt::optional(gt::choice({ gt::text(" cascade"),
-                                  gt::text(" restrict") }), 45),
-      }));
+      text = gt::render(prefixed_drop("view", name,
+        "create view " + name + " as select 1 as " + col));
     }
+  } else if (kind == 2) {
+    random_ddl_table tab = make_random_ddl_table(this, 1, 2,
+                                                  "sqlsmith_drop_tbl");
+    string idx = gt::identifier("sqlsmith_drop_idx");
+    text = gt::render(gt::seq({
+      gt::text(tab.create_sql), gt::text("; create index "), gt::text(idx),
+      gt::text(" on "), gt::text(tab.name), gt::text(" ("),
+      gt::text(s->schema->generator->render_column_name(tab.columns[0])),
+      gt::text("); drop index "), gt::optional(gt::text("if exists "), 35),
+      gt::text(idx),
+      gt::optional(gt::choice({ gt::text(" cascade"),
+                                gt::text(" restrict") }), 45),
+    }));
   } else {
     string name = gt::identifier("sqlsmith_drop");
     if (kind == 3) {
@@ -1182,8 +1227,9 @@ drop_stmt::drop_stmt(prod *p, struct scope *s) : prod(p)
       text = gt::render(prefixed_drop("schema", name,
         "create schema " + name));
     } else {
+      string label = gt::identifier("v");
       text = gt::render(prefixed_drop("type", name,
-        "create type " + name + " as enum ('x')"));
+        "create type " + name + " as enum ('" + label + "')"));
     }
   }
 }
@@ -1677,9 +1723,10 @@ struct create_policy_stmt : prod {
   string text;
   create_policy_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    table *tab = pick_user_base_table(s);
-    column &col = random_pick(tab->columns());
-    string cname = s->schema->generator->render_column_name(col.name);
+    random_ddl_table tab = make_random_ddl_table(this, 1, 2,
+                                                  "sqlsmith_pol_tbl");
+    string tab_name = tab.name;
+    string cname = s->schema->generator->render_column_name(tab.columns[0]);
     auto using_expr = [cname]() -> gt::node_ptr {
       return gt::choice({
         gt::text("true"), gt::text("false"),
@@ -1690,8 +1737,9 @@ struct create_policy_stmt : prod {
     };
     int mode = d6() % 5;
     vector<gt::node_ptr> parts = {
-      gt::text("create policy "), gt::text(gt::identifier("sqlsmith_pol")),
-      gt::text(" on "), gt::text(tab->ident()),
+      gt::text(tab.create_sql + "; create policy "),
+      gt::text(gt::identifier("sqlsmith_pol")),
+      gt::text(" on "), gt::text(tab_name),
       gt::optional(gt::text(" as restrictive"), 35),
       gt::text(" for "),
     };
@@ -1772,19 +1820,13 @@ struct create_stats_stmt : prod {
   string text;
   create_stats_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    vector<table *> candidates;
-    for (auto *t : s->schema->base_tables)
-      if (t && t->is_base_table && t->schema != "pg_catalog" &&
-          t->schema != "information_schema" && t->columns().size() >= 2)
-        candidates.push_back(t);
-    if (candidates.empty())
-      fail("no table with two columns for CREATE STATISTICS");
-    table *tab = random_pick(candidates);
-    int ncol = static_cast<int>(tab->columns().size());
+    random_ddl_table tab = make_random_ddl_table(this, 2, 4,
+                                                  "sqlsmith_stats_tbl");
+    int ncol = static_cast<int>(tab.columns.size());
     int c0 = d6() % ncol;
     int c1 = (c0 + 1 + (d6() % (ncol - 1))) % ncol;
     text = gt::render(gt::seq({
-      gt::text("create statistics "),
+      gt::text(tab.create_sql + "; create statistics "),
       gt::optional(gt::text("if not exists "), 40),
       gt::text(gt::identifier("sqlsmith_stats")), gt::text(" "),
       gt::optional(gt::seq({
@@ -1798,11 +1840,11 @@ struct create_stats_stmt : prod {
       }), 70),
       gt::text(" on "),
       gt::text(s->schema->generator->render_column_name(
-          tab->columns()[c0].name)),
+          tab.columns[static_cast<size_t>(c0)])),
       gt::text(", "),
       gt::text(s->schema->generator->render_column_name(
-          tab->columns()[c1].name)),
-      gt::text(" from "), gt::text(tab->ident()),
+          tab.columns[static_cast<size_t>(c1)])),
+      gt::text(" from "), gt::text(tab.name),
     }));
   }
   virtual void out(ostream &out) { out << text; }
@@ -1812,11 +1854,13 @@ struct create_trigger_stmt : prod {
   string text;
   create_trigger_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    table *tab = pick_user_base_table(s);
+    random_ddl_table tab = make_random_ddl_table(this, 1, 2,
+                                                  "sqlsmith_trg_tbl");
     string fn = gt::identifier("sqlsmith_trg_fn");
     string trg = gt::identifier("sqlsmith_trg");
     text = gt::render(gt::seq({
-      gt::text("create "), gt::optional(gt::text("or replace "), 45),
+      gt::text(tab.create_sql + "; create "),
+      gt::optional(gt::text("or replace "), 45),
       gt::text("function "), gt::text(fn),
       gt::text("() returns trigger language plpgsql as $$ begin return "),
       gt::choice({ gt::text("new"), gt::text("old") }),
@@ -1828,7 +1872,7 @@ struct create_trigger_stmt : prod {
         gt::text("insert or update"), gt::text("update or delete"),
         gt::text("insert or update or delete"),
       }),
-      gt::text(" on "), gt::text(tab->ident()),
+      gt::text(" on "), gt::text(tab.name),
       gt::optional(gt::text(" for each row"), 70),
       gt::text(" execute function "), gt::text(fn), gt::text("()"),
     }));
@@ -1898,26 +1942,20 @@ struct reindex_stmt : prod {
   string text;
   reindex_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    table *tab = pick_user_base_table(s);
-    column *col = 0;
-    for (auto &c : tab->columns())
-      if (c.type && type_supports_ordering(c.type)) {
-        col = &c;
-        break;
-      }
-    if (!col)
-      fail("no btree-indexable column for REINDEX");
+    random_ddl_table tab = make_random_ddl_table(this, 1, 2,
+                                                  "sqlsmith_idx_re_tbl");
     string idx = gt::identifier("sqlsmith_idx_re");
-    string qualified_idx = tab->schema + "." + idx;
+    string col = s->schema->generator->render_column_name(tab.columns[0]);
     text = gt::render(gt::seq({
-      gt::text("create "), gt::optional(gt::text("unique "), 30),
+      gt::text(tab.create_sql + "; create "),
+      gt::optional(gt::text("unique "), 30),
       gt::text("index "), gt::text(idx), gt::text(" on "),
-      gt::text(tab->ident()), gt::text(" ("),
-      gt::text(s->schema->generator->render_column_name(col->name)),
+      gt::text(tab.name), gt::text(" ("),
+      gt::text(col),
       gt::text("); "),
       gt::choice({
-        gt::seq({ gt::text("reindex index "), gt::text(qualified_idx) }),
-        gt::seq({ gt::text("reindex table "), gt::text(tab->ident()) }),
+        gt::seq({ gt::text("reindex index "), gt::text(idx) }),
+        gt::seq({ gt::text("reindex table "), gt::text(tab.name) }),
       }),
     }));
   }
@@ -2086,6 +2124,7 @@ struct rename_stmt : prod {
     string col_a = gt::identifier("a");
     string col_b = gt::identifier("b");
     string col_a2 = gt::identifier("a2");
+    string col_b2 = gt::identifier("b2");
     text = gt::render(gt::seq({
       gt::text("create table "), gt::text(old_name), gt::text(" ("),
       gt::text(col_a), gt::text(" "),
@@ -2100,7 +2139,7 @@ struct rename_stmt : prod {
         gt::seq({ gt::text(" rename column "), gt::text(col_a),
                   gt::text(" to "), gt::text(col_a2) }),
         gt::seq({ gt::text(" rename column "), gt::text(col_b),
-                  gt::text(" to "), gt::text(gt::identifier("b2")) }),
+                  gt::text(" to "), gt::text(col_b2) }),
       }),
     }));
   }
@@ -2260,13 +2299,15 @@ struct create_rule_stmt : prod {
   string text;
   create_rule_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    table *tab = pick_user_base_table(s);
+    random_ddl_table tab = make_random_ddl_table(this, 1, 2,
+                                                  "sqlsmith_rule_tbl");
     string rule = gt::identifier("sqlsmith_rule");
     text = gt::render(gt::seq({
-      gt::text("create rule "), gt::text(rule), gt::text(" as on "),
+      gt::text(tab.create_sql + "; create rule "), gt::text(rule),
+      gt::text(" as on "),
       gt::choice({ gt::text("insert"), gt::text("update"),
                    gt::text("delete") }),
-      gt::text(" to "), gt::text(tab->ident()), gt::text(" do "),
+      gt::text(" to "), gt::text(tab.name), gt::text(" do "),
       gt::choice({ gt::text("instead nothing"), gt::text("nothing") }),
     }));
   }
@@ -2277,9 +2318,10 @@ struct alter_policy_stmt : prod {
   string text;
   alter_policy_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    table *tab = pick_user_base_table(s);
+    random_ddl_table tab = make_random_ddl_table(this, 1, 2,
+                                                  "sqlsmith_pol_alt_tbl");
     string pol = gt::identifier("sqlsmith_pol_alt");
-    string ident = tab->ident();
+    string ident = tab.name;
     int role = d6() % 5;
     string role_sql;
     if (role == 0) role_sql = "all";
@@ -2299,7 +2341,8 @@ struct alter_policy_stmt : prod {
       gt::text("public"), gt::text("current_user"), gt::text("session_user"),
     }));
     vector<gt::node_ptr> parts = {
-      gt::text("create policy "), gt::text(pol), gt::text(" on "),
+      gt::text(tab.create_sql + "; create policy "),
+      gt::text(pol), gt::text(" on "),
       gt::text(ident), gt::text(" for "), gt::text(role_sql),
       gt::text(" to "), gt::text(role_target),
     };
@@ -2342,30 +2385,24 @@ struct alter_statistics_stmt : prod {
   string text;
   alter_statistics_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    vector<table *> candidates;
-    for (auto *t : s->schema->base_tables)
-      if (t && t->is_base_table && t->columns().size() >= 2 &&
-          t->schema != "pg_catalog" && t->schema != "information_schema" &&
-          t->schema != "sys")
-        candidates.push_back(t);
-    if (candidates.empty())
-      fail("no table with two columns for ALTER STATISTICS");
-    table *tab = random_pick(candidates);
-    int ncol = static_cast<int>(tab->columns().size());
+    random_ddl_table tab = make_random_ddl_table(this, 2, 4,
+                                                  "sqlsmith_stats_alt_tbl");
+    int ncol = static_cast<int>(tab.columns.size());
     int c0 = d6() % ncol;
     int c1 = (c0 + 1 + (d6() % (ncol - 1))) % ncol;
     string st = gt::identifier("sqlsmith_stats_alt");
     string c0name = s->schema->generator->render_column_name(
-        tab->columns()[c0].name);
+        tab.columns[static_cast<size_t>(c0)]);
     string c1name = s->schema->generator->render_column_name(
-        tab->columns()[c1].name);
+        tab.columns[static_cast<size_t>(c1)]);
     text = gt::render(gt::seq({
-      gt::text("create statistics "), gt::text(st), gt::text(" ("),
+      gt::text(tab.create_sql + "; create statistics "), gt::text(st),
+      gt::text(" ("),
       gt::choice({ gt::text("ndistinct"), gt::text("dependencies"),
                    gt::text("mcv"),
                    gt::text("ndistinct, dependencies") }),
       gt::text(") on "), gt::text(c0name), gt::text(", "),
-      gt::text(c1name), gt::text(" from "), gt::text(tab->ident()),
+      gt::text(c1name), gt::text(" from "), gt::text(tab.name),
       gt::text("; alter statistics "), gt::text(st),
       gt::text(" set statistics "),
       gt::text(std::to_string(gt::random_int(1, 1000))),
@@ -2380,9 +2417,10 @@ struct alter_owner_stmt : prod {
   alter_owner_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string obj = gt::identifier("sqlsmith_owner");
+    string col = gt::identifier("c");
     text = gt::render(gt::seq({
       gt::text("create table "), gt::text(obj), gt::text(" ("),
-      gt::text(gt::identifier("c")), gt::text(" "),
+      gt::text(col), gt::text(" "),
       gt::choice({ gt::text("integer"), gt::text("text"),
                    gt::text("bigint"), gt::text("boolean") }),
       gt::text("); alter table "), gt::text(obj), gt::text(" owner to "),
@@ -2399,11 +2437,12 @@ struct alter_object_schema_stmt : prod {
     string s1 = gt::identifier("sqlsmith_ns1");
     string s2 = gt::identifier("sqlsmith_ns2");
     string tbl = gt::identifier("sqlsmith_nst");
+    string col = gt::identifier("c");
     text = gt::render(gt::seq({
       gt::text("create schema "), gt::text(s1),
       gt::text("; create schema "), gt::text(s2),
       gt::text("; create table "), gt::text(s1), gt::text("."),
-      gt::text(tbl), gt::text(" ("), gt::text(gt::identifier("c")),
+      gt::text(tbl), gt::text(" ("), gt::text(col),
       gt::text(" "),
       gt::choice({ gt::text("integer"), gt::text("text"),
                    gt::text("bigint") }),
@@ -2860,8 +2899,8 @@ const vector<statement_family> &base_family_table()
       2, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_view_stmt>((prod *)0, s); } },
     { "create_index", "IndexStmt",
-      "CREATE [UNIQUE] INDEX ... ON table (cols) [WHERE ...]",
-      2, true, available_base_table,
+      "CREATE TABLE + CREATE [UNIQUE] INDEX with randomized target objects",
+      2, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_index_stmt>((prod *)0, s); } },
     { "create_sequence", "CreateSeqStmt",
       "CREATE SEQUENCE with options",
@@ -2960,8 +2999,8 @@ const vector<statement_family> &base_family_table()
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_domain_stmt>((prod *)0, s); } },
     { "create_policy", "CreatePolicyStmt",
-      "CREATE POLICY ... ON table FOR SELECT/INSERT/UPDATE/DELETE",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE POLICY with randomized target objects",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_policy_stmt>((prod *)0, s); } },
     { "create_matview", "CreateMatViewStmt",
       "CREATE MATERIALIZED VIEW ... AS SELECT [WITH NO DATA]",
@@ -2972,20 +3011,20 @@ const vector<statement_family> &base_family_table()
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<refresh_matview_stmt>((prod *)0, s); } },
     { "create_statistics", "CreateStatsStmt",
-      "CREATE STATISTICS with ndistinct/dependencies on two columns",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE STATISTICS on randomized target columns",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_stats_stmt>((prod *)0, s); } },
     { "create_trigger", "CreateTrigStmt",
-      "CREATE FUNCTION + CREATE TRIGGER BEFORE INSERT",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE FUNCTION + CREATE TRIGGER on randomized target table",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_trigger_stmt>((prod *)0, s); } },
     { "call", "CallStmt",
       "CREATE PROCEDURE ... CALL procedure()",
       2, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<call_stmt>((prod *)0, s); } },
     { "reindex", "ReindexStmt",
-      "CREATE INDEX then REINDEX INDEX",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE INDEX + REINDEX INDEX/TABLE with randomized objects",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<reindex_stmt>((prod *)0, s); } },
     { "alter_sequence", "AlterSeqStmt",
       "CREATE SEQUENCE then ALTER SEQUENCE restart/increment/minmax",
@@ -3040,16 +3079,16 @@ const vector<statement_family> &base_family_table()
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<drop_aggregate_stmt>((prod *)0, s); } },
     { "create_rule", "RuleStmt",
-      "CREATE RULE ... ON INSERT DO INSTEAD NOTHING",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE RULE ... ON INSERT/UPDATE/DELETE DO INSTEAD NOTHING",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<create_rule_stmt>((prod *)0, s); } },
     { "alter_policy", "AlterPolicyStmt",
-      "CREATE POLICY + ALTER POLICY + DROP POLICY",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE POLICY + ALTER POLICY + DROP POLICY with randomized objects",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_policy_stmt>((prod *)0, s); } },
     { "alter_statistics", "AlterStatsStmt",
-      "CREATE STATISTICS + ALTER STATISTICS SET STATISTICS + DROP",
-      1, true, available_base_table,
+      "CREATE TABLE + CREATE STATISTICS + ALTER STATISTICS + DROP",
+      1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> { return make_shared<alter_statistics_stmt>((prod *)0, s); } },
     { "alter_owner", "AlterOwnerStmt",
       "CREATE TABLE + ALTER TABLE OWNER TO CURRENT_USER",
@@ -4752,7 +4791,7 @@ void set_last_statement_meta(const std::string &family, bool autocommit,
 shared_ptr<prod> native_statement_factory(struct scope *s)
 {
   vector<const statement_family *> candidates;
-  grammar_generator *generator = (s->schema && s->schema->generator)
+  meta_generator *generator = (s->schema && s->schema->generator)
       ? s->schema->generator.get() : nullptr;
   generator_kind kind = generator ? generator->kind() : generator_kind::pg;
   auto consider = [&](const statement_family &f) {

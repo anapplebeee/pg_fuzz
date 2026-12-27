@@ -9,9 +9,9 @@
 #ifndef ORACLE_OFFICIAL_HH
 #define ORACLE_OFFICIAL_HH
 
-#include "dialect.hh"
+#include "meta_generator.hh"
 
-struct oracle_official_generator : pg_generator {
+struct oracle_official_generator : meta_generator {
   generator_kind kind() const override;
   bool include_base_families() const override;
   bool oracle_mode() const override;

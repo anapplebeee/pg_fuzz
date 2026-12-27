@@ -10,7 +10,7 @@
 | --- | --- |
 | `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
 | `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族，以及 Oracle 官方语法专属家族。 |
-| `dialect.*`、`ivory_oracle.*`、`oracle_official.*` | 三个显式生成器：`pg`（`pg_generator`）、`ivorysql_oracle`（`ivory_oracle_generator` 继承 `pg_generator`）、`oracle`（`oracle_official_generator`，仅官方语法家族，不含 PG 基础家族）。 |
+| `meta_generator.*`、`dialect.*`、`ivory_oracle.*`、`oracle_official.*` | 分层生成器策略：`meta_generator` 是方言无关基类（`ivory_oracle_generator → pg_generator → meta_generator`，`oracle_official_generator → meta_generator`）。三个显式生成器：`pg`（`pg_generator`）、`ivorysql_oracle`（`ivory_oracle_generator`）、`oracle`（`oracle_official_generator`，仅官方语法家族，不含 PG 基础家族）。`test_doing` 的 DDL CREATE 语句使用随机生成的临时目标表/列，不再从系统表基表中选取。 |
 | `live_pretest.*`、`type_value.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 夹具（契约对象、TPC-C 风格表、目录驱动的随机 CREATE/INSERT 表）、按类型值域生成随机字面量、`pg_package.pkgsrc` 成员解析，以及将新表/类型/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |

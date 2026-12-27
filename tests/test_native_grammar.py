@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+SRC = Path(__file__).resolve().parent.parent / "src"
 
 OFFICIAL_FAMILIES = (
     "oracle_official_set_operators", "oracle_official_cte_recursive",
@@ -272,7 +273,7 @@ def main(argv):
     # Regression: Oracle SQL built-ins such as TO_CHAR/REGEXP_SUBSTR cannot be
     # schema-qualified with SYS, while SYS packages (UTL_RAW/UTL_MATCH/UTL_ENCODE)
     # can. Timezone conversions must avoid timestamp year 9999 overflow.
-    oracle_src = Path(__file__).with_name("oracle_grammar.cc").read_text(
+    oracle_src = (SRC / "oracle_grammar.cc").read_text(
         encoding="utf-8")
     # Regression: alias every projected expression so derived-table wrappers
     # never emit duplicate column names rejected by Oracle (ORA-00918).
@@ -349,13 +350,13 @@ def main(argv):
     # Regexp position arguments must stay in the valid range; pre_test
     # conversions must not reference encodings missing from the server build.
     assert "fn.find(\"regexp_\") == 0 && oracle_bc_type_is_integer(ty)" in oracle_src
-    ext_src = Path(__file__).with_name("grammar_ext.cc").read_text(
+    ext_src = (SRC / "grammar_ext.cc").read_text(
         encoding="utf-8")
     assert "MULE_INTERNAL" not in ext_src
 
     # Regression: Oracle statement families must stay grammar-tree random
     # productions instead of reverting to literal string-concatenation skeletons.
-    tree_header = Path(__file__).with_name("grammar_tree.hh").read_text(
+    tree_header = (SRC / "grammar_tree.hh").read_text(
         encoding="utf-8")
     for symbol in ("text(", "seq(", "choice(", "optional(", "repeat(",
                    "identifier(", "quoted_text(", "int_literal("):
@@ -378,13 +379,13 @@ def main(argv):
 
     # Regression: generator hierarchy stays meta_generator -> pg_generator
     # -> ivory_oracle_generator and meta_generator -> oracle_official_generator.
-    meta_h = Path(__file__).with_name("meta_generator.hh").read_text(
+    meta_h = (SRC / "meta_generator.hh").read_text(
         encoding="utf-8")
-    dialect_h = Path(__file__).with_name("dialect.hh").read_text(
+    dialect_h = (SRC / "dialect.hh").read_text(
         encoding="utf-8")
-    ivory_h = Path(__file__).with_name("ivory_oracle.hh").read_text(
+    ivory_h = (SRC / "ivory_oracle.hh").read_text(
         encoding="utf-8")
-    oracle_h = Path(__file__).with_name("oracle_official.hh").read_text(
+    oracle_h = (SRC / "oracle_official.hh").read_text(
         encoding="utf-8")
     assert "struct meta_generator {" in meta_h
     assert "virtual generator_kind kind() const = 0;" in meta_h
@@ -395,7 +396,7 @@ def main(argv):
 
     # Regression: DDL CREATE families in test_doing generate their disposable
     # target table/columns directly instead of selecting catalog base tables.
-    ext_src = Path(__file__).with_name("grammar_ext.cc").read_text(
+    ext_src = (SRC / "grammar_ext.cc").read_text(
         encoding="utf-8")
     for ddl_struct in (
         "create_index_stmt", "create_policy_stmt", "create_stats_stmt",
@@ -417,7 +418,7 @@ def main(argv):
     # catalog (pg_proc / sys.pg_package.pkgsrc) instead of emitting hardcoded
     # package members, built-ins, or types that IvorySQL does not install.
     assert "oracle_set_active_scope(s);" in ext_src
-    ext_hh = Path(__file__).with_name("grammar_ext.hh").read_text(
+    ext_hh = (SRC / "grammar_ext.hh").read_text(
         encoding="utf-8")
     assert "oracle_set_active_scope" in ext_hh
     for helper in (
@@ -433,7 +434,7 @@ def main(argv):
     # Regression: schema_to_xml*() must resolve its schema argument from
     # pg_namespace instead of accepting arbitrary values of type name (such as
     # a pg_extension.extname), which produced: schema "gb?_?" does not exist.
-    expr_src = Path(__file__).with_name("expr.cc").read_text(
+    expr_src = (SRC / "expr.cc").read_text(
         encoding="utf-8")
     assert "select nspname from pg_catalog.pg_namespace" in expr_src
     assert "takes_schema_name_first(proc, i)" in expr_src

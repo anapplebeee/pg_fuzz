@@ -17,8 +17,8 @@
 | `query_budget.*`, `sql_shape.*`, `family_scheduler.*`, `target_rotation.*` | Per-statement complexity budgets, SQL normalization/shape-dedup keys, weighted fair family scheduling with timeout cooldown, and least-used builtin target rotation. |
 | `result_verify.*` | Generic repeatability verification for single-statement rollback `SELECT`/DML results (digest, columns, first row) with volatile/stateful construct filtering. |
 | `query_depth.*`, `keyword_manifest.*` | Bounded N-layer subquery nesting and embedded keyword catalogues for the three dialects. |
-| `coverage_report.py` | Execution-backed coverage measurement over real `queries.jsonl` evidence and live catalog snapshots (grammar, functions, features, packages, types). |
-| `test_*.py`, `test_*.cc` | CLI/contract, coverage, depth, report/minimizer and pre_test unit tests. |
+| `tools/coverage_report.py` | Execution-backed coverage measurement over real `queries.jsonl` evidence and live catalog snapshots (grammar, functions, features, packages, types). |
+| `tests/test_*.py`, `tests/test_*.cc` | CLI/contract, coverage, depth, report/minimizer and pre_test unit tests. |
 
 ## CLI overview
 
@@ -110,7 +110,7 @@ Edge inputs and structural diversity are built into the Oracle generators. Value
 `oracle_diff.py` by default loads all generated families and compares deterministic read-only queries plus DDL, PL/SQL and non-SELECT multi-statement cases against a real Oracle instance through SQL*Plus CSV batch output and against IvorySQL via `psql`, cleaning generated objects on both engines; `--read-only` keeps the legacy read-only SELECT/WITH mode and `--family` filters families. It also includes 18 curated edge cases:
 
 ```sh
-python3 oracle_diff.py --queries <evidence-run-dir> \
+python3 tools/oracle_diff.py --queries <evidence-run-dir> \
   --ivory-psql /path/to/psql --ivory-target "host=... port=... user=... dbname=..." \
   --oracle-cmd /path/to/sqlplus-wrapper.sh --report /tmp/oracle-diff.json
 ```
@@ -125,7 +125,7 @@ The union has 213 family records (`209` live-emittable), each tagged with its `g
 
 ### Execution-backed coverage measurement
 
-`--grammar-coverage` is a **static registry manifest**, not execution coverage. Measured coverage is provided by `coverage_report.py`; see the detailed design document: [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
+`--grammar-coverage` is a **static registry manifest**, not execution coverage. Measured coverage is provided by `tools/coverage_report.py`; see the detailed design document: [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
 
 **Inputs**
 
@@ -135,14 +135,14 @@ The union has 213 family records (`209` live-emittable), each tagged with its `g
 
 ```sh
 # PostgreSQL: capture live catalog and write a report
-python3 coverage_report.py --dialect pg \
+python3 tools/coverage_report.py --dialect pg \
   --queries /path/to/evidence/run-... \
   --sqlsmith ./build/sqlsmith \
   --psql psql --target "host=... port=5432 user=... dbname=..." \
   --catalog-out /tmp/pg_catalog.json --report /tmp/pg_coverage.json
 
 # IvorySQL Oracle: analyze with a saved catalog snapshot
-python3 coverage_report.py --dialect ivorysql_oracle \
+python3 tools/coverage_report.py --dialect ivorysql_oracle \
   --queries /path/to/evidence/run-... \
   --manifest /tmp/grammar_coverage.json \
   --catalog-snapshot /tmp/ivory_oracle_catalog.json \
@@ -198,12 +198,23 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting, RNG/repro evidence and minimizer tokenization/delta debugging. `test_live_pretest.cc` covers package parsing, type normalization/value domains, deterministic fixture plans including TPC-C/random tables, schema override and CLI detection. `test_keyword_manifest.py`, `test_query_depth.py`, `test_native_grammar.py`, `test_oracle_diff.py` and `test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics.
+`tests/test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `tests/test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting, RNG/repro evidence and minimizer tokenization/delta debugging. `tests/test_live_pretest.cc` covers package parsing, type normalization/value domains, deterministic fixture plans including TPC-C/random tables, schema override and CLI detection. `tests/test_keyword_manifest.py`, `tests/test_query_depth.py`, `tests/test_native_grammar.py`, `tests/test_oracle_diff.py` and `tests/test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics.
 
 ## Project layout and license
 
-- [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc), [`oracle_official.hh`](oracle_official.hh), [`oracle_official.cc`](oracle_official.cc): dialect generator hierarchy and generator selection; `ivory_oracle_generator` and `oracle_official_generator` are implemented independently.
-- [`grammar_ext.cc`](grammar_ext.cc), [`oracle_grammar.cc`](oracle_grammar.cc), [`oracle_official_grammar.cc`](oracle_official_grammar.cc): statement-family implementations, shared Oracle families and Oracle-official-only families.
-- [`live_pretest.*`](live_pretest.cc), [`type_value.*`](type_value.cc), [`live_verify.*`](live_verify.cc), [`run_report.*`](run_report.cc), [`sql_minimizer.*`](sql_minimizer.cc), [`package_meta.*`](package_meta.cc), [`query_depth.*`](query_depth.cc), [`keyword_manifest.*`](keyword_manifest.cc), [`coverage_report.py`](coverage_report.py), [`docs/lifecycle-design.md`](docs/lifecycle-design.md), [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
+```text
+src/        production C++ sources and headers
+tests/      C++ unit tests and Python CLI/contract tests
+tools/      coverage_report.py and oracle_diff.py
+data/       SQL log schema, known-error lists and XML transform data
+docs/       design documents, reports, skip lists and documentation assets
+ci/         live three-mode matrix and baseline comparison
+cmake/      CMake find modules
+```
+
+- [`src/dialect.hh`](src/dialect.hh), [`src/dialect.cc`](src/dialect.cc), [`src/ivory_oracle.hh`](src/ivory_oracle.hh), [`src/ivory_oracle.cc`](src/ivory_oracle.cc), [`src/oracle_official.hh`](src/oracle_official.hh), [`src/oracle_official.cc`](src/oracle_official.cc): dialect generator hierarchy and generator selection; `ivory_oracle_generator` and `oracle_official_generator` are implemented independently.
+- [`src/grammar_ext.cc`](src/grammar_ext.cc), [`src/oracle_grammar.cc`](src/oracle_grammar.cc), [`src/oracle_official_grammar.cc`](src/oracle_official_grammar.cc): statement-family implementations, shared Oracle families and Oracle-official-only families.
+- [`src/live_pretest.*`](src/live_pretest.cc), [`src/type_value.*`](src/type_value.cc), [`src/live_verify.*`](src/live_verify.cc), [`src/run_report.*`](src/run_report.cc), [`src/sql_minimizer.*`](src/sql_minimizer.cc), [`src/package_meta.*`](src/package_meta.cc), [`src/query_depth.*`](src/query_depth.cc), [`src/keyword_manifest.*`](src/keyword_manifest.cc), [`tools/coverage_report.py`](tools/coverage_report.py), [`docs/lifecycle-design.md`](docs/lifecycle-design.md), [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
+- [`tests/`](tests/), [`tools/`](tools/), [`data/`](data/), [`docs/`](docs/): unit/CLI tests, analysis tools, runtime data and design documentation.
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live three-mode matrix and baseline regression comparison.
 - [`README.org`](README.org) retains upstream SQLsmith build instructions, authors and cautions. SQLsmith was created by Andreas Seltenreich; this repository retains the [GPLv3 license](COPYING).

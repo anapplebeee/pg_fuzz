@@ -1,7 +1,12 @@
 Makefile.local
 config.h
 *.o
+build/
 sqlsmith
+*.pyc
+__pycache__/
+.pytest_cache/
+live-evidence/
 *.xml
 TAGS
 html/

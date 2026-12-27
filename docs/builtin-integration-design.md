@@ -457,7 +457,7 @@ dut_libpq / run_report
     result_digest、result_preview、sweep 等字段
         │
         ▼
-coverage_report.py --queries <run-dir> --inventory <inventory.json>
+tools/coverage_report.py --queries <run-dir> --inventory <inventory.json>
   inventory_coverage() 只按 evidence 的 target_ids 统计
   verified = status=ok 且 result_checked=true 且 check_kind 非 execution_only
 ```

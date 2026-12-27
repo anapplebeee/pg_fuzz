@@ -13,22 +13,32 @@ Option(USE_UPSTREAM_LIBPQXX "Fetch and use libpqxx from Github.")
 # define our executable early, so we can set the properties, based on our dependencies
 add_executable(sqlsmith)
 target_sources(sqlsmith PRIVATE
-        relmodel.cc schema.cc random.cc prod.cc query_depth.cc expr.cc grammar.cc grammar_ext.cc
-        grammar_tree.cc grammar_tree.hh
-        query_depth.hh grammar_ext.hh grammar_manifest.hh keyword_manifest.hh keyword_manifest.cc oracle_grammar.cc oracle_official_grammar.cc
-        query_budget.cc query_budget.hh sql_shape.cc sql_shape.hh
-        family_scheduler.cc family_scheduler.hh result_verify.cc result_verify.hh
-        target_rotation.cc target_rotation.hh
-        package_meta.cc package_meta.hh builtin_catalog.cc builtin_catalog.hh
-        type_value.cc type_value.hh
-        skip_filter.cc skip_filter.hh
-        live_pretest.cc live_pretest.hh
-        run_report.cc run_report.hh live_verify.cc live_verify.hh
-        sql_minimizer.cc sql_minimizer.hh
-        log.cc dump.cc impedance.cc sqlsmith.cc postgres.cc
-        dialect.cc dialect.hh meta_generator.cc meta_generator.hh
-        ivory_oracle.cc ivory_oracle.hh
-        oracle_official.cc oracle_official.hh)
+        src/relmodel.cc src/schema.cc src/random.cc src/prod.cc src/query_depth.cc
+        src/expr.cc src/grammar.cc src/grammar_ext.cc
+        src/grammar_tree.cc src/grammar_tree.hh
+        src/query_depth.hh src/grammar_ext.hh src/grammar_manifest.hh
+        src/keyword_manifest.hh src/keyword_manifest.cc
+        src/oracle_grammar.cc src/oracle_official_grammar.cc
+        src/query_budget.cc src/query_budget.hh
+        src/sql_shape.cc src/sql_shape.hh
+        src/family_scheduler.cc src/family_scheduler.hh
+        src/result_verify.cc src/result_verify.hh
+        src/target_rotation.cc src/target_rotation.hh
+        src/package_meta.cc src/package_meta.hh
+        src/builtin_catalog.cc src/builtin_catalog.hh
+        src/type_value.cc src/type_value.hh
+        src/skip_filter.cc src/skip_filter.hh
+        src/live_pretest.cc src/live_pretest.hh
+        src/run_report.cc src/run_report.hh src/live_verify.cc src/live_verify.hh
+        src/sql_minimizer.cc src/sql_minimizer.hh
+        src/log.cc src/dump.cc src/impedance.cc src/sqlsmith.cc src/postgres.cc
+        src/dialect.cc src/dialect.hh src/meta_generator.cc src/meta_generator.hh
+        src/ivory_oracle.cc src/ivory_oracle.hh
+        src/oracle_official.cc src/oracle_official.hh)
+
+target_include_directories(sqlsmith PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR})
 
 target_link_libraries(sqlsmith PostgreSQL::PostgreSQL)
 find_package(Threads REQUIRED)
@@ -84,7 +94,7 @@ endif(NOT std_regex_ok)
 find_package(SQLite3)
 if (SQLite3_FOUND)
     set(HAVE_LIBSQLITE3 TRUE)
-    target_sources(sqlsmith PRIVATE sqlite.cc)
+    target_sources(sqlsmith PRIVATE src/sqlite.cc)
     target_link_libraries(sqlsmith SQLite::SQLite3)
 endif ()
 
@@ -92,7 +102,7 @@ endif ()
 find_package(MonetDB)
 if (MonetDB_FOUND)
     set(HAVE_MONETDB 1)
-    target_sources(sqlsmith PRIVATE monetdb.cc)
+    target_sources(sqlsmith PRIVATE src/monetdb.cc)
     target_link_libraries(sqlsmith MonetDB::mapi)
 endif ()
 
@@ -116,37 +126,55 @@ execute_process(
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gitrev.h "#define GITREV \"${GIT_TAG}\"")
 
 # make sure our target finds gitrev.h and config.h
-target_include_directories(sqlsmith PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+# (src/ include path is set above)
 
 include(CTest)
 if (BUILD_TESTING)
     get_target_property(SQLSMITH_STD sqlsmith CXX_STANDARD)
+
+    function(sqlsmith_add_unit_test target_name)
+        add_executable(${target_name} ${ARGN})
+        set_target_properties(${target_name} PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+        target_include_directories(${target_name} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_BINARY_DIR})
+    endfunction()
+
     # Pure C++ tests: report classification/JSON/dedup, minimizer tokenizer and
     # pre_test plan/package parser; no pqxx or libpqxx linkage needed.
-    add_executable(test_live_pretest test_live_pretest.cc package_meta.cc live_pretest.cc type_value.cc builtin_catalog.cc skip_filter.cc)
-    set_target_properties(test_live_pretest PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+    sqlsmith_add_unit_test(test_live_pretest
+        tests/test_live_pretest.cc
+        src/package_meta.cc src/live_pretest.cc src/type_value.cc
+        src/builtin_catalog.cc src/skip_filter.cc)
     add_test(NAME live_pretest_unit COMMAND test_live_pretest)
-    add_executable(test_report_logic test_report_logic.cc run_report.cc sql_minimizer.cc)
-    set_target_properties(test_report_logic PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+
+    sqlsmith_add_unit_test(test_report_logic
+        tests/test_report_logic.cc src/run_report.cc src/sql_minimizer.cc)
     add_test(NAME report_minimizer_unit COMMAND test_report_logic)
-    add_executable(test_generation_policy test_generation_policy.cc
-        query_budget.cc sql_shape.cc family_scheduler.cc result_verify.cc
-        target_rotation.cc keyword_manifest.cc)
-    set_target_properties(test_generation_policy PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+
+    sqlsmith_add_unit_test(test_generation_policy
+        tests/test_generation_policy.cc
+        src/query_budget.cc src/sql_shape.cc src/family_scheduler.cc
+        src/result_verify.cc src/target_rotation.cc src/keyword_manifest.cc)
     add_test(NAME generation_policy_unit COMMAND test_generation_policy)
+
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
         add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_native_grammar.py" "$<TARGET_FILE:sqlsmith>")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_grammar.py"
+            "$<TARGET_FILE:sqlsmith>")
         add_test(NAME keyword_manifest_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_keyword_manifest.py" "$<TARGET_FILE:sqlsmith>")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_keyword_manifest.py"
+            "$<TARGET_FILE:sqlsmith>")
         add_test(NAME query_depth_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_query_depth.py" "$<TARGET_FILE:sqlsmith>")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_query_depth.py"
+            "$<TARGET_FILE:sqlsmith>")
         add_test(NAME live_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_live_cli.py" "$<TARGET_FILE:sqlsmith>")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_cli.py"
+            "$<TARGET_FILE:sqlsmith>")
         add_test(NAME oracle_diff_cli COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_oracle_diff.py")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_oracle_diff.py")
         add_test(NAME coverage_report_unit COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_report.py")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_coverage_report.py")
     endif ()
 endif ()

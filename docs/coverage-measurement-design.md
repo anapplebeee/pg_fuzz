@@ -372,7 +372,7 @@ Oracle `sys` 内部类型到 SQL 表面名的映射：
 
 ```sh
 # PG：实时采集目录 + 生成报告
-python3 coverage_report.py --dialect pg \
+python3 tools/coverage_report.py --dialect pg \
   --queries /path/to/evidence/run-... \
   --sqlsmith ./build/sqlsmith \
   --psql psql \
@@ -381,7 +381,7 @@ python3 coverage_report.py --dialect pg \
   --report /tmp/pg_coverage.json
 
 # IvorySQL Oracle：利用保存的快照离线复现
-python3 coverage_report.py --dialect ivorysql_oracle \
+python3 tools/coverage_report.py --dialect ivorysql_oracle \
   --queries /data/ivory-evidence \
   --manifest /tmp/grammar_coverage.json \
   --catalog-snapshot /tmp/ivory_oracle_catalog.json \

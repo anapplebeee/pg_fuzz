@@ -20,7 +20,8 @@ import re
 import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, "src")
 
 # dialect name -> (embedded array name, kwlist.h relative candidates, env override)
 DIALECTS = [
@@ -83,7 +84,7 @@ def load_source_keywords(path):
 
 
 def load_embedded_tables():
-    with open(os.path.join(ROOT, "keyword_manifest.cc"), encoding="utf-8") as fh:
+    with open(os.path.join(SRC, "keyword_manifest.cc"), encoding="utf-8") as fh:
         text = fh.read()
     tables = {}
     for name, body in MANIFEST_BLOCK.findall(text):

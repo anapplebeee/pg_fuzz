@@ -15,8 +15,8 @@
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
 | `query_depth.*`、`keyword_manifest.*` | N 层子查询深度控制；三方言内嵌关键字清单。 |
-| `coverage_report.py` | 基于真实 `queries.jsonl` 证据与实时目录快照的执行覆盖率测量（语法、函数、功能、package、类型）。 |
-| `test_*.py`、`test_*.cc` | CLI/契约、语法覆盖、深度、报告/最小化与预创建场景测试。 |
+| `tools/coverage_report.py` | 基于真实 `queries.jsonl` 证据与实时目录快照的执行覆盖率测量（语法、函数、功能、package、类型）。 |
+| `tests/test_*.py`、`tests/test_*.cc` | CLI/契约、语法覆盖、深度、报告/最小化与预创建场景测试。 |
 
 ## 命令行概要
 
@@ -105,7 +105,7 @@ Oracle 生成器按类型连续随机生成参数并按语法递归组合表达�
 `oracle_diff.py` 默认加载全部生成家族，支持在真实 Oracle 与 IvorySQL 上对比确定性只读查询以及 DDL、PL/SQL、非 SELECT 多语句（双端清理生成对象），并包含 18 条内置边界值用例；`--read-only` 保留原来的只读 SELECT/WITH 模式，`--family` 可按家族过滤：
 
 ```sh
-python3 oracle_diff.py --queries <evidence-run-dir> \
+python3 tools/oracle_diff.py --queries <evidence-run-dir> \
   --ivory-psql /path/to/psql --ivory-target "host=... port=... user=... dbname=..." \
   --oracle-cmd /path/to/sqlplus-wrapper.sh --report /tmp/oracle-diff.json
 ```
@@ -120,7 +120,7 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 
 ### 基于执行证据的覆盖率测量
 
-`--grammar-coverage` 只是**静态注册表清单**，不代表执行覆盖率。真正的执行覆盖率由 `coverage_report.py` 测量，详细设计见：[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
+`--grammar-coverage` 只是**静态注册表清单**，不代表执行覆盖率。真正的执行覆盖率由 `tools/coverage_report.py` 测量，详细设计见：[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
 
 **输入**
 
@@ -130,14 +130,14 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 
 ```sh
 # PostgreSQL：实时采集目录并生成报告
-python3 coverage_report.py --dialect pg \
+python3 tools/coverage_report.py --dialect pg \
   --queries /path/to/evidence/run-... \
   --sqlsmith ./build/sqlsmith \
   --psql psql --target "host=... port=5432 user=... dbname=..." \
   --catalog-out /tmp/pg_catalog.json --report /tmp/pg_coverage.json
 
 # IvorySQL Oracle：使用已保存的目录快照离线分析
-python3 coverage_report.py --dialect ivorysql_oracle \
+python3 tools/coverage_report.py --dialect ivorysql_oracle \
   --queries /path/to/evidence/run-... \
   --manifest /tmp/grammar_coverage.json \
   --catalog-snapshot /tmp/ivory_oracle_catalog.json \
@@ -193,12 +193,23 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、RNG/复现文件以及最小化词法与 delta-debugging；`test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`test_keyword_manifest.py`、`test_query_depth.py`、`test_native_grammar.py`、`test_oracle_diff.py` 与 `test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
+`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
 
 ## 目录结构与许可
 
-- [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)、[`oracle_official.hh`](oracle_official.hh)、[`oracle_official.cc`](oracle_official.cc)：方言生成器继承层次与生成器选择；`ivory_oracle_generator` 与 `oracle_official_generator` 分别独立实现。
-- [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)、[`oracle_official_grammar.cc`](oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。
-- [`live_pretest.*`](live_pretest.cc)、[`type_value.*`](type_value.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)、[`coverage_report.py`](coverage_report.py)、[`docs/lifecycle-design.md`](docs/lifecycle-design.md)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
+```text
+src/        生产 C++ 源代码与头文件
+tests/      C++ 单元测试与 Python CLI/契约测试
+tools/      coverage_report.py 与 oracle_diff.py
+data/       SQL 日志 schema、已知错误列表与 XML 转换数据
+docs/       设计文档、报告、跳过清单与文档资源
+ci/         三模式真库矩阵与基线回归脚本
+cmake/      CMake 查找模块
+```
+
+- [`src/dialect.hh`](src/dialect.hh)、[`src/dialect.cc`](src/dialect.cc)、[`src/ivory_oracle.hh`](src/ivory_oracle.hh)、[`src/ivory_oracle.cc`](src/ivory_oracle.cc)、[`src/oracle_official.hh`](src/oracle_official.hh)、[`src/oracle_official.cc`](src/oracle_official.cc)：方言生成器继承层次与生成器选择；`ivory_oracle_generator` 与 `oracle_official_generator` 分别独立实现。
+- [`src/grammar_ext.cc`](src/grammar_ext.cc)、[`src/oracle_grammar.cc`](src/oracle_grammar.cc)、[`src/oracle_official_grammar.cc`](src/oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。
+- [`src/live_pretest.*`](src/live_pretest.cc)、[`src/type_value.*`](src/type_value.cc)、[`src/live_verify.*`](src/live_verify.cc)、[`src/run_report.*`](src/run_report.cc)、[`src/sql_minimizer.*`](src/sql_minimizer.cc)、[`src/package_meta.*`](src/package_meta.cc)、[`src/query_depth.*`](src/query_depth.cc)、[`src/keyword_manifest.*`](src/keyword_manifest.cc)、[`tools/coverage_report.py`](tools/coverage_report.py)、[`docs/lifecycle-design.md`](docs/lifecycle-design.md)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
+- [`tests/`](tests/)、[`tools/`](tools/)、[`data/`](data/)、[`docs/`](docs/)：单元/CLI 测试、分析工具、运行数据与设计文档。
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。

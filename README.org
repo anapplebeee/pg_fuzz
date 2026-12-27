@@ -1,4 +1,4 @@
-[[logo.png]]
+[[docs/assets/logo.png]]
 * SQLsmith
 
 : <mba> "I love the smell of coredumps in the morning"
@@ -213,14 +213,14 @@ debugging with the help of SQLsmith might look like.
 ** Large-scale testing
 
 =--log-to= allows logging of hundreds of sqlsmith instances into a
-central PostgreSQL database. [[./log.sql]] contains the schema sqlsmith
+central PostgreSQL database. [[data/log.sql]] contains the schema sqlsmith
 expects and some additional views to generate reports on the logged
 contents.
 
 It also contains a trigger to filter boring/known errors based on the
 contents of the tables known and known_re.  I periodically COPY my
-filter tables for testing PostgreSQL into the files [[./known_re.txt]] and
-[[./known.txt]] to serve as a starting point.
+filter tables for testing PostgreSQL into the files [[data/known_re.txt]] and
+[[data/known.txt]] to serve as a starting point.
 
 ** Links
 
@@ -242,4 +242,4 @@ Bo Tang <tangloner@gmail.com>
 
 Sjoerd Mullender <sjoerd@acm.org>
 
-[[ast.png]]
+[[docs/assets/ast.png]]

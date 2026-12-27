@@ -38,7 +38,9 @@ struct query_record {
   std::string family;
   std::string sql;
   std::string status;      ///< ok | expected_error | environmental_error |
-                           ///< unexpected_error | timeout | skipped
+                           ///< unexpected_error | timeout | skipped |
+                           ///< parser_error (rejected locally, not executed) |
+                           ///< parser_ok (parser-only mode, not executed)
   std::string sqlstate;
   std::string message;
   long rows = -1;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(SQLsmith LANGUAGES CXX)
+project(SQLsmith LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules)
@@ -34,7 +34,11 @@ target_sources(sqlsmith PRIVATE
         src/log.cc src/dump.cc src/impedance.cc src/sqlsmith.cc src/postgres.cc
         src/dialect.cc src/dialect.hh src/meta_generator.cc src/meta_generator.hh
         src/ivory_oracle.cc src/ivory_oracle.hh
-        src/oracle_official.cc src/oracle_official.hh)
+        src/oracle_official.cc src/oracle_official.hh
+        src/parser/base_parser.cc src/parser/base_parser.hh
+        src/parser/pg_parser.cc src/parser/pg_parser.hh
+        src/parser/ivory_oracle_parser.cc src/parser/ivory_oracle_parser.hh
+        src/parser/parser_abi.h)
 
 target_include_directories(sqlsmith PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -107,6 +111,10 @@ if (MonetDB_FOUND)
 endif ()
 
 
+# Optional standalone Bison/Flex parser layer (must run before config.h is
+# configured so HAVE_PGFUZZ_PARSER is reflected in config.h).
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Parser.cmake)
+
 ## target configuration
 string(TOLOWER ${PROJECT_NAME} PACKAGE)
 set(PACKAGE_NAME ${PROJECT_NAME})
@@ -157,6 +165,17 @@ if (BUILD_TESTING)
         src/query_budget.cc src/sql_shape.cc src/family_scheduler.cc
         src/result_verify.cc src/target_rotation.cc src/keyword_manifest.cc)
     add_test(NAME generation_policy_unit COMMAND test_generation_policy)
+
+    sqlsmith_add_unit_test(test_parser_layer
+        tests/test_parser_layer.cc
+        src/parser/base_parser.cc
+        src/parser/pg_parser.cc
+        src/parser/ivory_oracle_parser.cc)
+    if (PGFUZZ_PARSER_ENABLED)
+        target_link_libraries(test_parser_layer
+            pgfuzz_pg_parser pgfuzz_ivory_oracle_parser)
+    endif ()
+    add_test(NAME parser_layer_unit COMMAND test_parser_layer)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)

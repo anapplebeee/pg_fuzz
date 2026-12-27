@@ -54,6 +54,7 @@ using boost::regex_match;
 #include "run_report.hh"
 #include "sql_minimizer.hh"
 #include "skip_filter.hh"
+#include "parser/base_parser.hh"
 
 using namespace std;
 
@@ -335,7 +336,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -399,6 +400,9 @@ int main(int argc, char *argv[])
       "    --fixture-reset-every=N replay fixture inserts every N scheduled statements (experimental; default 0)" << endl <<
       "    --concurrent-sessions=N run N additional PostgreSQL connections concurrently every K scheduled queries (default 0)" << endl <<
       "    --concurrent-every=N  concurrency probe interval in scheduled queries (default 20)" << endl <<
+      "    --parser=off|check|only validate generated SQL with the dialect's local Bison/Flex parser" << endl <<
+      "                         (check: reject invalid SQL before sending to the database;" << endl <<
+      "                          only: parser-only fast check, never send generated SQL to the database)" << endl <<
       "    --verbose            emit progress output" << endl <<
       "    --version            print version information and exit" << endl <<
       "    --help               print available command line options and exit" << endl;
@@ -435,6 +439,33 @@ int main(int argc, char *argv[])
            << "' (expected pg, ivorysql_oracle or oracle)" << endl;
       return 1;
     }
+  }
+
+  enum class parser_run_mode { off, check, only };
+  parser_run_mode parser_mode = parser_run_mode::off;
+  if (options.count("parser")) {
+    string v = options["parser"];
+    for (char &c : v)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (v.empty() || v == "1" || v == "on" || v == "true" || v == "check") {
+      parser_mode = parser_run_mode::check;
+    } else if (v == "only" || v == "local") {
+      parser_mode = parser_run_mode::only;
+    } else if (v == "0" || v == "off" || v == "false" || v == "none") {
+      parser_mode = parser_run_mode::off;
+    } else {
+      cerr << "invalid --parser value '" << options["parser"]
+           << "' (expected off, check or only)" << endl;
+      return 1;
+    }
+  }
+  const char *parser_mode_token =
+      parser_mode == parser_run_mode::only ? "only"
+      : (parser_mode == parser_run_mode::check ? "check" : "off");
+  if (parser_mode != parser_run_mode::off &&
+      (options.count("sqlite") || options.count("monetdb"))) {
+    cerr << "--parser is only supported for PostgreSQL/IvorySQL targets" << endl;
+    return 1;
   }
 
   if (options.count("subquery-depth")) {
@@ -585,21 +616,36 @@ int main(int argc, char *argv[])
   bool pre_test_enabled = false;
   bool pre_test_explicit = options.count("pre-test") != 0;
   bool dry_run = options.count("dry-run");
+  bool parser_only = parser_mode == parser_run_mode::only;
+  bool non_executing = dry_run || parser_only;
   bool target_is_pg = !options.count("sqlite") && !options.count("monetdb");
   if (pre_test_explicit) {
     string v = options["pre-test"];
     pre_test_enabled = !(v == "0" || v == "false" || v == "off");
   } else {
     // Design lifecycle: pre_test is part of every disposable live PostgreSQL
-    // / IvorySQL run; dry-run and embedded backends stay read-only.
-    pre_test_enabled = !dry_run && target_is_pg;
+    // / IvorySQL run; dry-run / parser-only and embedded backends stay read-only.
+    pre_test_enabled = !non_executing && target_is_pg;
   }
   if (pre_test_enabled && dry_run) {
     cerr << "--pre-test cannot be combined with --dry-run" << endl;
     return 1;
   }
+  if (pre_test_enabled && parser_only) {
+    cerr << "--pre-test cannot be combined with --parser=only" << endl;
+    return 1;
+  }
   if (options.count("verify") && dry_run) {
     cerr << "--verify cannot be combined with --dry-run" << endl;
+    return 1;
+  }
+  if (options.count("verify") && parser_only) {
+    cerr << "--verify cannot be combined with --parser=only" << endl;
+    return 1;
+  }
+  if (parser_only && concurrent_sessions > 0) {
+    cerr << "--parser=only cannot be combined with --concurrent-sessions"
+         << endl;
     return 1;
   }
   if (pre_test_enabled && !target_is_pg) {
@@ -726,6 +772,40 @@ int main(int argc, char *argv[])
         dialect = "oracle";
       else if (oracle_mode)
         dialect = "ivory-oracle";
+
+      std::unique_ptr<pgfuzz::base_parser> syntax_parser;
+      if (parser_mode != parser_run_mode::off) {
+        if (!schema->generator) {
+          cerr << "--parser requires a target generator (pg or ivorysql_oracle)"
+               << endl;
+          return 1;
+        }
+        pgfuzz::parser_dialect parser_dialect;
+        switch (schema->generator->kind()) {
+        case generator_kind::pg:
+          parser_dialect = pgfuzz::parser_dialect::pg;
+          break;
+        case generator_kind::ivorysql_oracle:
+          parser_dialect = pgfuzz::parser_dialect::ivorysql_oracle;
+          break;
+        case generator_kind::oracle:
+          cerr << "--parser is not available for --generator=oracle "
+                  "(supported generators: pg, ivorysql_oracle)"
+               << endl;
+          return 1;
+        }
+        syntax_parser = pgfuzz::make_parser(parser_dialect);
+        if (!syntax_parser || !syntax_parser->available()) {
+          cerr << "--parser requested but the local parser layer is not "
+                  "available in this build; configure with "
+                  "PGFUZZ_ENABLE_PARSER=ON and valid PostgreSQL/IvorySQL source "
+                  "trees"
+               << endl;
+          return 2;
+        }
+        cerr << "parser: mode=" << parser_mode_token << " dialect="
+             << syntax_parser->name() << endl;
+      }
 
       bool builtin_sweep_enabled = options.count("builtin-sweep") &&
           options["builtin-sweep"] != "0" &&
@@ -1091,29 +1171,97 @@ int main(int argc, char *argv[])
         verify_failed = !vr.ok();
       }
 
-      if (dry_run) {
+      long parser_checked = 0;
+      long parser_invalid = 0;
+      auto format_parser_error = [](const pgfuzz::parse_result &pr) {
+        ostringstream out;
+        out << "parser rejected SQL";
+        if (!pr.sqlstate.empty())
+          out << " [" << pr.sqlstate << "]";
+        if (pr.error_position > 0)
+          out << " at character " << pr.error_position;
+        if (!pr.error_message.empty())
+          out << ": " << pr.error_message;
+        return out.str();
+      };
+      auto report_parser_error = [&](const string &sql_text,
+                                     const string &sqlstate,
+                                     const string &message) {
+        cerr << "\n--- PARSER ERROR ---\n" << sql_text << "\n--- ERROR["
+             << (sqlstate.empty() ? string("42601") : sqlstate) << "]: "
+             << message << "\n";
+      };
+      // Returns true when the SQL is accepted (or parser is disabled).  When
+      // invalid, fills sqlstate/message and increments the parser counters.
+      auto validate_sql = [&](const string &sql_text, string &sqlstate,
+                              string &message) -> bool {
+        if (!syntax_parser)
+          return true;
+        ++parser_checked;
+        pgfuzz::parse_result pr = syntax_parser->parse(sql_text);
+        if (pr.valid)
+          return true;
+        ++parser_invalid;
+        sqlstate = pr.sqlstate;
+        message = format_parser_error(pr);
+        return false;
+      };
+
+      if (non_executing) {
         long queries_generated = 0;
-        while (true) {
-          shared_ptr<prod> gen = statement_factory(&scope);
+        long generation_failures = 0;
+        auto branch_start = steady_clock::now();
+        while (max_queries < 0 || queries_generated < max_queries) {
+          if (max_seconds >= 0 &&
+              duration_cast<milliseconds>(steady_clock::now() - branch_start)
+                      .count() >= max_seconds * 1000)
+            break;
+          shared_ptr<prod> gen;
+          std::mt19937_64 rng_before = smith::rng;
+          try {
+            gen = statement_factory(&scope);
+          } catch (const std::exception &e) {
+            reporter.note_generation_failure();
+            if (++generation_failures > 100) {
+              cerr << "generation failed repeatedly: " << e.what() << endl;
+              break;
+            }
+            continue;
+          }
+          generation_failures = 0;
           ostringstream sql;
           gen->out(sql);
+          string sql_text = sql.str();
           for (auto l : loggers)
             l->generated(*gen);
-          cout << sql.str() << ";" << endl;
-          queries_generated++;
+          if (dry_run)
+            cout << sql_text << ";" << endl;
+          ++queries_generated;
 
           run_report::query_record rec;
           rec.index = queries_generated;
           rec.family = last_statement_family();
-          rec.sql = sql.str();
-          rec.status = "skipped";
+          rec.sql = sql_text;
           rec.executed = false;
+          rec.status = "skipped";
           rec.result_checked = gen->result_checked();
-          reporter.query(rec);
-
-          if (max_queries >= 0 && queries_generated >= max_queries) {
-            break;
+          rec.target_ids = gen->coverage_target_ids();
+          if (syntax_parser) {
+            string parser_sqlstate, parser_message;
+            if (!validate_sql(sql_text, parser_sqlstate, parser_message)) {
+              rec.status = "parser_error";
+              rec.sqlstate = parser_sqlstate;
+              rec.message = parser_message;
+              rec.check_kind = "parser_syntax";
+              ostringstream rng_out;
+              rng_out << rng_before;
+              rec.rng_state_before = rng_out.str();
+              report_parser_error(sql_text, parser_sqlstate, parser_message);
+            } else if (parser_only) {
+              rec.status = "parser_ok";
+            }
           }
+          reporter.query(rec);
         }
       }
 
@@ -1132,7 +1280,7 @@ int main(int argc, char *argv[])
       long concurrent_probes = 0;
       long concurrent_errors = 0;
       auto loop_start = steady_clock::now();
-      if (!dry_run) {
+      if (!non_executing) {
 
       auto run_generated = [&](shared_ptr<prod> gen, bool sweep,
                                const std::mt19937_64 &rng_before) {
@@ -1145,6 +1293,30 @@ int main(int argc, char *argv[])
 
         for (auto l : loggers)
           l->generated(*gen);
+
+        string parser_sqlstate, parser_message;
+        if (!validate_sql(sql_text, parser_sqlstate, parser_message)) {
+          run_report::query_record rec;
+          rec.index = queries_generated;
+          rec.family = family;
+          rec.sql = sql_text;
+          rec.executed = false;
+          rec.status = "parser_error";
+          rec.sqlstate = parser_sqlstate;
+          rec.message = parser_message;
+          rec.result_checked = gen->result_checked();
+          rec.target_ids = gen->coverage_target_ids();
+          rec.check_kind = "parser_syntax";
+          rec.sweep = sweep;
+          ostringstream rng_out;
+          rng_out << rng_before;
+          rec.rng_state_before = rng_out.str();
+          report_parser_error(sql_text, parser_sqlstate, parser_message);
+          family_scheduler::scheduler::global().record_result(family,
+                                                              rec.status);
+          reporter.query(rec);
+          return;
+        }
 
         dut_exec_result result = ensure_dut()->execute(sql_text, autocommit);
         restore_search_path_if_needed(sql_text);
@@ -1312,6 +1484,9 @@ int main(int argc, char *argv[])
           string family;
           bool autocommit = false;
           bool restore_search_path = false;
+          bool parser_invalid = false;
+          string parser_sqlstate;
+          string parser_message;
           std::mt19937_64 rng_before = smith::rng;
         };
         vector<probe_item> items;
@@ -1330,6 +1505,9 @@ int main(int argc, char *argv[])
             item.sql = sql.str();
             item.restore_search_path =
                 statement_resets_search_path(item.sql);
+            if (!validate_sql(item.sql, item.parser_sqlstate,
+                              item.parser_message))
+              item.parser_invalid = true;
             items.push_back(item);
           } catch (const std::exception &) {
             ++concurrent_errors;
@@ -1340,7 +1518,11 @@ int main(int argc, char *argv[])
           return;
         vector<dut_exec_result> results(items.size());
         vector<thread> threads;
+        size_t parser_valid_count = 0;
         for (size_t i = 0; i < items.size(); ++i) {
+          if (items[i].parser_invalid)
+            continue;
+          ++parser_valid_count;
           threads.emplace_back([&, i]() {
             try {
               results[i] =
@@ -1358,16 +1540,32 @@ int main(int argc, char *argv[])
         for (auto &t : threads)
           t.join();
         ++concurrent_probes;
-        ++concurrent_sessions_run;
-        for (size_t i = 1; i < items.size(); ++i)
-          ++concurrent_sessions_run;
+        concurrent_sessions_run += static_cast<long>(parser_valid_count);
         for (size_t i = 0; i < items.size(); ++i) {
           ++queries_generated;
-          restore_search_path_if_needed(items[i].sql);
           run_report::query_record rec;
           rec.index = queries_generated;
           rec.family = items[i].family;
           rec.sql = items[i].sql;
+          rec.result_checked = items[i].gen->result_checked();
+          rec.target_ids = items[i].gen->coverage_target_ids();
+          if (items[i].parser_invalid) {
+            rec.executed = false;
+            rec.status = "parser_error";
+            rec.sqlstate = items[i].parser_sqlstate;
+            rec.message = items[i].parser_message;
+            rec.check_kind = "parser_syntax";
+            ostringstream rng_out;
+            rng_out << items[i].rng_before;
+            rec.rng_state_before = rng_out.str();
+            report_parser_error(items[i].sql, items[i].parser_sqlstate,
+                                items[i].parser_message);
+            family_scheduler::scheduler::global().record_result(
+                items[i].family, rec.status);
+            reporter.query(rec);
+            continue;
+          }
+          restore_search_path_if_needed(items[i].sql);
           rec.executed = true;
           rec.rows = results[i].rows;
           rec.elapsed_ms = results[i].elapsed_ms;
@@ -1375,8 +1573,6 @@ int main(int argc, char *argv[])
           rec.message = results[i].message;
           rec.result_digest = results[i].digest;
           rec.result_preview = results[i].first_row;
-          rec.result_checked = items[i].gen->result_checked();
-          rec.target_ids = items[i].gen->coverage_target_ids();
           rec.check_kind = "concurrent_session";
           if (results[i].ok) {
             bool self_ok = !rec.result_checked ||
@@ -1592,6 +1788,19 @@ int main(int argc, char *argv[])
           pre_test_enabled ? &pretest_result : nullptr, pre_test_enabled,
           pre_test_fixture_sql_path);
       extra += ",\n" + post_test_json;
+      {
+        ostringstream st;
+        st << "{\"mode\": \"" << parser_mode_token << "\", \"dialect\": \""
+           << (syntax_parser ? syntax_parser->name() : "none")
+           << "\", \"available\": "
+           << (syntax_parser && syntax_parser->available() ? "true" : "false")
+           << ", \"checked\": " << parser_checked
+           << ", \"invalid\": " << parser_invalid << "}";
+        extra += ",\n\"parser\": " + st.str();
+        if (parser_mode != parser_run_mode::off)
+          cerr << "parser: checked=" << parser_checked
+               << " invalid=" << parser_invalid << endl;
+      }
       extra += ",\n\"query_budget\": {" + query_budget::stats_json() + "}";
       extra += ",\n\"family_scheduler\": {" +
                family_scheduler::scheduler::global().stats_json() + "}";

@@ -11,6 +11,7 @@
 | `sqlsmith` (native C++) | Dialect-aware random SQL generator, live lifecycle (`pre_test → doing_test → post_test`), result verification, report/evidence writer and SQL minimizer. |
 | `grammar_ext.*`, `oracle_grammar.cc`, `oracle_official_grammar.cc` | Unified statement-family registry and metadata, IvorySQL-specific and shared Oracle families, and Oracle-official-only syntax families. |
 | `meta_generator.*`, `dialect.*`, `ivory_oracle.*`, `oracle_official.*` | Layered generator policy: `meta_generator` is the dialect-neutral base (`ivory_oracle_generator → pg_generator → meta_generator`, `oracle_official_generator → meta_generator`). Three explicit generator ids: `pg` (`pg_generator`), `ivorysql_oracle` (`ivory_oracle_generator`), `oracle` (`oracle_official_generator`, official-syntax families only, no base PG families). DDL CREATE statements in `test_doing` create disposable target tables/columns with randomized names instead of selecting them from catalog base tables. |
+| `parser/*` | Optional local SQL syntax-validation layer: `base_parser` abstract interface, `pg_parser` built from PostgreSQL `gram.y/scan.l`, and `ivory_oracle_parser` built from IvorySQL `oracle_parser/ora_gram.y/ora_scan.l`. Two isolated Bison/Flex shared libraries expose a narrow C ABI and run without a database backend. |
 | `live_pretest.*`, `type_value.*`, `package_meta.*`, `postgres.*` | Seeded `pre_test` fixtures in an isolated schema (contract objects, TPC-C style tables and catalog-driven random CREATE/INSERT tables), type-domain literal generation, package source (`pg_package.pkgsrc`) member parsing, and lazy reloading of new tables/routines/types/packages into the generator catalog. |
 | `live_verify.*` | Independent libpq connection checking generated-family semantics against values computed in C++. |
 | `run_report.*`, `sql_minimizer.*` | JSON reports/evidence, error classification/fingerprint deduplication, connection-string redaction, delta-debugging SQL minimization. |
@@ -54,6 +55,45 @@ Core options:
 - `--concurrent-sessions=N` (default `0`, max 32) and `--concurrent-every=K` (default 20): every K scheduled queries execute random statements on N extra connections in parallel threads; probes use their own rollback transactions and restore the session `search_path`.
 - `--target-rotate=0|1` (default `1`): rotate targetable builtin catalog functions/package members by least-use count so long runs do not get stuck on a small hot subset (currently wired to the Oracle-compatible builtin target picker; PG catalog generation reports `targets_registered=0`).
 - `--builtin-sweep`: before random fuzzing, execute every targetable builtin target once (bounded by `--max-seconds`; Oracle-compatible modes only, PG sweep is not yet implemented).
+- `--parser=off|check|only` (default `off`): enable the local Bison/Flex syntax parser for the selected generator (`pg` → PostgreSQL parser; `ivorysql_oracle` → IvorySQL Oracle parser). `check` validates each generated statement locally before sending it to the database; invalid SQL is recorded as `parser_error` and never executed. `only` is a parser-only fast check that generates and validates SQL without opening a DUT, `pre_test`/`--verify`, concurrent probes, or executing generated SQL (it still uses `--target` read-only to load catalog metadata). Parser errors are emitted with SQLSTATE/position/message, stored in `queries.jsonl`/`errors.jsonl`/repro files, counted as unexpected (so `--fail-on-unexpected` fails), and summarized under `parser` in `summary.json`. `--parser` is not available for `--generator=oracle` or embedded SQLite/MonetDB backends.
+
+### Local SQL parser layer (Bison/Flex)
+
+`src/parser/` provides a standalone syntax-validation layer used to test and optimize generators without a server round-trip:
+
+- `base_parser` (`src/parser/base_parser.hh/.cc`) is the abstract base; `make_parser()` returns `pg_parser` or `ivory_oracle_parser`.
+- `pg_parser` builds from PostgreSQL's own `src/backend/parser/{gram.y,scan.l,parser.c,scansup.c}` and `src/common/{keywords.c,kwlist_d.h,kwlookup.c}` plus node helpers (`makefuncs.c`, `list.c`, `value.c`).
+- `ivory_oracle_parser` builds from IvorySQL's own Oracle-compatible parser `src/backend/oracle_parser/{ora_gram.y,ora_scan.l,liboracle_parser.c,ora_keywords.c,ora_kwlist_d.h,ora_gramparse.h}` (not the PostgreSQL parser and not IvorySQL's PG-mode `parser/gram.y`).
+- `src/parser/runtime/parser_runtime.c` supplies only the minimal backend runtime services the grammars need (arena allocation, `ereport()`/`setjmp` error capture, scanner/node helpers, `snprintf` port shims). It never connects to a database.
+- Both parsers compile to separate shared libraries (`libpgfuzz_pg_parser` and `libpgfuzz_ivory_oracle_parser`) with hidden internal symbols, `-Wl,-Bsymbolic` isolation, and one exported C entry point (`src/parser/parser_abi.h`), so the two dialect grammars can coexist in one process. Each wrapper serializes calls to its dialect runtime with a mutex.
+
+Build configuration (`cmake/Parser.cmake`):
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON \
+  -DPGFUZZ_ENABLE_PARSER=ON \
+  -DPGFUZZ_PG_SOURCE_DIR=/path/to/postgresql-16.4 \
+  -DPGFUZZ_IVORYSQL_SOURCE_DIR=/path/to/ivorysql6-src
+cmake --build build -j4
+```
+
+Both source trees must already be configured/built enough to contain generated headers (`src/include/pg_config.h`, `src/common/kwlist_d.h`, and IvorySQL's `src/backend/oracle_parser/ora_kwlist_d.h`). `bison` and `flex` are required. If either source tree or the tools are missing, CMake prints a status message and builds without the parser layer (`HAVE_PGFUZZ_PARSER` remains undefined; `--parser=only|check` exits with a clear error). The parser layer is disabled on Windows builds, while the normal generator/build continues to work.
+
+Examples:
+
+```sh
+# Parser-only fast validation: generated SQL is never sent to the database.
+./build/sqlsmith \
+  --target="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
+  --parser=only --max-queries=3000 --seed=21 --report=/tmp/parser-only.json
+
+# Gate live fuzzing: reject syntactically invalid SQL before execution.
+./build/sqlsmith \
+  --target="host=/tmp/sock_ivora port=55435 user=rjdb dbname=pg_fuzz_test" \
+  --parser=check --evidence-dir=live-evidence/parser-check
+```
+
+Parser-only mode records valid statements as `parser_ok` and rejected statements as `parser_error` with `executed=false`; `check` mode runs the normal live lifecycle and records the same rejection status before the DUT call. Invalid SQL is printed to stderr with `--- PARSER ERROR ---`, SQLSTATE, character position and parser message. `parser` in `summary.json` reports `mode`, `dialect`, `available`, `checked`, and `invalid`. Syntax validation is intentionally shallow (grammar/scanner only, no semantic/catalog analysis); parser-only still needs `--target` for read-only schema metadata used by the generator.
 
 ### Lifecycle and fixture scenarios
 
@@ -104,6 +144,8 @@ The three generators are kept separate:
 - `oracle` emits the complete official-syntax family table (shared + official-only); `--skip-ivory-unsupported` filters it down to the 35 shared families IvorySQL also supports for differential runs against both databases.
 
 The shared Oracle families cover package spec/body (including overloads, package variables, initialization blocks, package-level records and member procedures), `ALTER PACKAGE`, object type body, package calls, anonymous blocks/PL/iSQL control flow/cursors/exceptions/records/`%TYPE`/`%ROWTYPE`, standalone functions/procedures, `(+)` outer joins, a safe-API matrix for all 12 built-in packages (`DBMS_LOCK`, `DBMS_OUTPUT`, `DBMS_RANDOM`, `DBMS_SCHEDULER`, `DBMS_SESSION`, `DBMS_TRANSACTION`, `DBMS_UTILITY`, `UTL_ENCODE`, `UTL_FILE`, `UTL_MATCH`, `UTL_RAW`, `UTL_URL`), Oracle built-in function/type matrices, and high-risk path families. `package_meta` parses `pg_catalog.pg_package.pkgsrc` declarations so loaded packages remain callable. Explicit `--generator=oracle` (and `ivorysql_oracle`, which no longer hides unsupported families) makes unsupported syntax visible as classified errors/evidence when run against IvorySQL without the skip flag.
+
+IvorySQL's `ora_gram.y` accepts `ALTER PACKAGE ... EDITIONABLE|NONEDITIONABLE` but rejects `ALTER PACKAGE ... COMPILE [BODY|SPECIFICATION]` with `42601`, unlike real Oracle. The shared `oracle_alter_package` generator therefore keeps the compile variants only for the official Oracle generator; `ivorysql_oracle` (and `oracle --skip-ivory-unsupported`) emit only the editionable/noneditionable forms. This syntax issue was found by running the local parser-only check over generated SQL and is covered by `tests/test_parser_layer.cc`.
 
 Edge inputs and structural diversity are built into the Oracle generators. Values and expressions are composed recursively with SQLsmith-style randomness instead of fixed templates or fixed parameter pools: numeric/string/date/timestamp/RAW parameters are generated randomly by type with boundary, failure and combination coverage (zero, signed values, int32/int64 boundaries, high precision and scientific notation; empty/space/quotes/`%_`/Chinese/emoji/long strings; years 0001 through 9999 and leap days). `oracle_select` and `oracle_vary_select` vary `from dual` queries into derived tables, CTEs, `ROWNUM` filters and `UNION ALL`; `oracle_datatype_declarations` isolates numeric, datetime/interval, character, RAW/LOB, XMLTYPE, BOOLEAN, ROWID/UROWID, PLS_INTEGER/SIMPLE_INTEGER and NVARCHAR2 cases into independent random scenarios so one unsupported type cannot mask the others. `oracle_structured_query` composes 1–10 random CTE rows with 2–6 random steps covering predicates, `IN`/`EXISTS`/correlated subqueries, `DISTINCT`, ordering/`FETCH`/`OFFSET`/`ROWNUM`/`FETCH WITH TIES`, `DENSE_RANK`/`RANK`/`ROW_NUMBER` and partitioned window aggregates, `ROWS BETWEEN` window frames, `JOIN`/`LEFT JOIN` semi and anti joins, `GROUP BY`/`HAVING` aggregation, set operations, `LIKE`/`BETWEEN` predicates and nested derived tables. Semantic checking now relies on catalog-target result families and the generic repeatability checker described above; the six fixed-expectation legacy self-check families are retired to `--legacy-self-check` opt-in mode to remove fixed SQL skeletons and increase random shape coverage.
 
@@ -187,7 +229,10 @@ A companion PostgreSQL 16 run (`--generator=pg --max-queries=3000 --seed=5555 --
 ## CI matrix, tests and baseline comparison
 
 ```sh
-cmake -S . -B build -DBUILD_TESTING=ON ... && cmake --build build -j4
+cmake -S . -B build -DBUILD_TESTING=ON \
+  -DPGFUZZ_ENABLE_PARSER=ON \
+  -DPGFUZZ_PG_SOURCE_DIR=/path/to/postgresql-16.4 \
+  -DPGFUZZ_IVORYSQL_SOURCE_DIR=/path/to/ivorysql6-src && cmake --build build -j4
 (cd build && ctest --output-on-failure)     # pure unit + CLI/contract tests
 
 PG_TARGET="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
@@ -198,7 +243,7 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`tests/test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `tests/test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting, RNG/repro evidence and minimizer tokenization/delta debugging. `tests/test_live_pretest.cc` covers package parsing, type normalization/value domains, deterministic fixture plans including TPC-C/random tables, schema override and CLI detection. `tests/test_keyword_manifest.py`, `tests/test_query_depth.py`, `tests/test_native_grammar.py`, `tests/test_oracle_diff.py` and `tests/test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics.
+`tests/test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `tests/test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting, parser-error classification/reporting, RNG/repro evidence and minimizer tokenization/delta debugging. `tests/test_parser_layer.cc` covers the abstract `base_parser` factory and both Bison/Flex dialect parsers (valid/invalid SQL, SQLSTATE/position/message, PG vs IvorySQL Oracle grammar differences, and the no-parser build fallback). `tests/test_live_pretest.cc` covers package parsing, type normalization/value domains, deterministic fixture plans including TPC-C/random tables, schema override and CLI detection. `tests/test_keyword_manifest.py`, `tests/test_query_depth.py`, `tests/test_native_grammar.py`, `tests/test_oracle_diff.py` and `tests/test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics.
 
 ## Project layout and license
 
@@ -209,8 +254,11 @@ tools/      coverage_report.py and oracle_diff.py
 data/       SQL log schema, known-error lists and XML transform data
 docs/       design documents, reports, skip lists and documentation assets
 ci/         live three-mode matrix and baseline comparison
-cmake/      CMake find modules
+cmake/      CMake find modules and Parser.cmake (Bison/Flex parser layer build)
+src/parser/ base_parser + pg_parser + ivory_oracle_parser + standalone runtime shim
 ```
+
+- [`src/parser/base_parser.hh`](src/parser/base_parser.hh), [`src/parser/pg_parser.hh`](src/parser/pg_parser.hh), [`src/parser/ivory_oracle_parser.hh`](src/parser/ivory_oracle_parser.hh), [`src/parser/runtime/parser_runtime.c`](src/parser/runtime/parser_runtime.c), [`src/parser/parser_abi.h`](src/parser/parser_abi.h): standalone Bison/Flex syntax parser layer and C ABI.
 
 - [`src/dialect.hh`](src/dialect.hh), [`src/dialect.cc`](src/dialect.cc), [`src/ivory_oracle.hh`](src/ivory_oracle.hh), [`src/ivory_oracle.cc`](src/ivory_oracle.cc), [`src/oracle_official.hh`](src/oracle_official.hh), [`src/oracle_official.cc`](src/oracle_official.cc): dialect generator hierarchy and generator selection; `ivory_oracle_generator` and `oracle_official_generator` are implemented independently.
 - [`src/grammar_ext.cc`](src/grammar_ext.cc), [`src/oracle_grammar.cc`](src/oracle_grammar.cc), [`src/oracle_official_grammar.cc`](src/oracle_official_grammar.cc): statement-family implementations, shared Oracle families and Oracle-official-only families.

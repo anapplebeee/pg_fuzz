@@ -48,7 +48,8 @@ class StaticChecks(unittest.TestCase):
                      "--max-family-shape=N", "--weight-cap=N",
                      "--result-check=MODE", "--metadata-refresh-every=N",
                      "--fixture-reset-every=N", "--target-rotate=0|1",
-                     "--concurrent-sessions=N", "--concurrent-every=N"):
+                     "--concurrent-sessions=N", "--concurrent-every=N",
+                     "--parser=off|check|only"):
             self.assertIn(flag, help_text, flag)
         self.assertNotIn("--offline-select", help_text)
 
@@ -101,6 +102,11 @@ class StaticChecks(unittest.TestCase):
         self.assertEqual(run("--statement-timeout-ms=0").returncode, 1)
         self.assertEqual(run("--generator=bogus").returncode, 1)
         self.assertEqual(run("--skip-ivory-unsupported").returncode, 1)
+        self.assertEqual(run("--parser=bogus").returncode, 1)
+        self.assertEqual(run("--parser=only", "--pre-test").returncode, 1)
+        self.assertEqual(run("--parser=only", "--verify").returncode, 1)
+        self.assertEqual(run("--parser=only",
+                             "--concurrent-sessions=1").returncode, 1)
         for bad in (
             "--result-check=bogus",
             "--max-sql-bytes=-1",

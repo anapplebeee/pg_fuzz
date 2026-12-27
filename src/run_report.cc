@@ -366,24 +366,30 @@ void reporter::query(const query_record &record)
     queries_out_ << "}\n";
     queries_out_.flush();
   }
-  if (!record.executed) {
+  const bool parser_error = record.status == "parser_error";
+  if (!record.executed && !parser_error) {
     ++skipped_;
     ++fc.skipped;
     return;
   }
-  ++executed_;
-  if (record.rows >= 0) {
-    total_rows_ += record.rows;
-    ++rows_known_;
-  }
-  total_elapsed_ms_ += record.elapsed_ms;
-  sql_seen_[record.sql] = true;
+  if (record.executed) {
+    ++executed_;
+    if (record.rows >= 0) {
+      total_rows_ += record.rows;
+      ++rows_known_;
+    }
+    total_elapsed_ms_ += record.elapsed_ms;
+    sql_seen_[record.sql] = true;
 
-  if (record.result_checked) {
-    ++result_checked_;
-    ++fc.result_checked;
+    if (record.result_checked) {
+      ++result_checked_;
+      ++fc.result_checked;
+    }
   }
-  if (record.status == "ok") {
+  if (parser_error) {
+    ++unexpected_errors_;
+    ++fc.unexpected_errors;
+  } else if (record.status == "ok") {
     ++ok_;
     ++fc.ok;
   } else if (record.status == "expected_error") {
@@ -415,11 +421,12 @@ void reporter::query(const query_record &record)
       g.fingerprint = fp;
       g.sqlstate = record.sqlstate;
       g.normalized_message = normalize_message(record.message);
-      g.classification = record.status == "timeout" ? "timeout"
+      g.classification = record.status == "parser_error" ? "parser_error"
+          : (record.status == "timeout" ? "timeout"
           : (record.status == "result_mismatch" ? "result_mismatch"
           : (record.status == "unexpected_error" ? "unexpected"
              : (record.status == "environmental_error" ? "environmental"
-                : "expected")));
+                : "expected"))));
       g.example_family = record.family;
       g.example_sql = record.sql;
       g.example_elapsed_ms = record.elapsed_ms;

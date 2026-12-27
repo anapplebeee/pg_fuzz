@@ -11,6 +11,7 @@
 | `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
 | `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族，以及 Oracle 官方语法专属家族。 |
 | `meta_generator.*`、`dialect.*`、`ivory_oracle.*`、`oracle_official.*` | 分层生成器策略：`meta_generator` 是方言无关基类（`ivory_oracle_generator → pg_generator → meta_generator`，`oracle_official_generator → meta_generator`）。三个显式生成器：`pg`（`pg_generator`）、`ivorysql_oracle`（`ivory_oracle_generator`）、`oracle`（`oracle_official_generator`，仅官方语法家族，不含 PG 基础家族）。`test_doing` 的 DDL CREATE 语句使用随机生成的临时目标表/列，不再从系统表基表中选取。 |
+| `parser/*` | 可选的本地 SQL 语法校验层：抽象基类 `base_parser`、基于 PostgreSQL `gram.y/scan.l` 的 `pg_parser`、基于 IvorySQL `oracle_parser/ora_gram.y/ora_scan.l` 的 `ivory_oracle_parser`。两个独立的 Bison/Flex 共享库通过窄 C ABI 暴露单一入口，不连接数据库即可运行。 |
 | `live_pretest.*`、`type_value.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 夹具（契约对象、TPC-C 风格表、目录驱动的随机 CREATE/INSERT 表）、按类型值域生成随机字面量、`pg_package.pkgsrc` 成员解析，以及将新表/类型/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
@@ -51,6 +52,45 @@
 - `--concurrent-sessions=N`（默认 0，最多 32）与 `--concurrent-every=K`（默认 20）：每 K 条调度查询在 N 个额外连接上并行执行随机回滚语句；探针统计在 `adaptive_runtime` 中。
 - `--target-rotate=0|1`（默认 1）：按最少使用轮转 Oracle 兼容模式下的 builtin 目录目标（PG 路径尚未接入，`targets_registered=0`）。
 - `--builtin-sweep`：随机阶段前对每个可目标化 builtin 函数/package 成员执行一次（受 `--max-seconds` 限制，仅 Oracle 兼容模式；PG sweep 尚未实现）。
+- `--parser=off|check|only`（默认 `off`）：启用对应生成器的本地 Bison/Flex 语法解析器（`pg` 用 PostgreSQL 解析器，`ivorysql_oracle` 用 IvorySQL Oracle 解析器）。`check` 在发送数据库前本地校验每条生成 SQL，非法 SQL 记为 `parser_error` 且不执行；`only` 为纯本地快速校验模式，不创建 DUT、不运行 `pre_test`/`--verify`/并发探针、不向数据库发送待测 SQL（仍需 `--target` 只读加载目录元数据）。非法 SQL 会输出 `--- PARSER ERROR ---`（含 SQLSTATE/位置/消息），写入 `queries.jsonl`/`errors.jsonl`/repro 文件并按 unexpected 统计（`--fail-on-unexpected` 非零退出），`summary.json` 的 `parser` 字段汇总 `mode/dialect/available/checked/invalid`。`--generator=oracle` 与 SQLite/MonetDB 后端不支持 `--parser`。
+
+### 本地 SQL 语法解析层（Bison/Flex）
+
+`src/parser/` 提供独立于数据库连接的语法校验层，用于测试和优化生成器：
+
+- `base_parser`（`src/parser/base_parser.hh/.cc`）为抽象基类，`make_parser()` 返回 `pg_parser` 或 `ivory_oracle_parser`。
+- `pg_parser` 使用 PostgreSQL 自身 `src/backend/parser/{gram.y,scan.l,parser.c,scansup.c}`、`src/common/{keywords.c,kwlist_d.h,kwlookup.c}` 与节点辅助源码（`makefuncs.c`/`list.c`/`value.c`）构建。
+- `ivory_oracle_parser` 使用 IvorySQL 自身 Oracle 兼容解析器 `src/backend/oracle_parser/{ora_gram.y,ora_scan.l,liboracle_parser.c,ora_keywords.c,ora_kwlist_d.h,ora_gramparse.h}` 构建（不使用 PostgreSQL 解析器，也不使用 IvorySQL PG 模式的 `parser/gram.y`）。
+- `src/parser/runtime/parser_runtime.c` 仅提供语法/词法解析所需的最小后端运行期服务（arena 分配、`ereport()`/`setjmp` 错误捕获、scanner/node 辅助、`snprintf` 端口兼容包装），不连接数据库。
+- 两个解析器分别编译为独立共享库（`libpgfuzz_pg_parser` 与 `libpgfuzz_ivory_oracle_parser`），内部符号隐藏并使用 `-Wl,-Bsymbolic` 隔离，仅导出单一 C 入口（`src/parser/parser_abi.h`），因此两种方言解析器可在同一进程内共存；C++ 包装层用互斥锁串行化各自运行期调用。
+
+构建配置（`cmake/Parser.cmake`）：
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON \
+  -DPGFUZZ_ENABLE_PARSER=ON \
+  -DPGFUZZ_PG_SOURCE_DIR=/path/to/postgresql-16.4 \
+  -DPGFUZZ_IVORYSQL_SOURCE_DIR=/path/to/ivorysql6-src
+cmake --build build -j4
+```
+
+源码树需已配置/构建到包含生成头文件的阶段（`src/include/pg_config.h`、`src/common/kwlist_d.h` 以及 IvorySQL 的 `src/backend/oracle_parser/ora_kwlist_d.h`），并安装 `bison`/`flex`。缺少任一源码树或工具时 CMake 打印状态并禁用解析层（不定义 `HAVE_PGFUZZ_PARSER`，`--parser=only|check` 会给出明确错误）；Windows 构建会禁用解析层，但不影响普通生成器构建。
+
+示例：
+
+```sh
+# 纯本地快速校验：生成的 SQL 不会发送到数据库执行
+./build/sqlsmith \
+  --target="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
+  --parser=only --max-queries=3000 --seed=21 --report=/tmp/parser-only.json
+
+# 真库运行前拦截非法 SQL
+./build/sqlsmith \
+  --target="host=/tmp/sock_ivora port=55435 user=rjdb dbname=pg_fuzz_test" \
+  --parser=check --evidence-dir=live-evidence/parser-check
+```
+
+`only` 模式将合法语句记为 `parser_ok`、非法语句记为 `parser_error`（`executed=false`）；`check` 模式走正常真库生命周期，只在 DUT 调用前拦截非法语句。语法校验只覆盖语法/词法层，不做语义或目录校验；`only` 仍需 `--target` 只读加载生成器使用的 schema 元数据。
 
 ### 生命周期与场景
 
@@ -99,6 +139,8 @@ IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.por
 - `oracle`：生成完整官方语法家族表（共享 + 官方专属）；配合 `--skip-ivory-unsupported` 时过滤到 IvorySQL 同样支持的 35 个共享家族，用于 IvorySQL 与真实 Oracle 行为差分。
 
 共享 Oracle 家族覆盖 package 规范/包体（含重载、包变量、初始化块、包内 RECORD、成员过程）、`ALTER PACKAGE`、对象类型体、package 调用、匿名块/PL/iSQL 控制流/游标/异常/记录/`%TYPE`/`%ROWTYPE`、独立函数与过程、`(+)` 外连接、12 个内置 package 的安全 API 矩阵（`DBMS_LOCK`、`DBMS_OUTPUT`、`DBMS_RANDOM`、`DBMS_SCHEDULER`、`DBMS_SESSION`、`DBMS_TRANSACTION`、`DBMS_UTILITY`、`UTL_ENCODE`、`UTL_FILE`、`UTL_MATCH`、`UTL_RAW`、`UTL_URL`）、Oracle 内置函数/类型矩阵以及高风险路径家族。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的声明，使已加载 package 可被调用。显式使用 `--generator=oracle` 且不加跳过参数在 IvorySQL 上运行时，不支持的语法会以分类错误/证据形式暴露。
+
+IvorySQL 的 `ora_gram.y` 接受 `ALTER PACKAGE ... EDITIONABLE|NONEDITIONABLE`，但会以 `42601` 拒绝 `ALTER PACKAGE ... COMPILE [BODY|SPECIFICATION]`（与真实 Oracle 不同）。共享的 `oracle_alter_package` 生成器因此仅对官方 Oracle 生成器保留 compile 变体；`ivorysql_oracle`（以及 `oracle --skip-ivory-unsupported`）只生成 editionable/noneditionable 形式。该语法问题由本地 parser-only 校验发现，并由 `tests/test_parser_layer.cc` 覆盖。
 
 Oracle 生成器按类型连续随机生成参数并按语法递归组合表达式/查询/结构，而非固定模板或固定范围：数值/字符串/日期/时间戳/RAW 参数按类型随机取值并覆盖边界值、失败输入和组合场景（0、正负值、int32/int64 边界、高精度/科学计数法、空串/空格/引号/`%_`/中文/emoji/长串、0001–9999 年及闰日等）。`oracle_select` 与 `oracle_vary_select` 将 `from dual` 查询变化为派生表、CTE、`ROWNUM` 过滤和 `UNION ALL`；`oracle_datatype_declarations` 将数值、日期时间/间隔、字符、RAW/LOB、XMLTYPE、BOOLEAN、ROWID/UROWID、PLS_INTEGER/SIMPLE_INTEGER、NVARCHAR2 拆分为独立随机场景，避免单个不支持类型遮蔽其它类型路径。`oracle_structured_query` 将 1–10 行随机 CTE 行集与 2–6 层随机步骤组合，覆盖谓词、`IN`/`EXISTS`/相关子查询、`DISTINCT`、排序/`FETCH`/`OFFSET`/`ROWNUM`/`FETCH WITH TIES`、`DENSE_RANK`/`RANK`/`ROW_NUMBER` 及分区窗口聚合、窗口帧 `ROWS BETWEEN`、`JOIN`/`LEFT JOIN` 半连接与反连接、`GROUP BY`/`HAVING` 聚合、集合操作、`LIKE`/`BETWEEN` 及嵌套派生表。语义校验现在依赖目录目标结果家族与通用重复执行校验；6 个旧版固定期望值自校验家族默认关闭，通过 `--legacy-self-check` 显式启用。
 
@@ -182,7 +224,10 @@ python3 tools/coverage_report.py --dialect ivorysql_oracle \
 ## CI 矩阵、测试与基线对比
 
 ```sh
-cmake -S . -B build -DBUILD_TESTING=ON ... && cmake --build build -j4
+cmake -S . -B build -DBUILD_TESTING=ON \
+  -DPGFUZZ_ENABLE_PARSER=ON \
+  -DPGFUZZ_PG_SOURCE_DIR=/path/to/postgresql-16.4 \
+  -DPGFUZZ_IVORYSQL_SOURCE_DIR=/path/to/ivorysql6-src && cmake --build build -j4
 (cd build && ctest --output-on-failure)     # 纯单测 + CLI/契约测试
 
 PG_TARGET="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
@@ -193,7 +238,7 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
+`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、parser_error 统计与报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_parser_layer.cc` 覆盖 `base_parser` 工厂与两个 Bison/Flex 方言解析器（合法/非法 SQL、SQLSTATE/位置/消息、PG 与 IvorySQL Oracle 语法差异、无解析层构建回退）；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
 
 ## 目录结构与许可
 
@@ -204,8 +249,11 @@ tools/      coverage_report.py 与 oracle_diff.py
 data/       SQL 日志 schema、已知错误列表与 XML 转换数据
 docs/       设计文档、报告、跳过清单与文档资源
 ci/         三模式真库矩阵与基线回归脚本
-cmake/      CMake 查找模块
+cmake/      CMake 查找模块与 Parser.cmake（Bison/Flex 解析层构建）
+src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 ```
+
+- [`src/parser/base_parser.hh`](src/parser/base_parser.hh)、[`src/parser/pg_parser.hh`](src/parser/pg_parser.hh)、[`src/parser/ivory_oracle_parser.hh`](src/parser/ivory_oracle_parser.hh)、[`src/parser/runtime/parser_runtime.c`](src/parser/runtime/parser_runtime.c)、[`src/parser/parser_abi.h`](src/parser/parser_abi.h)：独立 Bison/Flex 语法解析层与 C ABI。
 
 - [`src/dialect.hh`](src/dialect.hh)、[`src/dialect.cc`](src/dialect.cc)、[`src/ivory_oracle.hh`](src/ivory_oracle.hh)、[`src/ivory_oracle.cc`](src/ivory_oracle.cc)、[`src/oracle_official.hh`](src/oracle_official.hh)、[`src/oracle_official.cc`](src/oracle_official.cc)：方言生成器继承层次与生成器选择；`ivory_oracle_generator` 与 `oracle_official_generator` 分别独立实现。
 - [`src/grammar_ext.cc`](src/grammar_ext.cc)、[`src/oracle_grammar.cc`](src/oracle_grammar.cc)、[`src/oracle_official_grammar.cc`](src/oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。

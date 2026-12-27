@@ -954,12 +954,17 @@ struct alter_package_stmt : prod {
     string name = gt::identifier("sqlsmith_pkg_alt");
     long long k = oracle_int64_range(-1000000000LL, 1000000000LL);
     vector<gt::node_ptr> alter_choices = {
-      gt::text("compile"),
-      gt::text("compile body"),
-      gt::text("compile specification"),
       gt::text("noneditionable"),
       gt::text("editionable"),
     };
+    // IvorySQL's ora_gram.y accepts editionable/noneditionable but rejects
+    // ALTER PACKAGE ... COMPILE forms (42601), even though real Oracle accepts
+    // them.  Keep compile variants in the official Oracle generator only.
+    if (!oracle_live_catalog_active(s)) {
+      alter_choices.push_back(gt::text("compile"));
+      alter_choices.push_back(gt::text("compile body"));
+      alter_choices.push_back(gt::text("compile specification"));
+    }
     vector<gt::node_ptr> parts = {
       gt::text("create or replace package "), gt::text(name),
       gt::text(" as function f return number; end;"),

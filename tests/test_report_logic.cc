@@ -199,18 +199,30 @@ try {
   mismatch.message = "self-check expected one row with value 1, got rows=1 first_row=[0]";
   mismatch.rng_state_before = "state-mismatch";
   rep.query(mismatch);
+  query_record parser_error;
+  parser_error.index = 8;
+  parser_error.family = "oracle_alter_package";
+  parser_error.sql = "alter package p compile;";
+  parser_error.status = "parser_error";
+  parser_error.executed = false;
+  parser_error.sqlstate = "42601";
+  parser_error.message = "parser rejected SQL [42601] at character 17: syntax error";
+  parser_error.rng_state_before = "state-parser";
+  rep.query(parser_error);
   rep.verify_case("expr_arithmetic", true, "passed");
   rep.verify_case("subquery_depth", false, "mismatch");
   std::string summary = rep.finish("\"post_test\": {\"cleanup_ok\": true}");
-  require(rep.generated() == 7, "reporter generated count");
+  require(rep.generated() == 8, "reporter generated count");
   require(rep.count("ok") == 2, "reporter ok count");
-  require(rep.unexpected() == 3, "reporter unexpected count");
-  require(rep.unique_errors() == 3, "reporter unique error dedup");
+  require(rep.unexpected() == 4, "reporter unexpected count");
+  require(rep.unique_errors() == 4, "reporter unique error dedup");
   require(rep.result_checked() == 2, "reporter result checked count");
   require(rep.result_mismatches() == 1, "reporter result mismatch count");
   require(rep.exit_code() == 1, "fail-on-unexpected exit code");
-  require(contains(summary, "\"unexpected_errors\": 3"), "summary unexpected");
-  require(contains(summary, "\"unique_errors\": 3"), "summary unique errors");
+  require(contains(summary, "\"unexpected_errors\": 4"), "summary unexpected");
+  require(contains(summary, "\"unique_errors\": 4"), "summary unique errors");
+  require(contains(summary, "\"classification\": \"parser_error\""),
+          "parser error classification");
   require(contains(summary, "\"result_checked\": 2"), "summary result checked");
   require(contains(summary, "\"result_mismatches\": 1"), "summary result mismatches");
   require(contains(summary, "\"classification\": \"result_mismatch\""),
@@ -231,7 +243,7 @@ try {
   for (char c : qlines)
     if (c == '\n')
       ++newlines;
-  require(newlines == 7, "queries.jsonl has one line per record including skipped");
+  require(newlines == 8, "queries.jsonl has one line per record including skipped");
   require(contains(qlines, "\"executed\": false"),
           "skipped record retained in queries.jsonl");
   require(contains(qlines, "\"result_checked\": true"),

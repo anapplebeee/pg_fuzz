@@ -374,6 +374,17 @@ def main(argv):
         "bool oracle_available_raise_application_error(",
     ):
         assert helper in oracle_src, helper
+
+    # Regression: schema_to_xml*() must resolve its schema argument from
+    # pg_namespace instead of accepting arbitrary values of type name (such as
+    # a pg_extension.extname), which produced: schema "gb?_?" does not exist.
+    expr_src = Path(__file__).with_name("expr.cc").read_text(
+        encoding="utf-8")
+    assert "select nspname from pg_catalog.pg_namespace" in expr_src
+    assert "takes_schema_name_first(proc, i)" in expr_src
+    for schema_fn in ("schema_to_xml", "schema_to_xmlschema",
+                      "schema_to_xml_and_xmlschema"):
+        assert '"' + schema_fn + '"' in expr_src, schema_fn
     sys_start = oracle_src.index("struct oracle_sys_function_matrix_stmt")
     sys_end = oracle_src.index("struct oracle_func_sys_extra_stmt", sys_start)
     sys_block = oracle_src[sys_start:sys_end]

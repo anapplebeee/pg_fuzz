@@ -90,6 +90,34 @@ shared_ptr<column_reference> pick_window_column(prod *p)
   return make_shared<selected_column_ref>(p, pc.first, pc.second);
 }
 
+// schema_to_xml*() resolves its first argument as an existing namespace.
+// Feeding it an arbitrary value of type name (for example an extension name)
+// makes the server raise: schema "<value>" does not exist.  Pull a real
+// schema name from pg_namespace while keeping the offset randomized.
+struct catalog_schema_name_expr : value_expr {
+  unsigned bucket;
+  catalog_schema_name_expr(prod *p, sqltype *target)
+    : value_expr(p), bucket(d6() - 1) {
+    type = target;
+  }
+  virtual void out(std::ostream &out) {
+    out << "(select nspname from pg_catalog.pg_namespace order by oid "
+           "limit 1 offset ((select count(*) from pg_catalog.pg_namespace) * "
+        << bucket << " / 6))";
+  }
+};
+
+bool takes_schema_name_first(const routine *proc, size_t arg_index)
+{
+  if (!proc || arg_index != 0 || proc->argtypes.empty())
+    return false;
+  if (!proc->schema.empty() && proc->schema != "pg_catalog")
+    return false;
+  return proc->name == "schema_to_xml" ||
+         proc->name == "schema_to_xmlschema" ||
+         proc->name == "schema_to_xml_and_xmlschema";
+}
+
 } // namespace
 
 bool type_supports_ordering(sqltype *t)
@@ -460,9 +488,14 @@ funcall::funcall(prod *p, sqltype *type_constraint, bool agg)
       goto retry;
     }
   
-  for (auto argtype : proc->argtypes) {
+  for (size_t i = 0; i < proc->argtypes.size(); ++i) {
+    sqltype *argtype = proc->argtypes[i];
     assert(argtype);
-    auto expr = value_expr::factory(this, argtype);
+    shared_ptr<value_expr> expr;
+    if (takes_schema_name_first(proc, i))
+      expr = make_shared<catalog_schema_name_expr>(this, argtype);
+    else
+      expr = value_expr::factory(this, argtype);
     parms.push_back(ensure_type(this, expr, argtype));
   }
 

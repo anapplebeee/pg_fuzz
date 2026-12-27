@@ -52,6 +52,9 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 
 - 查询族：`grouped_select`、`set_query`、`recursive_cte_stmt`、`values_stmt`、
   `insert_select_stmt`、`delete_using_stmt`、`explain_stmt` 等；
+- 语义受限参数：`schema_to_xml` / `schema_to_xmlschema` /
+  `schema_to_xml_and_xmlschema` 的 schema 参数不再接受任意 `name` 类型值，
+  而是从 `pg_catalog.pg_namespace` 随机查询真实存在的 schema 名；
 - 事务/DDL/维护命令：`truncate_stmt`、`insert_default_stmt` 等；
 - 原生扩展语法：CTE、窗口函数、GROUPING SETS、集合操作、INSERT/UPDATE/DELETE
   RETURNING、COPY、LISTEN/NOTIFY、扩展/物化视图/文本搜索等 45+ 家族；

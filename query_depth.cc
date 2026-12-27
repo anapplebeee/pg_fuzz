@@ -36,12 +36,13 @@ bool parse_subquery_depth(const std::string &text, int &out, std::string &err)
   }
   long value = 0;
   for (char c : text) {
-    value = value * 10 + (c - '0');
-    if (value > hard_max) {
+    int digit = c - '0';
+    if (value > (hard_max - digit) / 10) {
       err = "subquery depth must be <= " + std::to_string(hard_max)
             + ", got " + text;
       return false;
     }
+    value = value * 10 + digit;
   }
   if (value < 1) {
     err = "subquery depth must be >= 1, got " + text;

@@ -36,12 +36,21 @@
 - `--fail-on-unexpected`：存在 unexpected 错误或核验失败时非零退出。
 - `--safe-only`：按家族元数据排除管理/DCL/批量/维护等高风险家族。
 - `--require-test-db` + `--allow-database=NAME[,NAME]`：目标库名不像一次性测试库（不含 `fuzz`/`sqlsmith`/`test` 且不以 `pg_fuzz` 开头）且未显式允许时拒绝运行。
-- `--statement-timeout-ms=N`：语句超时（默认 10000ms），超时归类为 `timeout`。
+- `--statement-timeout-ms=N`：语句超时（默认 2000ms），超时归类为 `timeout`。
 - `--subquery-depth=N`：最大子查询/子链接/派生表/CTE 嵌套深度（默认 3，硬上限 64）。
 - `--grammar-coverage`：以 JSON 输出注册家族、按生成器分列的**静态注册表元数据**（`pg`、`ivorysql_oracle`、`oracle`）、feature/risk/autocommit/safe-only 元数据、feature matrix 与关键字清单；其中 `coverage_semantics.runtime_measured=false`，这些计数不代表执行覆盖率。
 - `--generator=pg|ivorysql_oracle|oracle`：显式选择生成器。不指定时，服务端报告 `ivorysql.compatible_mode=oracle` 则选择 `ivorysql_oracle`，否则选择 `pg`；`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。
+- `--include-ivory-unsupported`：配合 `ivorysql_oracle` 时显式生成支持矩阵中的已知不支持家族（默认过滤，避免刷屏和淹没真实缺陷）。
 - `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
+- `--legacy-self-check`：重新启用 6 个旧版固定期望值自校验家族（默认关闭，避免固定 SQL 骨架限制随机形状；目录目标结果校验与通用重复执行校验仍默认开启）。
+- `--result-check=off|repeatability`（默认 `repeatability`）：在同一 DUT 上回滚重放单条 `SELECT`/DML 并比较列结构、结果摘要与首行；不一致记为 `result_mismatch`。
+- `--max-sql-bytes=N`（默认 32768，0 关闭）、`--max-relations=N`（8）、`--max-from-items=N`（4）、`--max-select-items=N`（8）、`--max-srf-rows=N`（200）：单条语句复杂度预算。
+- `--max-family-shape=N`（默认 8，0 关闭）、`--weight-cap=N`（默认 4）：SQL 归一化形状限频与加权公平调度上限（含 timeout 冷却）。
+- `--metadata-refresh-every=N`（默认 1000，0 关闭）：每 N 条调度语句重载测试 schema 元数据；`--fixture-reset-every=N`（实验性，默认 0）：每 N 条调度语句按依赖顺序回放夹具 DELETE/INSERT。
+- `--concurrent-sessions=N`（默认 0，最多 32）与 `--concurrent-every=K`（默认 20）：每 K 条调度查询在 N 个额外连接上并行执行随机回滚语句；探针统计在 `adaptive_runtime` 中。
+- `--target-rotate=0|1`（默认 1）：按最少使用轮转 Oracle 兼容模式下的 builtin 目录目标（PG 路径尚未接入，`targets_registered=0`）。
+- `--builtin-sweep`：随机阶段前对每个可目标化 builtin 函数/package 成员执行一次（受 `--max-seconds` 限制，仅 Oracle 兼容模式；PG sweep 尚未实现）。
 
 ### 生命周期与场景
 
@@ -52,9 +61,20 @@
 3. **test_doing**：生成语句由单个 libpq DUT 执行。参数由 `type_value` 按类型值域随机生成（normal/boundary/failure，支持 typmod 的 numeric/varchar、全范围浮点采样、合法日历日期、枚举标签等）；表达式/类型/运算符/cast 来自真实系统表目录与 `pg_cast` 规则。事务型语句执行后回滚，需要 autocommit 的家族按元数据执行；每条语句记录状态、SQLSTATE、消息、行数、耗时，并在意外错误/结果不一致/超时时记录生成前 RNG 状态。
 4. **post_test**：执行 `DROP SCHEMA ... CASCADE`，随后用残留探针检查 schema、关系对象与函数/过程是否清空，并把 `cleanup_ok`、`schema_exists`、`residual_objects`、台账路径写入 `summary.json` 的 `post_test` 与 `post_test_cleanup.json`；`pre_test` 失败路径和异常展开路径也会触发清理。
 
+### 自适应随机控制（P0/P1/P2）
+
+- **已知不支持过滤**：`ivorysql_oracle` 默认过滤支持矩阵中的 21 个已知不支持家族/特性，并输出 `ivorysql_support_matrix`；需探测时传 `--include-ivory-unsupported`。
+- **复杂度与超时预算**：限制 SQL 字节数、关系数、FROM/SELECT 项数与 `generate_series` 行数，默认语句超时 2000ms。
+- **公平调度与形状限频**：加权公平调度、timeout 冷却、`--weight-cap=4`、每家族归一化形状上限 `--max-family-shape=8`；统计写入 `family_scheduler`。
+- **旧版 self-check 退场**：6 个固定期望值家族默认关闭（`--legacy-self-check` 恢复）；保留目录目标结果校验与通用重复执行校验，避免固定骨架限制随机覆盖。
+- **元数据周期刷新与夹具重置**：每 1000 条调度语句重载测试 schema 并重建 scope；`--fixture-reset-every` 实验性回放夹具，计数在 `adaptive_runtime`。
+- **并发会话**：额外连接并行执行随机回滚语句，统计 `concurrent_probes`/`concurrent_executions`/`concurrent_errors`。
+- **P2 家族**：新增 `transaction_dml_lifecycle`、PG-only 的 `partitioned_table_lifecycle` 与 `rls_policy_lifecycle`。
+- **类型值域扩展**：pre_test 夹具扩展到 `bit`、`varbit`、`inet`、`cidr`、`macaddr`、`macaddr8`；`cidr` 清零主机位；`xml` 保留在值域生成中但不进入夹具列（部分 PG 构建无 libxml，缺失 libxml 归类为 `environmental_error`）。
+
 ### 错误分类、去重与证据
 
-语句归类为 `ok`、`expected_error`（22 数据异常、23 完整性约束、54 程序限制）、`timeout`（57014）、`environmental_error`（42501 权限、08 连接、53/58 资源）或 `unexpected_error`。unexpected 错误按归一化指纹（SQLSTATE + 去除字面量/数字后的消息）去重。证据文件：
+语句归类为 `ok`、`expected_error`（PostgreSQL 家族的 22 数据异常、23 完整性约束、54 程序限制）、`timeout`（57014）、`environmental_error`（42501 权限、08 连接、53/58 资源，或缺少 libxml 支持）或 `unexpected_error`。Oracle 兼容 `oracle_*` 家族会将 22 类保持为 `unexpected_error`：这些生成器产出类型正确的表达式，数据异常应作为语义候选而非随机 DML 噪声。unexpected 错误按归一化指纹（SQLSTATE + 去除字面量/数字后的消息）去重。证据文件：
 
 - `manifest.json`：脱敏后的目标连接串、选项、方言、版本、种子与初始 RNG 文件路径；
 - `queries.jsonl`：流式逐条记录 SQL、family、是否执行、状态、行数、耗时、SQLSTATE、消息、`result_checked`、`result_digest`、`result_preview`，以及意外错误/结果不一致/超时记录的 `rng_state_before`；
@@ -63,7 +83,7 @@
 - `rng_state.initial` 与 `repro/error-<index>.sql` / `.rngstate`：失败语句及其生成前 RNG 状态，用于复现；
 - `pre_test_fixture.sql`、`pre_test_objects.json`、`post_test_cleanup.json`：夹具与清理台账证据。
 
-带返回值校验的家族会将 `result_checked` 置为 true；执行器要求结果恰好为单行标量且值为 `1`，否则将语句记为 `result_mismatch` 并累加 `result_mismatches`。
+带返回值校验的家族会将 `result_checked` 置为 true；执行器要求结果恰好为单行标量且值为 `1`，否则将语句记为 `result_mismatch` 并累加 `result_mismatches`。默认 `--result-check=repeatability` 还会在同一驱动上回滚重放符合条件的单条 `SELECT`/DML，比较列布局、结果摘要与首行；时间/随机/序列/`pg_export_snapshot`/咨询锁/`tablesample`、`pg_stat_*`/`pg_ls_*`/`pg_current_*`/`v$*` 目录或会话视图、`ora_dbms_random`/`ora_dbms_output` 等有状态包函数、autocommit 语句、多语句块与旧版自校验家族会跳过；统计位于 `summary.json` 的 `result_verification`。
 
 报告与证据写入前会脱敏 libpq 连接串中的 `password=...`（包括带引号值）。
 
@@ -75,12 +95,12 @@ IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.por
 
 三个生成器明确分离：
 - `pg`：只生成 PostgreSQL 基础语句家族。
-- `ivorysql_oracle`：生成基础 Oracle 兼容家族 + 全部共享 Oracle 家族 + `ora_gram.y` 中的 `REPACK`/`WAIT`；不再静默过滤 IvorySQL 暂不支持的家族（如 `CREATE SYNONYM`、`INSERT ALL`、集合类型/`BULK COLLECT`/`FORALL`、`EXECUTE IMMEDIATE`、`GOTO`、`MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`），而是把真实兼容缺口暴露为错误/结果差分证据。
+- `ivorysql_oracle`：生成基础 Oracle 兼容家族 + 全部共享 Oracle 家族 + `ora_gram.y` 中的 `REPACK`/`WAIT`；默认过滤支持矩阵中 21 个已知不支持家族（如 `CREATE SYNONYM`、`INSERT ALL`、集合类型/`BULK COLLECT`/`FORALL`、`EXECUTE IMMEDIATE`、`GOTO`、`MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`、package 重载、type body），需要探测兼容缺口时传 `--include-ivory-unsupported`。
 - `oracle`：生成完整官方语法家族表（共享 + 官方专属）；配合 `--skip-ivory-unsupported` 时过滤到 IvorySQL 同样支持的 35 个共享家族，用于 IvorySQL 与真实 Oracle 行为差分。
 
 共享 Oracle 家族覆盖 package 规范/包体（含重载、包变量、初始化块、包内 RECORD、成员过程）、`ALTER PACKAGE`、对象类型体、package 调用、匿名块/PL/iSQL 控制流/游标/异常/记录/`%TYPE`/`%ROWTYPE`、独立函数与过程、`(+)` 外连接、12 个内置 package 的安全 API 矩阵（`DBMS_LOCK`、`DBMS_OUTPUT`、`DBMS_RANDOM`、`DBMS_SCHEDULER`、`DBMS_SESSION`、`DBMS_TRANSACTION`、`DBMS_UTILITY`、`UTL_ENCODE`、`UTL_FILE`、`UTL_MATCH`、`UTL_RAW`、`UTL_URL`）、Oracle 内置函数/类型矩阵以及高风险路径家族。`package_meta` 解析 `pg_catalog.pg_package.pkgsrc` 的声明，使已加载 package 可被调用。显式使用 `--generator=oracle` 且不加跳过参数在 IvorySQL 上运行时，不支持的语法会以分类错误/证据形式暴露。
 
-Oracle 生成器按类型连续随机生成参数并按语法递归组合表达式/查询/结构，而非固定模板或固定范围：数值/字符串/日期/时间戳/RAW 参数按类型随机取值并覆盖边界值、失败输入和组合场景（0、正负值、int32/int64 边界、高精度/科学计数法、空串/空格/引号/`%_`/中文/emoji/长串、0001–9999 年及闰日等）。`oracle_select` 与 `oracle_vary_select` 将 `from dual` 查询变化为派生表、CTE、`ROWNUM` 过滤和 `UNION ALL`；`oracle_datatype_declarations` 将数值、日期时间/间隔、字符、RAW/LOB、XMLTYPE、BOOLEAN、ROWID/UROWID、PLS_INTEGER/SIMPLE_INTEGER、NVARCHAR2 拆分为独立随机场景，避免单个不支持类型遮蔽其它类型路径。`oracle_structured_query` 将 1–10 行随机 CTE 行集与 2–6 层随机步骤组合，覆盖谓词、`IN`/`EXISTS`/相关子查询、`DISTINCT`、排序/`FETCH`/`OFFSET`/`ROWNUM`/`FETCH WITH TIES`、`DENSE_RANK`/`RANK`/`ROW_NUMBER` 及分区窗口聚合、窗口帧 `ROWS BETWEEN`、`JOIN`/`LEFT JOIN` 半连接与反连接、`GROUP BY`/`HAVING` 聚合、集合操作、`LIKE`/`BETWEEN` 及嵌套派生表。函数/package/语法家族都带结果校验：`oracle_expr_selfcheck`、`oracle_structured_query` 及各家族在 C++ 中独立计算期望值并嵌入 `CASE WHEN ... THEN 1 ELSE 0 END` 自校验，由执行器核验返回值，而不是只判断是否抛非预期错误；自校验期望值（如中文 `LPAD/RPAD` 填充和 `TO_BLOB` 字节长度）与 Oracle 语义保持一致。
+Oracle 生成器按类型连续随机生成参数并按语法递归组合表达式/查询/结构，而非固定模板或固定范围：数值/字符串/日期/时间戳/RAW 参数按类型随机取值并覆盖边界值、失败输入和组合场景（0、正负值、int32/int64 边界、高精度/科学计数法、空串/空格/引号/`%_`/中文/emoji/长串、0001–9999 年及闰日等）。`oracle_select` 与 `oracle_vary_select` 将 `from dual` 查询变化为派生表、CTE、`ROWNUM` 过滤和 `UNION ALL`；`oracle_datatype_declarations` 将数值、日期时间/间隔、字符、RAW/LOB、XMLTYPE、BOOLEAN、ROWID/UROWID、PLS_INTEGER/SIMPLE_INTEGER、NVARCHAR2 拆分为独立随机场景，避免单个不支持类型遮蔽其它类型路径。`oracle_structured_query` 将 1–10 行随机 CTE 行集与 2–6 层随机步骤组合，覆盖谓词、`IN`/`EXISTS`/相关子查询、`DISTINCT`、排序/`FETCH`/`OFFSET`/`ROWNUM`/`FETCH WITH TIES`、`DENSE_RANK`/`RANK`/`ROW_NUMBER` 及分区窗口聚合、窗口帧 `ROWS BETWEEN`、`JOIN`/`LEFT JOIN` 半连接与反连接、`GROUP BY`/`HAVING` 聚合、集合操作、`LIKE`/`BETWEEN` 及嵌套派生表。语义校验现在依赖目录目标结果家族与通用重复执行校验；6 个旧版固定期望值自校验家族默认关闭，通过 `--legacy-self-check` 显式启用。
 
 `oracle_diff.py` 默认加载全部生成家族，支持在真实 Oracle 与 IvorySQL 上对比确定性只读查询以及 DDL、PL/SQL、非 SELECT 多语句（双端清理生成对象），并包含 18 条内置边界值用例；`--read-only` 保留原来的只读 SELECT/WITH 模式，`--family` 可按家族过滤：
 
@@ -93,10 +113,10 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 结果分类为 `match`、`value_mismatch`、`shape_mismatch`、`ivory_error`、`oracle_error` 或 `both_error`，对数值/日期时间/间隔/RAW 做归一化，顶层 `ORDER BY` 按行序比较。`--oracle-cmd` 由调用方提供以避免凭证入库；若包装脚本调用 `docker exec`，需以可访问 `/var/run/docker.sock` 的用户运行（例如 `root` 或 `docker` 组成员）。传入 `--fail-on-mismatch` 时存在不匹配会非零退出。
 
 `--grammar-coverage` 输出按生成器分列的 grammar-v3 **静态注册表清单**，而不是执行覆盖率：
-- `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行 120，4 个 `syntax_only` 家族）。
-- `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行 125），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
-- `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（68 个，其中 14 个 `oracle_official_*` 新增家族、35 个可用 `--skip-ivory-unsupported` 的共享家族）和 feature 分布，不冒充语法分母。
-合并视图共 206 个家族记录，每个都带 `generators` 归属。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
+- `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行产生式 120，4 个 `syntax_only` 家族）；注册 139 个家族（135 个可执行）。
+- `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行产生式 125），注册 197 个家族（193 个可执行），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
+- `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（72 个，其中 14 个 `oracle_official_*` 新增家族、37 个可用 `--skip-ivory-unsupported` 的共享家族）和 feature 分布，不冒充语法分母。
+合并视图共 213 个家族记录（209 个可执行），每个都带 `generators` 归属。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 因目标服务器未实现或缺少 provider/夹具登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
 
 ### 基于执行证据的覆盖率测量
 
@@ -140,22 +160,24 @@ python3 coverage_report.py --dialect ivorysql_oracle \
 
 ## 最新真库验证
 
-2026-12-27 使用 `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261227 --skip-file=docs/skip-known-coredump.list` 在 IvorySQL 6.0 Oracle 兼容模式（PostgreSQL 19.0 协议版本，端口 55435）上按默认 `pre_test → test_doing → post_test` 生命周期完成 10 分钟随机测试：
+2026-12-27 使用 `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261228 --skip-file=docs/skip-known-coredump.list --metadata-refresh-every=1000 --fixture-reset-every=2000 --concurrent-sessions=2 --concurrent-every=25` 在 IvorySQL 6.0 Oracle 兼容模式（PostgreSQL 19.0 协议版本，端口 55435）上按默认 `pre_test → test_doing → post_test` 生命周期完成 10 分钟随机测试：
 
 | 指标 | 结果 |
 | --- | --- |
-| 实际耗时 | 610.3 秒（`--max-seconds=600`） |
-| 生成 / 执行 / 去重 SQL | 15,094 / 15,094 / 14,049 |
-| `ok` | 11,731 |
-| `expected_error` / `timeout` / `environmental_error` | 2,103 / 50 / 0 |
-| `unexpected_error` / `result_mismatch` | 1,054 / 156（`summary.json` 的 `unexpected_errors=1,210` 含 mismatch） |
-| 返回值自校验 | 4,546 条已校验；156 条不一致 |
-| 唯一错误指纹 | 1,652（含预期数据异常） |
-| `pre_test` | 34 个夹具创建成功，0 失败 |
-| `post_test` | `cleanup_ok=true`、`schema_exists=false`、`residual_objects=0`；残留 `sqlsmith_pt_*` schema 为 0 |
-| 进程 / 服务端 | 退出码 0；运行窗口内无新增 core 文件、无后端崩溃日志 |
+| 实际耗时 | 600.3 秒（`--max-seconds=600`） |
+| 生成 / 执行 / 去重 SQL | 80,244 / 80,244 / 78,097 |
+| `ok` | 70,661 |
+| `expected_error` / `timeout` / `environmental_error` | 8,884 / 3 / 0 |
+| `unexpected_error` / `result_mismatch` | 696 / 0 |
+| 返回值自校验 | 21,950 条带值校验、0 条不一致；3,637 条 repeatability 重放、0 条不一致 |
+| 唯一错误指纹 | 3,404 |
+| `pre_test` | 32 个夹具创建成功，0 失败 |
+| `post_test` | `cleanup_ok=true`、`schema_exists=false`、`residual_objects=0` |
+| 进程 / 服务端 | 退出码 0；0 次连接断开、0 个环境错误、无新增 core 文件 |
 
-非 `ok` 结果被有意保留为分类证据，并在证据目录记录可复现 SQL 与生成前 RNG 状态。主要意外记录包括：IvorySQL 尚未接受的 Oracle 语法 `42601` 错误（如 `GOTO`、`VARRAY`、`SYNONYM`、`MINUS`、`PIVOT`、`ALTER PACKAGE ... COMPILE BODY`、对象构造器成员调用）、PL/iSQL `EXECUTE IMMEDIATE` 行为差异，以及结果自校验不一致；`--skip-file` 仅跳过已知 coredump 路径。同期 PostgreSQL 16 的 60 秒测试（`--seed=31415`）生成 2,427 条语句：1,968 条 `ok`、454 条 `expected_error`、5 条 timeout、0 条 unexpected，`pre_test`/`post_test` 同样清理干净。
+非 `ok` 结果被有意保留为分类证据，并在证据目录记录可复现 SQL 与生成前 RNG 状态。主要意外记录包括 Oracle 兼容/支持缺口（`ALTER PACKAGE ... COMPILE` 239 条、预定义异常名 233 条、PL/iSQL `REVERSE` 循环自校验 98 条、空字符串 `COPY`/`NOTIFY`/`LISTEN` 字面量 50 条、`DBMS_OUTPUT.GET_LINE` / `DBMS_SCHEDULER` / `DBMS_TRANSACTION` 25 条）、`oracle_builtin_function` 的边界/输入域错误 39 条、`oracle_structured_query` 因 `ABS(NUMBER)` 返回 `float8` 导致的 `MOD(ABS(NUMBER), int)` 失败 4 条，以及少量随机输入/状态噪声。候选缺陷及最小复现记录见 [`docs/candidate-bug-report-20261227.md`](docs/candidate-bug-report-20261227.md)。`--skip-file` 仅跳过已知 coredump 路径。
+
+同期 PostgreSQL 16 对照运行（`--generator=pg --max-queries=3000 --seed=5555 --skip-file=docs/skip-known-coredump.list --concurrent-sessions=2 --concurrent-every=50`）生成 3,000 条语句：2,724 条 `ok`、275 条 `expected_error`、1 条 `environmental_error`、0 条 timeout、0 条 unexpected；repeatability 重放 202 条、0 条不一致；`pre_test` 创建 36 个夹具，`post_test` 清理干净。
 
 ## CI 矩阵、测试与基线对比
 

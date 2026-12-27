@@ -4,6 +4,8 @@
 #include "builtin_catalog.hh"
 
 #include <algorithm>
+#include <cctype>
+#include <iomanip>
 #include <ostream>
 #include <sstream>
 
@@ -33,7 +35,8 @@ std::string json_escape(const std::string &text)
     case '\t': out << "\\t"; break;
     default:
       if (c < 0x20) {
-        out << "\\u" << std::hex << static_cast<int>(c) << std::dec;
+        out << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+            << static_cast<int>(c) << std::dec;
       } else {
         out << static_cast<char>(c);
       }

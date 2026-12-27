@@ -35,6 +35,9 @@ struct ivory_oracle_generator : pg_generator {
   std::string sequence_restart_clause() const override {
     return "restart start with 5";
   }
+  std::string sequence_no_cycle_clause() const override {
+    return "nocycle";
+  }
 };
 
 #endif

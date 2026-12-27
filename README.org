@@ -74,19 +74,25 @@ Oracle-only statement families, safety gates (=--safe-only=,
 ([[file:ci/run_live_matrix.sh][ci/run_live_matrix.sh]]).
 
 Latest live verification (2026-12-27):
-=sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261227
---skip-file=docs/skip-known-coredump.list= ran against IvorySQL 6.0 Oracle mode
-for 610.3 s and generated/executed 15,094 statements (14,049 unique SQL):
-11,731 =ok=, 2,103 =expected_error=, 50 timeouts, 0 environmental errors,
-1,054 =unexpected_error= and 156 =result_mismatch= (4,546 result self-checks;
-1,652 unique error fingerprints including expected data errors).  =pre_test=
-created 34 fixtures with 0 failures; =post_test= reported
-=cleanup_ok=true=, =schema_exists=false= and =residual_objects=0= (0 leftover
-=sqlsmith_pt_*= schemas); exit code 0 with no new core files or backend crashes
-during the run window.  Non-=ok= records are retained as reproducible evidence
-with SQL and pre-generation RNG state; they expose unsupported Oracle syntax
-(42601), PL/iSQL =EXECUTE IMMEDIATE= gaps and self-check mismatches instead
-of being filtered out, while =--skip-file= excludes only known coredump paths.
+=sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261228
+--skip-file=docs/skip-known-coredump.list --metadata-refresh-every=1000
+--fixture-reset-every=2000 --concurrent-sessions=2 --concurrent-every=25= ran
+against IvorySQL 6.0 Oracle mode for 600.3 s and generated/executed 80,244
+statements (78,097 unique SQL): 70,661 =ok=, 8,884 =expected_error=, 3 timeouts,
+0 environmental errors, 696 =unexpected_error= and 0 =result_mismatch= (21,950
+value checks and 3,637 repeatability re-executions, 0 mismatches; 3,404 unique
+error fingerprints).  =pre_test= created 32 fixtures with 0 failures;
+=post_test= reported =cleanup_ok=true=, =schema_exists=false= and
+=residual_objects=0=; exit code 0 with 0 broken connections and no new core
+files.  Non-=ok= records are retained as reproducible evidence with SQL and
+pre-generation RNG state; they expose Oracle compatibility/support gaps and
+boundary noise instead of being filtered out, while =--skip-file= excludes only
+known coredump paths.  Candidate defects and minimal reproductions are tracked
+in =docs/candidate-bug-report-20261227.md=.  A companion PostgreSQL 16
+3,000-query run (=--generator=pg --seed=5555=) produced 2,724 =ok=, 275
+=expected_error=, 1 environmental error, 0 timeouts, 0 unexpected errors and
+202 repeatability re-executions with 0 mismatches, with clean =pre_test=/
+=post_test= cleanup.
 
 There is no offline/mock execution mode and no fixed SQL regression corpus.
 

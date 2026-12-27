@@ -382,7 +382,8 @@ bool fixture_type_allowed(const std::string &base, bool oracle)
     return false;
   // PostgreSQL-specific scalar types with well-defined value domains.
   static const std::set<std::string> pg_only = {
-    "bool", "timetz", "interval", "uuid", "json", "bytea"
+    "bool", "timetz", "interval", "uuid", "json", "bytea",
+    "bit", "varbit", "inet", "cidr", "macaddr", "macaddr8"
   };
   return pg_only.count(base) != 0;
 }
@@ -452,6 +453,19 @@ std::string fixture_decl_for_type(const std::string &base, bool oracle,
     return "json";
   if (base == "bytea")
     return "bytea";
+  if (base == "bit") {
+    int len = pick(1, 16);
+    spec.length = len;
+    return "bit(" + std::to_string(len) + ")";
+  }
+  if (base == "varbit") {
+    int len = pick(4, 32);
+    spec.length = len;
+    return "bit varying(" + std::to_string(len) + ")";
+  }
+  if (base == "inet" || base == "cidr" || base == "macaddr" ||
+      base == "macaddr8")
+    return base;
   spec.kind = type_value::family::unknown;
   return "text";
 }
@@ -624,6 +638,22 @@ void add_random_table_fixtures(plan &p, bool oracle,
   }
 }
 
+void add_large_fixture(plan &p, const std::string &h)
+{
+  fixture_type_names tn{false};
+  const std::string table_name = "pt" + h + "_big";
+  const std::string ident = p.test_schema + "." + table_name;
+  std::string ddl =
+      "create table " + ident + " ("
+      "id integer primary key, k integer not null, payload text, "
+      "amount " + tn.num(12, 2) + " not null)";
+  std::string rows =
+      "insert into " + ident + " (id, k, payload, amount) "
+      "select g, g % 100, 'big row ' || g || ' ' || repeat('x', g % 40), "
+      "((g % 1000)::numeric / 10) from generate_series(1, 2000) g";
+  add_table_fixture(p, table_name, ddl, rows);
+}
+
 } // namespace
 
 plan build_plan(std::uint64_t seed, bool oracle_mode,
@@ -737,6 +767,8 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
   add_tpcc_fixtures(p, oracle_mode, h);
   std::mt19937_64 fixture_rng(seed ^ 0x9e3779b97f4a7c15ULL);
   add_random_table_fixtures(p, oracle_mode, catalog, h, fixture_rng);
+  if (!oracle_mode)
+    add_large_fixture(p, h);
 
   return p;
 }
@@ -825,6 +857,51 @@ cleanup_report cleanup_checked(
     report.drop_ok = false;
     report.error = e.what();
     /* cleanup is best-effort; the disposable test DB owns leftovers. */
+  }
+  return report;
+}
+
+std::vector<std::string> reset_fixture_sql(const result &r)
+{
+  std::vector<std::string> deletes;
+  std::vector<std::string> inserts;
+  std::set<std::string> seen;
+  for (auto it = r.created.rbegin(); it != r.created.rend(); ++it) {
+    if (it->kind != "fixture_dml")
+      continue;
+    if (!seen.insert(it->ident).second)
+      continue;
+    if (!it->ident.empty())
+      deletes.push_back("delete from " + it->ident);
+  }
+  for (const auto &obj : r.created) {
+    if (obj.kind == "fixture_dml" && !obj.ddl.empty())
+      inserts.push_back(obj.ddl);
+  }
+  std::vector<std::string> stmts;
+  stmts.reserve(deletes.size() + inserts.size());
+  stmts.insert(stmts.end(), deletes.begin(), deletes.end());
+  stmts.insert(stmts.end(), inserts.begin(), inserts.end());
+  return stmts;
+}
+
+reset_report reset_fixtures(
+    const result &r,
+    const std::function<void(const std::string &stmt)> &execute)
+{
+  reset_report report;
+  if (!r.active)
+    return report;
+  report.attempted = true;
+  for (const auto &stmt : reset_fixture_sql(r)) {
+    ++report.statements;
+    try {
+      execute(stmt);
+    } catch (const std::exception &e) {
+      report.ok = false;
+      report.error = e.what();
+      break;
+    }
   }
   return report;
 }

@@ -27,6 +27,10 @@ using boost::regex_match;
 #include "grammar.hh"
 #include "grammar_ext.hh"
 #include "query_depth.hh"
+#include "query_budget.hh"
+#include "family_scheduler.hh"
+#include "result_verify.hh"
+#include "target_rotation.hh"
 #include "relmodel.hh"
 #include "schema.hh"
 #include "gitrev.h"
@@ -257,11 +261,22 @@ bool database_name_allowed(const string &db_name, const string &allow_option)
   string lower = db_name;
   for (char &c : lower)
     c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-  // Explicit allow list: comma-separated exact names.
+  // Explicit allow list: comma-separated names (trimmed, case-insensitive).
   stringstream allow(allow_option);
   string item;
   while (getline(allow, item, ',')) {
-    if (item == db_name || item == lower)
+    size_t b = 0, e = item.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(item[b])))
+      ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(item[e - 1])))
+      --e;
+    string trimmed = item.substr(b, e - b);
+    if (trimmed.empty())
+      continue;
+    string folded = trimmed;
+    for (char &c : folded)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (trimmed == db_name || folded == lower)
       return true;
   }
   // Conventional disposable names.
@@ -320,7 +335,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|skip-file|builtin-sweep|builtin-inventory)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -362,13 +377,28 @@ int main(int argc, char *argv[])
       "    --safe-only          only generate low-risk families (no admin/DCL/bulk)" << endl <<
       "    --require-test-db    refuse non-test database names unless --allow-database" << endl <<
       "    --allow-database=NAME comma-separated exact database names for the gate" << endl <<
-      "    --statement-timeout-ms=N override DUT statement_timeout (default 10000)" << endl <<
+      "    --statement-timeout-ms=N override DUT statement_timeout (default 2000)" << endl <<
       "    --minimize=FILE      minimize a failing SQL file against --target and exit" << endl <<
       "    --generator=NAME     select generator: pg | ivorysql_oracle | oracle" << endl <<
       "    --skip-ivory-unsupported with --generator=oracle, skip families IvorySQL does not support" << endl <<
+      "    --include-ivory-unsupported with --generator=ivorysql_oracle, also emit known-unsupported families for probing" << endl <<
+      "    --legacy-self-check  re-enable fixed-expectation self-check families (disabled by default)" << endl <<
+      "    --target-rotate=0|1  rotate builtin catalog targets by least-use (default 1)" << endl <<
       "    --skip-file=PATH     load skip rules (function/package_function/proc/feature, one per line)" << endl <<
-      "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (Oracle mode)" << endl <<
+      "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (Oracle-compatible modes)" << endl <<
       "    --builtin-inventory=PATH write the live built-in catalog inventory JSON to PATH" << endl <<
+      "    --max-sql-bytes=N    reject generated SQL longer than N bytes (default 32768; 0 disables budget)" << endl <<
+      "    --max-relations=N    bound relations per generated statement (default 8)" << endl <<
+      "    --max-from-items=N   bound FROM items per select (default 4)" << endl <<
+      "    --max-select-items=N bound SELECT list items per select (default 8)" << endl <<
+      "    --max-srf-rows=N     bound generate_series rows per SRF call (default 200)" << endl <<
+      "    --max-family-shape=N cap identical normalized shapes per family (default 8; 0 disables)" << endl <<
+      "    --weight-cap=N       cap effective family weight in fair scheduling (default 4)" << endl <<
+      "    --result-check=MODE  off | repeatability (default; re-execute rollback SELECT/DML to compare results)" << endl <<
+      "    --metadata-refresh-every=N reload test schema metadata every N scheduled statements (default 1000; 0 disables)" << endl <<
+      "    --fixture-reset-every=N replay fixture inserts every N scheduled statements (experimental; default 0)" << endl <<
+      "    --concurrent-sessions=N run N additional PostgreSQL connections concurrently every K scheduled queries (default 0)" << endl <<
+      "    --concurrent-every=N  concurrency probe interval in scheduled queries (default 20)" << endl <<
       "    --verbose            emit progress output" << endl <<
       "    --version            print version information and exit" << endl <<
       "    --help               print available command line options and exit" << endl;
@@ -418,7 +448,7 @@ int main(int argc, char *argv[])
     query_depth::set_max(subquery_depth);
   }
 
-  long timeout_ms = 10000;
+  long timeout_ms = 2000;
   if (options.count("statement-timeout-ms")) {
     try {
       timeout_ms = stol(options["statement-timeout-ms"]);
@@ -429,6 +459,102 @@ int main(int argc, char *argv[])
            << options["statement-timeout-ms"] << endl;
       return 1;
     }
+  }
+
+  if (options.count("legacy-self-check"))
+    set_legacy_self_check(true);
+  if (options.count("include-ivory-unsupported"))
+    set_include_ivory_unsupported(true);
+
+  query_budget::config budget_cfg;
+  auto parse_budget = [&](const char *name, int minimum, int maximum,
+                          int &field) -> bool {
+    if (!options.count(name))
+      return true;
+    string err;
+    if (!query_budget::parse_limit(options[name], minimum, maximum, field,
+                                   err)) {
+      cerr << "invalid --" << name << ": " << err << endl;
+      return false;
+    }
+    return true;
+  };
+  if (!parse_budget("max-sql-bytes", 0, 16 * 1024 * 1024,
+                    budget_cfg.max_sql_bytes) ||
+      !parse_budget("max-relations", 1, 1000, budget_cfg.max_relations) ||
+      !parse_budget("max-from-items", 1, 100, budget_cfg.max_from_items) ||
+      !parse_budget("max-select-items", 1, 100, budget_cfg.max_select_items) ||
+      !parse_budget("max-srf-rows", 1, 100000, budget_cfg.max_srf_rows))
+    return 1;
+  budget_cfg.enabled = budget_cfg.max_sql_bytes > 0;
+  query_budget::set_config(budget_cfg);
+  query_budget::reset_run_stats();
+
+  int max_family_shape = 8;
+  int weight_cap = 4;
+  if (!parse_budget("max-family-shape", 0, 100000, max_family_shape) ||
+      !parse_budget("weight-cap", 1, 1000, weight_cap))
+    return 1;
+  family_scheduler::scheduler::global().configure(max_family_shape, weight_cap);
+  family_scheduler::scheduler::global().reset();
+
+  bool target_rotate = true;
+  if (options.count("target-rotate")) {
+    string v = options["target-rotate"];
+    if (v == "0" || v == "false" || v == "off")
+      target_rotate = false;
+    else if (!v.empty() && v != "1" && v != "true" && v != "on") {
+      cerr << "invalid --target-rotate value: " << v << endl;
+      return 1;
+    }
+  }
+  target_rotation::rotator::global().configure(true, target_rotate);
+  target_rotation::rotator::global().reset();
+
+  result_verify::check_mode result_check_mode =
+      result_verify::check_mode::repeatability;
+  if (options.count("result-check")) {
+    string err;
+    if (!result_verify::parse_check_mode(options["result-check"],
+                                         result_check_mode, err)) {
+      cerr << "invalid --result-check: " << err << endl;
+      return 1;
+    }
+  }
+
+  long metadata_refresh_every = 1000;
+  long fixture_reset_every = 0;
+  long concurrent_sessions = 0;
+  long concurrent_every = 20;
+  auto parse_long_option = [&](const char *name, long minimum, long maximum,
+                               long &field) -> bool {
+    if (!options.count(name))
+      return true;
+    try {
+      size_t pos = 0;
+      string text = options[name];
+      long v = stol(text, &pos);
+      if (pos != text.size() || v < minimum || v > maximum)
+        throw invalid_argument("out of range");
+      field = v;
+      return true;
+    } catch (const std::exception &) {
+      cerr << "invalid --" << name << " value: " << options[name] << endl;
+      return false;
+    }
+  };
+  if (!parse_long_option("metadata-refresh-every", 0, 1000000000L,
+                         metadata_refresh_every) ||
+      !parse_long_option("fixture-reset-every", 0, 1000000000L,
+                         fixture_reset_every) ||
+      !parse_long_option("concurrent-sessions", 0, 32, concurrent_sessions) ||
+      !parse_long_option("concurrent-every", 1, 1000000L, concurrent_every))
+    return 1;
+  if (concurrent_sessions > 0 && (options.count("sqlite") ||
+                                  options.count("monetdb"))) {
+    cerr << "--concurrent-sessions is only supported for PostgreSQL/IvorySQL targets"
+         << endl;
+    return 1;
   }
 
   if (options.count("minimize")) {
@@ -843,14 +969,19 @@ int main(int argc, char *argv[])
 
       scope_cleanup_guard pretest_cleanup_guard;
 
+      auto reload_test_metadata = [&](const string &nsp) {
+        if (auto sp = dynamic_pointer_cast<schema_pqxx>(schema)) {
+          sp->reload_test_schema(nsp);
+          schema->fill_scope(scope);
+        }
+      };
       auto search_path_sql = [&](const string &test_schema) {
         return "set search_path to " + quote_sql_ident(test_schema) +
                ", public";
       };
       if (pre_test_enabled) {
         auto refresh = [&](const string &nsp) {
-          if (auto sp = dynamic_pointer_cast<schema_pqxx>(schema))
-            sp->reload_test_schema(nsp);
+          reload_test_metadata(nsp);
         };
         string test_schema = pre_test_schema_override.empty()
             ? "sqlsmith_pt_" + hex32(static_cast<uint64_t>(seed)) + "_" +
@@ -922,17 +1053,19 @@ int main(int argc, char *argv[])
       // Some generated statements (DISCARD ALL / RESET ALL / SET search_path)
       // reset the session search_path.  Re-apply the isolated pre_test schema
       // so subsequent unqualified DDL stays inside the drop-safe schema.
-      auto restore_search_path_if_needed = [&](const string &sql_text) {
-        if (!pre_test_enabled || pretest_result.test_schema.empty())
-          return;
+      auto statement_resets_search_path = [](const string &sql_text) {
         string lower = sql_text;
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return (char)std::tolower(c); });
-        bool resets = lower.find("discard all") != string::npos ||
-                      lower.find("reset all") != string::npos ||
-                      (lower.find("set search_path") != string::npos &&
-                       lower.find("set local search_path") == string::npos);
-        if (!resets)
+        return lower.find("discard all") != string::npos ||
+               lower.find("reset all") != string::npos ||
+               (lower.find("set search_path") != string::npos &&
+                lower.find("set local search_path") == string::npos);
+      };
+      auto restore_search_path_if_needed = [&](const string &sql_text) {
+        if (!pre_test_enabled || pretest_result.test_schema.empty())
+          return;
+        if (!statement_resets_search_path(sql_text))
           return;
         try {
           ensure_dut()->execute(search_path_sql(pretest_result.test_schema),
@@ -986,10 +1119,20 @@ int main(int argc, char *argv[])
 
       // Verify-only runs may request --max-queries=0; skip the fuzz loop.
       bool post_cleanup_ok = !pre_test_enabled;
-      if (!dry_run) {
       long queries_generated = 0;
+      long scheduled_queries = 0;
       long generation_failures = 0;
+      long repeat_checked = 0;
+      long repeat_mismatches = 0;
+      long metadata_refreshes = 0;
+      long metadata_refresh_failures = 0;
+      long fixture_resets = 0;
+      long fixture_reset_failures = 0;
+      long concurrent_sessions_run = 0;
+      long concurrent_probes = 0;
+      long concurrent_errors = 0;
       auto loop_start = steady_clock::now();
+      if (!dry_run) {
 
       auto run_generated = [&](shared_ptr<prod> gen, bool sweep,
                                const std::mt19937_64 &rng_before) {
@@ -1046,8 +1189,41 @@ int main(int argc, char *argv[])
               }
           } else {
             rec.status = "ok";
-            for (auto l : loggers)
-              l->executed(*gen);
+            result_verify::statement_kind stmt_kind =
+                result_verify::statement_kind::other;
+            if (result_verify::repeatability_eligible(
+                    family, sql_text, autocommit, rec.result_checked,
+                    result_check_mode, &stmt_kind)) {
+              dut_exec_result second =
+                  ensure_dut()->execute(sql_text, autocommit);
+              restore_search_path_if_needed(sql_text);
+              ++repeat_checked;
+              std::string detail;
+              if (!result_verify::results_match(result, second, detail)) {
+                rec.status = "result_mismatch";
+                rec.message = detail;
+                rec.check_kind = result_verify::check_kind_for(stmt_kind);
+                rec.result_digest = second.digest;
+                rec.result_preview = second.first_row;
+                ++repeat_mismatches;
+                if (getenv("SQLSMITH_PRINT_ERROR_QUERY") ||
+                    options.count("verbose")) {
+                  cerr << "\n--- RESULT MISMATCH ---\n" << sql_text
+                       << "\n--- " << rec.message << "\n";
+                }
+                dut::failure failure_to_log(rec.message, "RESULT_MISMATCH");
+                for (auto l : loggers)
+                  try {
+                    l->error(*gen, failure_to_log);
+                  } catch (runtime_error &e) {
+                    cerr << endl << "log failed: " << typeid(*l).name() << ": "
+                         << e.what() << endl;
+                  }
+              }
+            }
+            if (rec.status == "ok")
+              for (auto l : loggers)
+                l->executed(*gen);
           }
         } else {
           if (result.broken)
@@ -1098,10 +1274,152 @@ int main(int argc, char *argv[])
           rng_out << rng_before;
           rec.rng_state_before = rng_out.str();
         }
+        family_scheduler::scheduler::global().record_result(family, rec.status);
         reporter.query(rec);
 
         if (result.broken) {
           this_thread::sleep_for(milliseconds(1000));
+        }
+      };
+
+      vector<shared_ptr<dut_libpq> > extra_duts;
+      vector<struct scope> extra_scopes;
+      if (concurrent_sessions > 0 && options.count("target")) {
+        for (long i = 0; i < concurrent_sessions; ++i) {
+          auto conn = make_shared<dut_libpq>(options["target"]);
+          conn->set_statement_timeout_ms(timeout_ms);
+          if (pre_test_enabled && !pretest_result.test_schema.empty()) {
+            dut_exec_result sp_res = conn->execute(
+                search_path_sql(pretest_result.test_schema), true);
+            if (!sp_res.ok)
+              cerr << "warning: concurrent session search_path failed: "
+                   << sp_res.message << endl;
+          }
+          extra_duts.push_back(conn);
+          extra_scopes.emplace_back();
+          schema->fill_scope(extra_scopes.back());
+        }
+        cerr << "concurrent sessions: " << extra_duts.size() << endl;
+      }
+
+      auto run_concurrent_probe = [&]() {
+        if (extra_duts.empty())
+          return;
+        struct probe_item {
+          shared_ptr<dut_libpq> conn;
+          shared_ptr<prod> gen;
+          string sql;
+          string family;
+          bool autocommit = false;
+          bool restore_search_path = false;
+          std::mt19937_64 rng_before = smith::rng;
+        };
+        vector<probe_item> items;
+        bool prev_safe = safe_only_enabled();
+        set_safe_only(true);
+        for (size_t i = 0; i < extra_duts.size(); ++i) {
+          try {
+            probe_item item;
+            item.conn = extra_duts[i];
+            item.rng_before = smith::rng;
+            item.gen = statement_factory(&extra_scopes[i]);
+            item.family = last_statement_family();
+            item.autocommit = last_statement_autocommit();
+            ostringstream sql;
+            item.gen->out(sql);
+            item.sql = sql.str();
+            item.restore_search_path =
+                statement_resets_search_path(item.sql);
+            items.push_back(item);
+          } catch (const std::exception &) {
+            ++concurrent_errors;
+          }
+        }
+        set_safe_only(prev_safe);
+        if (items.empty())
+          return;
+        vector<dut_exec_result> results(items.size());
+        vector<thread> threads;
+        for (size_t i = 0; i < items.size(); ++i) {
+          threads.emplace_back([&, i]() {
+            try {
+              results[i] =
+                  items[i].conn->execute(items[i].sql, items[i].autocommit);
+              if (items[i].restore_search_path && pre_test_enabled &&
+                  !pretest_result.test_schema.empty())
+                items[i].conn->execute(
+                    search_path_sql(pretest_result.test_schema), true);
+            } catch (const std::exception &e) {
+              results[i].ok = false;
+              results[i].message = e.what();
+            }
+          });
+        }
+        for (auto &t : threads)
+          t.join();
+        ++concurrent_probes;
+        ++concurrent_sessions_run;
+        for (size_t i = 1; i < items.size(); ++i)
+          ++concurrent_sessions_run;
+        for (size_t i = 0; i < items.size(); ++i) {
+          ++queries_generated;
+          restore_search_path_if_needed(items[i].sql);
+          run_report::query_record rec;
+          rec.index = queries_generated;
+          rec.family = items[i].family;
+          rec.sql = items[i].sql;
+          rec.executed = true;
+          rec.rows = results[i].rows;
+          rec.elapsed_ms = results[i].elapsed_ms;
+          rec.sqlstate = results[i].sqlstate;
+          rec.message = results[i].message;
+          rec.result_digest = results[i].digest;
+          rec.result_preview = results[i].first_row;
+          rec.result_checked = items[i].gen->result_checked();
+          rec.target_ids = items[i].gen->coverage_target_ids();
+          rec.check_kind = "concurrent_session";
+          if (results[i].ok) {
+            bool self_ok = !rec.result_checked ||
+                (results[i].rows == 1 && !results[i].scalar_is_null &&
+                 results[i].scalar_value == "1");
+            rec.status = self_ok ? "ok" : "result_mismatch";
+            if (!self_ok) {
+              rec.message = "concurrent self-check result mismatch";
+              ++concurrent_errors;
+            }
+          } else if (results[i].timeout || results[i].sqlstate == "57014") {
+            rec.status = "timeout";
+          } else {
+            const bool strict_oracle =
+                rec.family.rfind("oracle_", 0) == 0;
+            run_report::error_class cls = run_report::classify_error(
+                results[i].sqlstate, results[i].message, strict_oracle);
+            switch (cls) {
+            case run_report::error_class::expected:
+              rec.status = "expected_error";
+              break;
+            case run_report::error_class::timeout:
+              rec.status = "timeout";
+              break;
+            case run_report::error_class::environmental:
+              rec.status = "environmental_error";
+              break;
+            default:
+              rec.status = "unexpected_error";
+              ++concurrent_errors;
+              break;
+            }
+          }
+          if (rec.status == "unexpected_error" ||
+              rec.status == "result_mismatch" ||
+              rec.status == "timeout") {
+            ostringstream rng_out;
+            rng_out << items[i].rng_before;
+            rec.rng_state_before = rng_out.str();
+          }
+          family_scheduler::scheduler::global().record_result(
+              items[i].family, rec.status);
+          reporter.query(rec);
         }
       };
 
@@ -1204,7 +1522,52 @@ int main(int argc, char *argv[])
           continue;
         }
         generation_failures = 0;
+        ++scheduled_queries;
         run_generated(gen, false, rng_before);
+
+        if (!extra_duts.empty() && concurrent_every > 0 &&
+            scheduled_queries % concurrent_every == 0)
+          run_concurrent_probe();
+
+        if (pre_test_enabled && metadata_refresh_every > 0 &&
+            scheduled_queries % metadata_refresh_every == 0 &&
+            !pretest_result.test_schema.empty()) {
+          try {
+            reload_test_metadata(pretest_result.test_schema);
+            for (size_t i = 0; i < extra_scopes.size(); ++i)
+              schema->fill_scope(extra_scopes[i]);
+            ++metadata_refreshes;
+          } catch (const std::exception &e) {
+            ++metadata_refresh_failures;
+            if (options.count("verbose"))
+              cerr << "metadata refresh failed: " << e.what() << endl;
+          }
+        }
+
+        if (pre_test_enabled && fixture_reset_every > 0 &&
+            scheduled_queries % fixture_reset_every == 0) {
+          try {
+            auto reset_exec = [&](const std::string &stmt) {
+              dut_exec_result r = ensure_dut()->execute(stmt, true);
+              if (!r.ok)
+                throw std::runtime_error(r.message.empty() ? "fixture reset failed"
+                                                           : r.message);
+            };
+            live_pretest::reset_report rr =
+                live_pretest::reset_fixtures(pretest_result, reset_exec);
+            if (rr.ok)
+              ++fixture_resets;
+            else {
+              ++fixture_reset_failures;
+              if (options.count("verbose"))
+                cerr << "fixture reset failed: " << rr.error << endl;
+            }
+          } catch (const std::exception &e) {
+            ++fixture_reset_failures;
+            if (options.count("verbose"))
+              cerr << "fixture reset failed: " << e.what() << endl;
+          }
+        }
       }
       }
 
@@ -1229,6 +1592,37 @@ int main(int argc, char *argv[])
           pre_test_enabled ? &pretest_result : nullptr, pre_test_enabled,
           pre_test_fixture_sql_path);
       extra += ",\n" + post_test_json;
+      extra += ",\n\"query_budget\": {" + query_budget::stats_json() + "}";
+      extra += ",\n\"family_scheduler\": {" +
+               family_scheduler::scheduler::global().stats_json() + "}";
+      extra += ",\n\"target_rotation\": {" +
+               target_rotation::rotator::global().stats_json() + "}";
+      {
+        ostringstream st;
+        st << "{\"mode\": \""
+           << result_verify::check_mode_token(result_check_mode)
+           << "\", \"repeatability_checked\": " << repeat_checked
+           << ", \"result_mismatches\": " << repeat_mismatches << "}";
+        extra += ",\n\"result_verification\": " + st.str();
+      }
+      extra += ",\n\"ivorysql_support_matrix\": " +
+               ivorysql_support_matrix_json();
+      {
+        ostringstream st;
+        st << "{\"metadata_refresh_every\": " << metadata_refresh_every
+           << ", \"metadata_refreshes\": " << metadata_refreshes
+           << ", \"metadata_refresh_failures\": "
+           << metadata_refresh_failures
+           << ", \"fixture_reset_every\": " << fixture_reset_every
+           << ", \"fixture_resets\": " << fixture_resets
+           << ", \"fixture_reset_failures\": " << fixture_reset_failures
+           << ", \"concurrent_sessions\": " << concurrent_sessions
+           << ", \"concurrent_every\": " << concurrent_every
+           << ", \"concurrent_probes\": " << concurrent_probes
+           << ", \"concurrent_executions\": " << concurrent_sessions_run
+           << ", \"concurrent_errors\": " << concurrent_errors << "}";
+        extra += ",\n\"adaptive_runtime\": " + st.str();
+      }
       reporter.finish(extra);
       if (options.count("report") || options.count("evidence-dir")) {
         cerr << "report: generated=" << reporter.generated()

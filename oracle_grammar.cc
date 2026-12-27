@@ -27,6 +27,7 @@
 #include "prod.hh"
 #include "random.hh"
 #include "schema.hh"
+#include "target_rotation.hh"
 
 using namespace std;
 
@@ -485,6 +486,7 @@ string oracle_base64_hex(const string &raw)
 }
 
 int oracle_levenshtein(const string &a, const string &b);
+int oracle_edit_distance_similarity(const string &a, const string &b);
 string oracle_replace_digits(const string &s, const string &replacement);
 string oracle_replace_digit_runs(const string &s, const string &replacement);
 string oracle_first_digit_run(const string &s);
@@ -2830,7 +2832,8 @@ struct oracle_select_into_stmt : prod {
         }));
       }
       parts.push_back(gt::seq({
-        gt::text(" then raise "), gt::text(exc), gt::text("; end if; end; "),
+        gt::text(" then raise "), gt::text(exc),
+        gt::text("; end if; end; end; "),
       }));
       parts.push_back(oracle_select_one_tree());
     }
@@ -3081,9 +3084,8 @@ struct oracle_pkg_diag_func_stmt : prod {
     w2 = w2.substr(0, static_cast<size_t>(oracle_int(1, 24)));
     string w1s = oracle_sql_string(w1);
     string w2s = oracle_sql_string(w2);
+    int similarity = oracle_edit_distance_similarity(w1, w2);
     int dist = oracle_levenshtein(w1, w2);
-    int maxlen = static_cast<int>(std::max(w1.size(), w2.size()));
-    int similarity = dist == 0 ? 100 : 100 - (100 * dist) / maxlen;
     const char alphabet[] =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ";
     int ulen = oracle_int(1, 20);
@@ -3694,8 +3696,7 @@ struct oracle_sys_function_matrix_stmt : prod {
     }
     {
       int dist = oracle_levenshtein(w1, w2);
-      int maxlen = static_cast<int>(std::max(w1.size(), w2.size()));
-      int sim = dist == 0 ? 100 : std::max(0, 100 - (100 * dist) / maxlen);
+      int sim = oracle_edit_distance_similarity(w1, w2);
       if (oracle_pkg_member_available(s, "utl_match", "edit_distance"))
         variants.push_back(oracle_conditions_node({oracle_check_equal(
             "sys.utl_match.edit_distance(" + w1s + ", " + w2s + ")",
@@ -4171,9 +4172,9 @@ string oracle_qrows_inline_sql(const vector<oracle_qrow> &rows)
     if (i)
       parts.push_back(gt::text(" union all "));
     parts.push_back(gt::seq({
-      gt::text("select "), gt::text(std::to_string(rows[i].x)),
-      gt::text(" x, "), gt::text(std::to_string(rows[i].y)),
-      gt::text(" y, "), gt::text(oracle_sql_string(rows[i].s)),
+      gt::text("select cast("), gt::text(std::to_string(rows[i].x)),
+      gt::text(" as number) x, cast("), gt::text(std::to_string(rows[i].y)),
+      gt::text(" as number) y, "), gt::text(oracle_sql_string(rows[i].s)),
       gt::text(" s, "), gt::text(std::to_string(rows[i].g)),
       gt::text(" g, date '"), gt::text(rows[i].d), gt::text("' d from dual"),
     }));
@@ -5964,6 +5965,19 @@ int oracle_levenshtein(const string &a, const string &b)
   return prev[b.size()];
 }
 
+int oracle_edit_distance_similarity(const string &a, const string &b)
+{
+  size_t maxlen = std::max(a.size(), b.size());
+  if (maxlen == 0)
+    return 100;
+  int dist = oracle_levenshtein(a, b);
+  // Verified on IvorySQL: UTL_MATCH.EDIT_DISTANCE_SIMILARITY rounds
+  // 100 * (maxlen - dist) / maxlen half-up (e.g. 2/17 -> 12, 7/8 -> 88).
+  return (100 * (static_cast<int>(maxlen) - dist) +
+          static_cast<int>(maxlen) / 2) /
+         static_cast<int>(maxlen);
+}
+
 int oracle_count_digits(const string &s)
 {
   int n = 0;
@@ -6768,7 +6782,7 @@ oracle_row_scalar oracle_random_row_scalar(int depth,
   return e;
 }
 
-string oracle_structured_query_text()
+string oracle_structured_query_text(bool ivory_oracle = false)
 {
   int nrows = oracle_int(1, 10);
   if (oracle_chance(1, 12))
@@ -6947,7 +6961,8 @@ string oracle_structured_query_text()
         string a1 = "u" + token + to_string(++alias);
         string a2 = "u" + token + to_string(++alias);
         string opstr = op == 0 ? " union all " : (op == 1 ? " union " :
-                        (op == 2 ? " intersect " : " minus "));
+                        (op == 2 ? " intersect " :
+                         (ivory_oracle ? " except " : " minus ")));
         cur = "select x, y, s, g, d from (" + cur + ") " + a1 + opstr +
               "select x, y, s, g, d from (" + other_sql + ") " + a2;
         if (op == 0) {
@@ -6998,7 +7013,9 @@ string oracle_structured_query_text()
           if (oracle_qrow_cmp_col(a, b, col, cmp))
             return cmp < 0;
         }
-        return oracle_qrow_less(a, b);
+        // Dense-rank compares only the selected ORDER BY columns; falling
+        // back to full-row order would make equal keys compare unequal.
+        return false;
       };
       vector<oracle_qrow> uniq = rows;
       std::sort(uniq.begin(), uniq.end(), key_less);
@@ -7888,7 +7905,10 @@ struct oracle_structured_query_stmt : prod {
   string text;
   oracle_structured_query_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = oracle_structured_query_text();
+    bool ivory_oracle =
+        s && s->schema && s->schema->generator &&
+        s->schema->generator->kind() == generator_kind::ivorysql_oracle;
+    text = oracle_structured_query_text(ivory_oracle);
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -8049,10 +8069,10 @@ struct oracle_datatype_declarations_stmt : prod {
       gt::text("declare k char(5); l varchar2(10); m nchar(5);"
                " u varchar2(10); exc exception; begin k := "),
       gt::text(lit), gt::text("; l := "), gt::text(lit), gt::text("; m := "),
-      gt::text(lit), gt::text("; u := '中文'; if trim(k) <> "), gt::text(lit),
-      gt::text(" or l <> "), gt::text(lit), gt::text(" or trim(m) <> "),
-      gt::text(lit),
-      gt::text(" or u <> '中文' then raise exc; end if; end;"),
+      gt::text(lit), gt::text("; u := '中文'; if trim(k) <> trim("),
+      gt::text(lit), gt::text(") or l <> "), gt::text(lit),
+      gt::text(" or trim(m) <> trim("), gt::text(lit),
+      gt::text(") or u <> '中文' then raise exc; end if; end;"),
     }));
     string tok2 = oracle_ascii_token();
     if (tok2.empty())
@@ -8581,17 +8601,10 @@ bool oracle_bc_typical_arg(const builtin_catalog::target &t, size_t idx,
     expr = oracle_sql_string("i");
     return true;
   }
-  if (fn == "regexp_instr" && oracle_bc_type_is_integer(ty)) {
-    if (idx == 4)
-      expr = "0";
-    else if (idx == 6)
-      expr = "1";
-    else
-      return false;
-    return true;
-  }
-  if (fn == "regexp_substr" && idx == 5 && oracle_bc_type_is_integer(ty)) {
-    expr = "1";
+  if (fn.find("regexp_") == 0 && oracle_bc_type_is_integer(ty)) {
+    // Keep start/nth/subexpr positions in valid ranges while preserving
+    // randomized match patterns and flags.
+    expr = (fn == "regexp_instr" && idx == 4) ? "0" : "1";
     return true;
   }
   if (fn == "set_masklen" && idx == 1 && oracle_bc_type_is_integer(ty)) {
@@ -8738,6 +8751,60 @@ bool oracle_bc_typical_arg(const builtin_catalog::target &t, size_t idx,
         expr = oracle_sql_string("");
         return true;
       }
+    }
+    return false;
+  }
+  if (fn == "make_interval") {
+    if (t.params.size() >= 7 && idx == 6) {
+      expr = "1.5";
+      return true;
+    }
+    if (idx < 6 && oracle_bc_type_is_integer(ty)) {
+      expr = to_string(oracle_int(0, 2));
+      return true;
+    }
+    return false;
+  }
+  if ((fn == "lpad" || fn == "rpad") && t.params.size() >= 2) {
+    if (idx == 1 && oracle_bc_type_is_integer(ty)) {
+      expr = to_string(oracle_int(1, 12));
+      return true;
+    }
+    if (idx == 2 && oracle_bc_type_is_string(ty)) {
+      expr = oracle_sql_string("ab");
+      return true;
+    }
+    return false;
+  }
+  if (fn == "repeat" && t.params.size() >= 2 && idx == 1 &&
+      oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(1, 4));
+    return true;
+  }
+  if ((fn == "left" || fn == "right") && t.params.size() >= 2 &&
+      idx == 1 && oracle_bc_type_is_integer(ty)) {
+    expr = to_string(oracle_int(1, 12));
+    return true;
+  }
+  if (fn == "overlay" && t.params.size() >= 3) {
+    if (idx == 2 && oracle_bc_type_is_integer(ty)) {
+      expr = to_string(oracle_int(1, 5));
+      return true;
+    }
+    if (idx == 3 && oracle_bc_type_is_integer(ty)) {
+      expr = to_string(oracle_int(1, 5));
+      return true;
+    }
+    return false;
+  }
+  if (fn == "instr" && t.params.size() >= 3) {
+    if (idx == 2 && oracle_bc_type_is_integer(ty)) {
+      expr = "1";
+      return true;
+    }
+    if (idx == 3 && oracle_bc_type_is_integer(ty)) {
+      expr = "1";
+      return true;
     }
     return false;
   }
@@ -8917,7 +8984,7 @@ string oracle_bc_build_function(scope *s, const builtin_catalog::target &t,
   (void)s;
   string callee = t.schema + "." + t.name;
   vector<string> args;
-  if (oracle_bc_typical_inputs && t.name == "generate_series" &&
+  if (t.name == "generate_series" &&
       t.params.size() >= 2) {
     string ty0 = oracle_bc_lower(t.params[0].type_name);
     if (ty0 == "timestamp" || ty0 == "timestamptz" ||
@@ -8972,9 +9039,7 @@ string oracle_bc_build_function(scope *s, const builtin_catalog::target &t,
     for (size_t i = 0; i < t.params.size(); ++i) {
       const auto &p = t.params[i];
       string expr;
-      if (oracle_bc_typical_inputs && oracle_bc_typical_arg(t, i, expr))
-        ;
-      else
+      if (!oracle_bc_typical_arg(t, i, expr))
         expr = oracle_bc_literal(p.type_name);
       args.push_back(oracle_bc_cast_arg(p.type_name, expr));
     }
@@ -9025,13 +9090,7 @@ string oracle_bc_build_utl_match(const builtin_catalog::target &t,
         oracle_bc_pkg_call(t, {q1, q2}) + " = " + to_string(dist));
   }
   if (t.name == "edit_distance_similarity") {
-    int dist = oracle_levenshtein(s1, s2);
-    int maxlen = static_cast<int>(std::max(s1.size(), s2.size()));
-    int sim = maxlen == 0
-        ? 100
-        : static_cast<int>(std::llround(
-              100.0 * static_cast<double>(maxlen - dist) /
-              static_cast<double>(maxlen)));
+    int sim = oracle_edit_distance_similarity(s1, s2);
     if (sim < 0)
       sim = 0;
     return oracle_bc_select_bool(
@@ -10104,6 +10163,17 @@ const builtin_catalog::target *oracle_builtin_pick(scope *s, int kind_mask)
   }
   if (choices.empty())
     return nullptr;
+  vector<target_rotation::target_entry> entries;
+  entries.reserve(choices.size());
+  for (const auto *t : choices)
+    entries.push_back({ t->id, 1 });
+  target_rotation::rotator &rot = target_rotation::rotator::global();
+  if (!rot.enabled())
+    return choices[oracle_int(0, static_cast<int>(choices.size()) - 1)];
+  std::string picked = rot.pick(entries, smith::rng);
+  for (const auto *t : choices)
+    if (t->id == picked)
+      return t;
   return choices[oracle_int(0, static_cast<int>(choices.size()) - 1)];
 }
 
@@ -10591,15 +10661,20 @@ bool oracle_family_ivorysql_supported(const char *name)
     "oracle_keep_dense_rank",
     "oracle_xmlagg_getclobval",
     "oracle_utl_raw_cast_varchar2",
-    "oracle_sys_function_matrix"
+    "oracle_sys_function_matrix",
+    // Observed zero-OK in a 10-minute IvorySQL Oracle run (2026-12-27):
+    // package overload calls fail with XX000 "more than one functions or
+    // procedures match this call"; type body syntax is rejected.
+    "oracle_package_overload",
+    "oracle_type_body"
   };
   return unsupported.count(name) == 0;
 }
 
 vector<statement_family> ivory_oracle_statement_families()
 {
-  // Emit every Oracle statement family from the IvorySQL Oracle grammar,
-  // including features IvorySQL currently rejects.  Silently filtering them
-  // hid real compatibility gaps from the fuzzer.
+  // The registry keeps the full Oracle-compatible family table; the
+  // ivorysql_oracle factory applies oracle_family_ivorysql_supported() as its
+  // support matrix (unless --include-ivory-unsupported is set for probing).
   return oracle_statement_families();
 }

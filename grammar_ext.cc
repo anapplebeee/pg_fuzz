@@ -29,6 +29,8 @@
 #include "expr.hh"
 #include "prod.hh"
 #include "skip_filter.hh"
+#include "query_budget.hh"
+#include "family_scheduler.hh"
 
 using namespace std;
 
@@ -269,9 +271,20 @@ struct table_func_ref : table_ref {
 
 table_func_ref::table_func_ref(prod *p) : table_ref(p)
 {
+  if (query_budget::enabled() && !query_budget::can_add_relation(1))
+    throw runtime_error("relation budget exhausted");
   auto &cands = scope->schema->set_routines;
   if (cands.empty())
     throw runtime_error("no set-returning function in catalog");
+  auto integer_like = [](sqltype *t) {
+    if (!t)
+      return false;
+    std::string name = schema::base_type_name(t->name);
+    for (char &ch : name)
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return name == "int2" || name == "int4" || name == "int8" ||
+           name == "smallint" || name == "integer" || name == "bigint";
+  };
   vector<routine *> usable;
   for (auto &r : cands) {
     if (!r.restype || r.restype->pseudo)
@@ -280,14 +293,45 @@ table_func_ref::table_func_ref(prod *p) : table_ref(p)
     for (auto a : r.argtypes)
       if (!a || a->pseudo)
         ok = false;
+    if (!ok)
+      continue;
+    // generate_series over a huge random integer range can emit millions of
+    // rows and dominates execution time.  Keep integer variants only and feed
+    // them a bounded range below instead of unbounded literals.
+    bool is_generate_series = r.name == "generate_series" ||
+        (r.name.size() > 15 &&
+         r.name.compare(r.name.size() - 15, 15, "generate_series") == 0);
+    if (is_generate_series) {
+      for (auto a : r.argtypes)
+        if (!integer_like(a))
+          ok = false;
+    }
     if (ok)
       usable.push_back(&r);
   }
   if (usable.empty())
     throw runtime_error("no usable set-returning function");
   proc = random_pick(usable);
-  for (auto argtype : proc->argtypes)
-    args.push_back(make_shared<const_expr>(this, argtype));
+  bool is_generate_series = proc->name == "generate_series" ||
+      (proc->name.size() > 15 &&
+       proc->name.compare(proc->name.size() - 15, 15, "generate_series") == 0);
+  if (is_generate_series) {
+    int maxrows = query_budget::enabled() ? query_budget::max_srf_rows() : 200;
+    if (maxrows < 2)
+      maxrows = 2;
+    long start = 1 + static_cast<long>(d100() % maxrows);
+    long span = 1 + static_cast<long>(d100() % std::max(1, maxrows - 1));
+    for (std::size_t i = 0; i < proc->argtypes.size(); ++i) {
+      long value = i == 0 ? start : (i == 1 ? start + span
+                                             : 1 + static_cast<long>(d100() % 5));
+      args.push_back(make_shared<literal_expr>(
+          this, proc->argtypes[i], std::to_string(value)));
+    }
+  } else {
+    for (auto argtype : proc->argtypes)
+      args.push_back(make_shared<const_expr>(this, argtype));
+  }
+  query_budget::note_relation();
   rel.columns().push_back(column("v", proc->restype));
   refs.push_back(make_shared<aliased_relation>(gt::identifier("tf"), &rel));
 }
@@ -324,6 +368,8 @@ struct values_table_ref : table_ref {
 
 values_table_ref::values_table_ref(prod *p) : table_ref(p)
 {
+  if (query_budget::enabled() && !query_budget::can_add_relation(1))
+    throw runtime_error("relation budget exhausted");
   vector<sqltype *> types;
   int ncols = 1 + (d6() % 3);
   for (int i = 0; i < ncols; ++i) {
@@ -340,6 +386,7 @@ values_table_ref::values_table_ref(prod *p) : table_ref(p)
       row.push_back(make_shared<const_expr>(this, types[c]));
     rows.push_back(row);
   }
+  query_budget::note_relation();
   refs.push_back(make_shared<aliased_relation>(gt::identifier("vals"), &rel));
 }
 
@@ -1984,7 +2031,7 @@ struct alter_sequence_stmt : prod {
                   gt::text(" maxvalue "),
                   gt::text(std::to_string(gt::random_int(10, 1000))) }),
         gt::text("cycle"),
-        gt::text("no cycle"),
+        gt::text(s->schema->generator->sequence_no_cycle_clause()),
       }),
     }));
   }
@@ -2741,7 +2788,6 @@ string random_conversion_pair_clause()
     { "BIG5", "UTF8", "big5_to_utf8" },
     { "LATIN1", "UTF8", "iso8859_1_to_utf8" },
     { "KOI8R", "UTF8", "koi8r_to_utf8" },
-    { "EUC_CN", "MULE_INTERNAL", "euc_cn_to_mic" },
     { "GB18030", "UTF8", "gb18030_to_utf8" },
     { "JOHAB", "UTF8", "johab_to_utf8" },
   };
@@ -2809,6 +2855,165 @@ template <typename T>
 shared_ptr<prod> make_select_family(struct scope *s)
 {
   return make_shared<T>((prod *)0, s);
+}
+
+string random_literal_sql(struct scope *s, sqltype *type)
+{
+  if (!s || !s->schema || !type)
+    return "null";
+  const type_value::spec *sp = s->schema->find_type_spec(type);
+  if (sp && (sp->kind != type_value::family::unknown || !sp->labels.empty())) {
+    type_value::mode sample_mode = type_value::pick_mode(smith::rng, true);
+    string lit = type_value::literal(*sp, smith::rng, sample_mode);
+    if (!lit.empty())
+      return "cast(" + lit + " as " + type->name + ")";
+  }
+  if (type == s->schema->inttype)
+    return to_string(d100());
+  if (type == s->schema->booltype)
+    return (d6() > 3) ? s->schema->true_literal : s->schema->false_literal;
+  return "cast(null as " + type->name + ")";
+}
+
+string random_where_clause(const table &tab)
+{
+  const column &c = random_pick(const_cast<table &>(tab).columns());
+  switch (d6() % 4) {
+  case 0: return c.name + " is not null";
+  case 1: return c.name + " is null";
+  case 2: return "not (" + c.name + " is null)";
+  default: return c.name + " is not distinct from " + c.name;
+  }
+}
+
+shared_ptr<prod> make_transaction_dml_prod(struct scope *s)
+{
+  table *tab = pick_user_base_table(s);
+  column &c1 = random_pick(tab->columns());
+  column &c2 = random_pick(tab->columns());
+  string lit = random_literal_sql(s, c1.type);
+  string sp1 = gt::identifier("sp_a");
+  string sp2 = gt::identifier("sp_b");
+  string w1 = random_where_clause(*tab);
+  string w2 = random_where_clause(*tab);
+  string sql;
+  switch (gt::random_int(0, 3)) {
+  case 0:
+    sql = "savepoint " + sp1 + "; update " + tab->ident() + " set " +
+          c1.name + " = " + lit + " where " + w1 + "; savepoint " + sp2 +
+          "; delete from " + tab->ident() + " where " + w2 +
+          "; rollback to savepoint " + sp2 + "; select count(*) from " +
+          tab->ident();
+    break;
+  case 1:
+    sql = "savepoint " + sp1 + "; delete from " + tab->ident() +
+          " where " + w1 + "; savepoint " + sp2 + "; update " +
+          tab->ident() + " set " + c1.name + " = " + lit + " where " + w2 +
+          "; rollback to savepoint " + sp2 + "; select count(*) from " +
+          tab->ident();
+    break;
+  case 2:
+    sql = "savepoint " + sp1 + "; update " + tab->ident() + " set " +
+          c1.name + " = " + c1.name + " where " + w1 +
+          "; rollback to savepoint " + sp1 + "; select count(*) from " +
+          tab->ident();
+    break;
+  default:
+    sql = "savepoint " + sp1 + "; insert into " + tab->ident() + " (" +
+          c1.name + ") select " + lit + " where not exists (select 1 from " +
+          tab->ident() + " where 1 = 0); savepoint " + sp2 + "; delete from " +
+          tab->ident() + " where " + w2 + "; rollback to savepoint " + sp2 +
+          "; select count(*) from " + tab->ident();
+    break;
+  }
+  return make_grammar_stmt(s, gt::text(sql));
+}
+
+shared_ptr<prod> make_partitioned_lifecycle_prod(struct scope *s)
+{
+  string name = gt::identifier("sqlsmith_part");
+  string p1 = name + "_p1";
+  string p2 = name + "_p2";
+  string schema_prefix;
+  if (s && s->schema && !s->schema->active_test_schema.empty())
+    schema_prefix = s->schema->active_test_schema + ".";
+  string qualified = schema_prefix + name;
+  vector<sqltype *> ddl_types = s->schema->common_types();
+  string vtype = "text";
+  if (!ddl_types.empty())
+    vtype = random_pick(ddl_types)->name;
+  int style = gt::random_int(0, 2);
+  string part_clause;
+  string child1;
+  string child2;
+  if (style == 0) {
+    int split = 10 + gt::random_int(0, 40);
+    part_clause = "partition by range (k)";
+    child1 = "create table " + schema_prefix + p1 +
+             " partition of " + qualified + " for values from (1) to (" +
+             to_string(split) + ")";
+    child2 = "create table " + schema_prefix + p2 +
+             " partition of " + qualified + " for values from (" +
+             to_string(split) + ") to (" + to_string(split + 50) + ")";
+  } else if (style == 1) {
+    int a = gt::random_int(1, 20);
+    int b = gt::random_int(21, 50);
+    part_clause = "partition by list (k)";
+    child1 = "create table " + schema_prefix + p1 +
+             " partition of " + qualified + " for values in (" +
+             to_string(a) + ", " + to_string(b) + ")";
+    child2 = "create table " + schema_prefix + p2 +
+             " partition of " + qualified +
+             " default";
+  } else {
+    part_clause = "partition by hash (k)";
+    child1 = "create table " + schema_prefix + p1 +
+             " partition of " + qualified + " for values with (modulus 2, remainder 0)";
+    child2 = "create table " + schema_prefix + p2 +
+             " partition of " + qualified + " for values with (modulus 2, remainder 1)";
+  }
+  string sql = "create table " + qualified + " (k integer not null, v " +
+               vtype + ") " + part_clause + "; " + child1 + "; " + child2;
+  int rows = 1 + gt::random_int(0, 3);
+  for (int i = 0; i < rows; ++i) {
+    string lit = random_literal_sql(s, sqltype::get(vtype));
+    sql += "; insert into " + qualified + " (k, v) values (" +
+           to_string(gt::random_int(1, 60)) + ", " + lit + ")";
+  }
+  if (gt::probability(35))
+    sql += "; explain (analyze, buffers) select * from " + qualified +
+           " where k > " + to_string(gt::random_int(0, 30));
+  else
+    sql += "; select count(*) from " + qualified +
+           " where k > " + to_string(gt::random_int(0, 30));
+  return make_grammar_stmt(s, gt::text(sql));
+}
+
+shared_ptr<prod> make_rls_lifecycle_prod(struct scope *s)
+{
+  string name = gt::identifier("sqlsmith_rls");
+  string pol = gt::identifier("sqlsmith_pol");
+  string schema_prefix;
+  if (s && s->schema && !s->schema->active_test_schema.empty())
+    schema_prefix = s->schema->active_test_schema + ".";
+  string qualified = schema_prefix + name;
+  string sql = "create table " + qualified +
+               " (id integer, owner name, note text); alter table " +
+               qualified + " enable row level security; alter table " +
+               qualified + " force row level security; create policy " + pol +
+               " on " + qualified + " using (owner = current_user) with check (owner = current_user); ";
+  int rows = 1 + gt::random_int(0, 3);
+  for (int i = 0; i < rows; ++i) {
+    sql += "insert into " + qualified +
+           " (id, owner, note) values (" +
+           to_string(gt::random_int(1, 100)) +
+           ", current_user, " + type_value::sql_quote("row " + to_string(i)) + "); ";
+  }
+  if (gt::probability(50))
+    sql += "update " + qualified + " set note = note where id > " +
+           to_string(gt::random_int(0, 50)) + "; ";
+  sql += "select count(*) from " + qualified;
+  return make_grammar_stmt(s, gt::text(sql));
 }
 
 const vector<statement_family> &base_family_table()
@@ -4556,6 +4761,24 @@ const vector<statement_family> &base_family_table()
           gt::text(" is "), gt::text(random_sql_string(false)),
         }));
       } },
+    { "transaction_dml_lifecycle", "TransactionStmt",
+      "SAVEPOINT + random UPDATE/DELETE + ROLLBACK TO SAVEPOINT + SELECT count(*)",
+      4, true, available_base_table,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_transaction_dml_prod(s);
+      } },
+    { "partitioned_table_lifecycle", "CreateTableStmt",
+      "random partitioned table (range/list/hash) with child partitions, inserts and plan/count query",
+      3, false, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_partitioned_lifecycle_prod(s);
+      } },
+    { "rls_policy_lifecycle", "CreatePolicyStmt",
+      "row level security table, policy, inserts/update and filtered count",
+      3, false, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_rls_lifecycle_prod(s);
+      } },
   };
   return families;
 }
@@ -4591,8 +4814,8 @@ vector<statement_family> ivory_statement_families()
                                 gt::text("'1/A'") }),
           gt::text(" with (mode "), gt::text(mode),
           gt::text(", timeout "),
-          gt::choice({ gt::text("10"), gt::text("100"),
-                                gt::text("1000"), gt::text("5000") }),
+          gt::choice({ gt::text("10"), gt::text("25"),
+                                gt::text("100") }),
           gt::text(", no_throw "),
           gt::choice({ gt::text("true"), gt::text("false") }),
           gt::text(")"),
@@ -4621,6 +4844,8 @@ namespace {
 
 bool safe_only_mode = false;
 bool skip_ivory_unsupported_mode = false;
+bool include_ivory_unsupported_mode = false;
+bool legacy_self_check_mode = false;
 std::string last_family_name;
 bool last_family_autocommit = false;
 bool last_family_safe = true;
@@ -4765,6 +4990,77 @@ bool skip_ivory_unsupported_enabled()
   return skip_ivory_unsupported_mode;
 }
 
+void set_include_ivory_unsupported(bool enabled)
+{
+  include_ivory_unsupported_mode = enabled;
+}
+
+bool include_ivory_unsupported_enabled()
+{
+  return include_ivory_unsupported_mode;
+}
+
+bool oracle_family_legacy_selfcheck(const char *name)
+{
+  if (!name)
+    return false;
+  static const std::set<std::string> legacy = {
+    "oracle_expr_selfcheck",
+    "oracle_builtin_function_matrix",
+    "oracle_pkg_raw_func",
+    "oracle_sys_function_matrix",
+    "oracle_func_sys_extra",
+    "oracle_dual_select"
+  };
+  return legacy.count(name) != 0;
+}
+
+void set_legacy_self_check(bool enabled)
+{
+  legacy_self_check_mode = enabled;
+}
+
+bool legacy_self_check_enabled()
+{
+  return legacy_self_check_mode;
+}
+
+vector<string> ivorysql_unsupported_family_names()
+{
+  vector<string> names;
+  for (auto &f : ivory_oracle_statement_families())
+    if (f.name && !oracle_family_ivorysql_supported(f.name))
+      names.push_back(f.name);
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  return names;
+}
+
+string ivorysql_support_matrix_json()
+{
+  ostringstream os;
+  auto unsupported = ivorysql_unsupported_family_names();
+  vector<string> legacy;
+  for (auto &f : ivory_oracle_statement_families())
+    if (f.name && oracle_family_legacy_selfcheck(f.name))
+      legacy.push_back(f.name);
+  std::sort(legacy.begin(), legacy.end());
+  legacy.erase(std::unique(legacy.begin(), legacy.end()), legacy.end());
+  os << "{\"unsupported_family_count\": " << unsupported.size()
+     << ", \"unsupported_families\": [";
+  for (size_t i = 0; i < unsupported.size(); ++i)
+    os << (i ? ", " : "") << "\"" << unsupported[i] << "\"";
+  os << "], \"legacy_self_check_enabled\": "
+     << (legacy_self_check_enabled() ? "true" : "false")
+     << ", \"legacy_self_check_families\": [";
+  for (size_t i = 0; i < legacy.size(); ++i)
+    os << (i ? ", " : "") << "\"" << legacy[i] << "\"";
+  os << "], \"include_ivory_unsupported\": "
+     << (include_ivory_unsupported_enabled() ? "true" : "false")
+     << "}";
+  return os.str();
+}
+
 const std::string &last_statement_family()
 {
   return last_family_name;
@@ -4799,6 +5095,8 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       return;
     if (safe_only_mode && !family_safe_only(f.name))
       return;
+    if (!legacy_self_check_mode && oracle_family_legacy_selfcheck(f.name))
+      return;
     if (const skip_filter::list *skip = skip_filter::active()) {
       if (skip->matches_family(f.name) ||
           skip->matches_family(family_feature(f.name)))
@@ -4819,8 +5117,12 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
   vector<statement_family> oracle_families;
   if (kind == generator_kind::ivorysql_oracle) {
     oracle_families = ivory_oracle_statement_families();
-    for (auto &f : oracle_families)
+    for (auto &f : oracle_families) {
+      if (!include_ivory_unsupported_mode &&
+          !oracle_family_ivorysql_supported(f.name))
+        continue;
       consider(f);
+    }
   } else if (kind == generator_kind::oracle) {
     oracle_families = oracle_official_statement_families();
     for (auto &f : oracle_families) {
@@ -4843,39 +5145,55 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
   if (candidates.empty())
     throw runtime_error("no statement family available for this database");
 
-  long total_weight = 0;
-  for (auto *f : candidates)
-    total_weight += f->weight;
+  std::map<std::string, const statement_family *> by_name;
+  vector<family_scheduler::candidate> sched_candidates;
+  sched_candidates.reserve(candidates.size());
+  for (auto *f : candidates) {
+    by_name[f->name] = f;
+    sched_candidates.push_back({ f->name, f->weight });
+  }
 
-  for (int attempt = 0; attempt < 200; ++attempt) {
+  family_scheduler::scheduler &sched = family_scheduler::scheduler::global();
+  for (int attempt = 0; attempt < 400; ++attempt) {
     s->new_stmt();
-    long pickv = std::uniform_int_distribution<long>(1, total_weight)(smith::rng);
-    const statement_family *chosen = candidates.back();
-    long acc = 0;
-    for (auto *f : candidates) {
-      acc += f->weight;
-      if (pickv <= acc) {
-        chosen = f;
-        break;
-      }
-    }
+    query_budget::begin_statement();
+    std::string picked = sched.pick(sched_candidates, smith::rng);
+    auto it = by_name.find(picked);
+    if (it == by_name.end())
+      continue;
+    const statement_family *chosen = it->second;
     try {
       oracle_set_active_scope(s);
       shared_ptr<prod> generated = chosen->make(s);
+      ostringstream rendered;
+      generated->out(rendered);
+      std::string sql = rendered.str();
       if (const skip_filter::list *skip = skip_filter::active()) {
-        if (!skip->empty()) {
-          ostringstream rendered;
-          generated->out(rendered);
-          if (skip->sql_references_skipped(rendered.str()))
-            continue;
+        if (!skip->empty() && skip->sql_references_skipped(sql)) {
+          sched.record_generation_failure(chosen->name);
+          query_budget::note_retry();
+          continue;
         }
       }
+      if (query_budget::enabled() &&
+          static_cast<int>(sql.size()) > query_budget::max_sql_bytes()) {
+        query_budget::note_over_limit();
+        sched.record_generation_failure(chosen->name);
+        query_budget::note_retry();
+        continue;
+      }
+      if (!sched.try_accept_shape(chosen->name, sql)) {
+        query_budget::note_retry();
+        continue;
+      }
+      query_budget::note_accepted_size(sql.size());
       last_family_name = chosen->name;
       last_family_autocommit = family_autocommit(chosen->name);
       last_family_safe = family_safe_only(chosen->name);
       return generated;
     } catch (runtime_error &e) {
-      // Try another statement family.
+      sched.record_generation_failure(chosen->name);
+      query_budget::note_retry();
     }
   }
   throw runtime_error("could not generate a statement after retries");

@@ -149,7 +149,11 @@ def main(argv):
     assert iv["live_emittable_families"] == len(
         gen_names["ivorysql_oracle"] - syntax_only)
     assert ora["live_emittable_families"] == len(gen_names["oracle"] - syntax_only)
-    assert gen_names["pg"] <= gen_names["ivorysql_oracle"]
+    # PostgreSQL-only families (partitioned tables/RLS lifecycle scenarios)
+    # are intentionally absent from the Oracle-compatible registry.
+    pg_only = {"partitioned_table_lifecycle", "rls_policy_lifecycle"}
+    assert gen_names["pg"] - gen_names["ivorysql_oracle"] <= pg_only
+    assert gen_names["pg"] - pg_only <= gen_names["ivorysql_oracle"]
     # The two Ivory-only families are exactly the ora_gram.y REPACK/WAIT extras.
     assert gen_names["ivorysql_oracle"] - gen_names["pg"] - \
         gen_names["oracle"] == {"repack", "wait"}
@@ -317,7 +321,8 @@ def main(argv):
         assert required in decl_block, required
 
     # Regression: structured queries must retain complex random step families.
-    sq_start = oracle_src.index("string oracle_structured_query_text()")
+    sq_start = oracle_src.index(
+        "string oracle_structured_query_text(bool ivory_oracle")
     sq_end = oracle_src.index("struct oracle_structured_query_stmt", sq_start)
     sq_block = oracle_src[sq_start:sq_end]
     for required in (
@@ -328,10 +333,25 @@ def main(argv):
         " left join (", "group by ", "rows with ties",
         "not exists (select 1 from (", " between ",
         "return cmp_full(a, b) < 0;",
+        'ivory_oracle ? " except " : " minus "',
+        "oracle_structured_query_text(ivory_oracle)",
     ):
-        assert required in sq_block, required
+        assert required in sq_block or required in oracle_src, required
     assert "std::sort(sorted.begin(), sorted.end(), cmp_full);" not in sq_block
     assert "std::sort(uniq.begin(), uniq.end(), cmp_full);" not in sq_block
+    # Structured query rows use Oracle NUMBER semantics so abs()/x+y do not
+    # overflow int4 on INT_MIN boundary values.
+    inline_start = oracle_src.index("string oracle_qrows_inline_sql")
+    inline_end = oracle_src.index("long long oracle_row_col", inline_start)
+    inline_block = oracle_src[inline_start:inline_end]
+    assert "as number) x, cast(" in inline_block
+    assert "as number) y, " in inline_block
+    # Regexp position arguments must stay in the valid range; pre_test
+    # conversions must not reference encodings missing from the server build.
+    assert "fn.find(\"regexp_\") == 0 && oracle_bc_type_is_integer(ty)" in oracle_src
+    ext_src = Path(__file__).with_name("grammar_ext.cc").read_text(
+        encoding="utf-8")
+    assert "MULE_INTERNAL" not in ext_src
 
     # Regression: Oracle statement families must stay grammar-tree random
     # productions instead of reverting to literal string-concatenation skeletons.

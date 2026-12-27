@@ -78,6 +78,9 @@ struct meta_generator {
   virtual std::string sequence_restart_clause() const {
     return "restart with 5";
   }
+  virtual std::string sequence_no_cycle_clause() const {
+    return "no cycle";
+  }
 };
 
 /// Shared cast policy used by pg_generator and the Oracle generators.

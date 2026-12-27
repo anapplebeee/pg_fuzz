@@ -20,15 +20,17 @@ sqlsmith_SOURCES = relmodel.cc schema.cc $(DUT)	 			\
     ivory_oracle.cc ivory_oracle.hh \
     oracle_official.cc oracle_official.hh \
     random.cc prod.cc query_depth.cc query_depth.hh expr.cc grammar.cc grammar_ext.cc grammar_ext.hh grammar_manifest.hh \
+    query_budget.cc query_budget.hh sql_shape.cc sql_shape.hh family_scheduler.cc family_scheduler.hh \
+    result_verify.cc result_verify.hh target_rotation.cc target_rotation.hh \
     grammar_tree.cc grammar_tree.hh \
     keyword_manifest.cc keyword_manifest.hh package_meta.cc package_meta.hh live_pretest.cc live_pretest.hh \
     run_report.cc run_report.hh live_verify.cc live_verify.hh sql_minimizer.cc sql_minimizer.hh \
     oracle_grammar.cc oracle_official_grammar.cc log.cc dump.cc impedance.cc sqlsmith.cc
 
-sqlsmith_LDADD = $(LIBPQXX_LIBS) $(MONETDB_MAPI_LIBS) $(BOOST_REGEX_LIB) $(POSTGRESQL_LIBS)
+sqlsmith_LDADD = $(LIBPQXX_LIBS) $(MONETDB_MAPI_LIBS) $(BOOST_REGEX_LIB) $(POSTGRESQL_LIBS) -pthread
 
 AM_LDFLAGS = $(BOOST_LDFLAGS) $(POSTGRESQL_LDFLAGS)
-AM_CPPFLAGS = $(BOOST_CPPFLAGS) $(LIBPQXX_CFLAGS) $(POSTGRESQL_CPPFLAGS) $(MONETDB_MAPI_CFLAGS) -Wall -Wextra
+AM_CPPFLAGS = $(BOOST_CPPFLAGS) $(LIBPQXX_CFLAGS) $(POSTGRESQL_CPPFLAGS) $(MONETDB_MAPI_CFLAGS) -Wall -Wextra -pthread
 
 
 EXTRA_DIST = gitrev.h dump.hh expr.hh grammar.hh log.hh prod.hh		\
@@ -40,10 +42,13 @@ EXTRA_DIST = gitrev.h dump.hh expr.hh grammar.hh log.hh prod.hh		\
     dut.hh postgres.hh monetdb.hh log-v1.0-to-v1.2.sql boring_sqlstates.txt \
     test_native_grammar.py test_keyword_manifest.py test_query_depth.py \
     test_live_pretest.cc test_live_cli.py test_report_logic.cc \
+    test_generation_policy.cc \
     keyword_manifest.hh keyword_manifest.cc package_meta.hh package_meta.cc \
     live_pretest.hh live_pretest.cc run_report.hh run_report.cc \
     live_verify.hh live_verify.cc sql_minimizer.hh sql_minimizer.cc \
     grammar_ext.hh grammar_ext.cc grammar_tree.hh grammar_tree.cc grammar_manifest.hh oracle_grammar.cc oracle_official_grammar.cc \
+    query_budget.hh query_budget.cc sql_shape.hh sql_shape.cc family_scheduler.hh family_scheduler.cc \
+    result_verify.hh result_verify.cc target_rotation.hh target_rotation.cc \
     ci/run_live_matrix.sh ci/compare_baseline.py README.md README.zh-CN.md
 
 gitrev.h: $(HEADERS) $(SOURCES)

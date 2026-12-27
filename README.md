@@ -14,6 +14,8 @@
 | `live_pretest.*`, `type_value.*`, `package_meta.*`, `postgres.*` | Seeded `pre_test` fixtures in an isolated schema (contract objects, TPC-C style tables and catalog-driven random CREATE/INSERT tables), type-domain literal generation, package source (`pg_package.pkgsrc`) member parsing, and lazy reloading of new tables/routines/types/packages into the generator catalog. |
 | `live_verify.*` | Independent libpq connection checking generated-family semantics against values computed in C++. |
 | `run_report.*`, `sql_minimizer.*` | JSON reports/evidence, error classification/fingerprint deduplication, connection-string redaction, delta-debugging SQL minimization. |
+| `query_budget.*`, `sql_shape.*`, `family_scheduler.*`, `target_rotation.*` | Per-statement complexity budgets, SQL normalization/shape-dedup keys, weighted fair family scheduling with timeout cooldown, and least-used builtin target rotation. |
+| `result_verify.*` | Generic repeatability verification for single-statement rollback `SELECT`/DML results (digest, columns, first row) with volatile/stateful construct filtering. |
 | `query_depth.*`, `keyword_manifest.*` | Bounded N-layer subquery nesting and embedded keyword catalogues for the three dialects. |
 | `coverage_report.py` | Execution-backed coverage measurement over real `queries.jsonl` evidence and live catalog snapshots (grammar, functions, features, packages, types). |
 | `test_*.py`, `test_*.cc` | CLI/contract, coverage, depth, report/minimizer and pre_test unit tests. |
@@ -36,12 +38,22 @@ Core options:
 - `--fail-on-unexpected`: exit non-zero when the run records unexpected errors or failed verification cases.
 - `--safe-only`: exclude administrative/DCL/bulk/maintenance families identified by family metadata.
 - `--require-test-db` + `--allow-database=NAME[,NAME]`: refuse to fuzz unless the connected database name looks disposable (contains `fuzz`/`sqlsmith`/`test` or starts with `pg_fuzz`) or is explicitly allowed.
-- `--statement-timeout-ms=N`: per-statement timeout (default 10000 ms); timeouts are classified separately (`57014`).
+- `--statement-timeout-ms=N`: per-statement timeout (default 2000 ms); timeouts are classified separately (`57014`).
 - `--subquery-depth=N`: maximum nested subquery/subquery-sublink/derived-table/CTE depth (default 3, hard limit 64).
 - `--grammar-coverage`: print registered families, per-generator grammar coverage (`pg`, `ivorysql_oracle`, `oracle`), feature/risk/autocommit/safe-only metadata, feature matrix and keyword catalogues as JSON, then exit.
 - `--generator=pg|ivorysql_oracle|oracle`: select an explicit generator. Without it, a server reporting `ivorysql.compatible_mode=oracle` selects `ivorysql_oracle`; otherwise `pg`. `oracle` is explicit-only because Oracle grammar cannot be inferred from a PostgreSQL protocol server.
+- `--include-ivory-unsupported`: with `--generator=ivorysql_oracle`, also emit the known-unsupported families/features listed in the IvorySQL support matrix (default: filtered out so they do not dominate unexpected-error counts).
 - `--skip-ivory-unsupported`: valid only with `--generator=oracle`; excludes Oracle families that IvorySQL 6.0 does not accept so the same generated SQL can be run on IvorySQL and real Oracle for behavior comparison.
 - `--minimize=FILE`: delta-debug a failing SQL file against `--target` (same error fingerprint/SQLSTATE predicate, max 300 evaluations) and print the smallest failing SQL.
+- `--legacy-self-check`: re-enable the six legacy fixed-expectation self-check families (`oracle_builtin_function_matrix`, `oracle_dual_select`, `oracle_expr_selfcheck`, `oracle_func_sys_extra`, `oracle_pkg_raw_func`, `oracle_sys_function_matrix`), disabled by default because they constrained shape diversity and duplicated catalog-driven validation.
+- `--result-check=off|repeatability` (default `repeatability`): re-execute eligible single-statement rollback `SELECT`/DML statements and compare result shape, row digest and first row; mismatches are reported as `result_mismatch`.
+- `--max-sql-bytes=N` (default 32768, `0` disables), `--max-relations=N` (8), `--max-from-items=N` (4), `--max-select-items=N` (8), `--max-srf-rows=N` (200): per-statement complexity budgets enforced during generation.
+- `--max-family-shape=N` (default 8, `0` disables), `--weight-cap=N` (default 4): normalize each generated SQL into a shape key, cap repeated shapes per family, and bound weighted fair scheduling so low-weight families are not starved and timeout families cool down.
+- `--metadata-refresh-every=N` (default 1000, `0` disables): reload test-schema objects (tables, routines, procedures, packages, types, indexes) every N scheduled statements.
+- `--fixture-reset-every=N` (experimental, default `0`): replay fixture `DELETE`s in reverse dependency order and `INSERT`s in creation order every N scheduled statements; the default is off because of extra execution cost.
+- `--concurrent-sessions=N` (default `0`, max 32) and `--concurrent-every=K` (default 20): every K scheduled queries execute random statements on N extra connections in parallel threads; probes use their own rollback transactions and restore the session `search_path`.
+- `--target-rotate=0|1` (default `1`): rotate targetable builtin catalog functions/package members by least-use count so long runs do not get stuck on a small hot subset (currently wired to the Oracle-compatible builtin target picker; PG catalog generation reports `targets_registered=0`).
+- `--builtin-sweep`: before random fuzzing, execute every targetable builtin target once (bounded by `--max-seconds`; Oracle-compatible modes only, PG sweep is not yet implemented).
 
 ### Lifecycle and fixture scenarios
 
@@ -52,9 +64,22 @@ Live PostgreSQL/IvorySQL runs follow the `pre_test → test_doing → post_test`
 3. **test_doing**: generated statements execute through a single libpq DUT. Values are generated per type domain (`type_value`: normal/boundary/failure, typmod-aware numeric/varchar, full-range float sampling, calendar-valid dates, enum labels, etc.); expressions use catalog-loaded types/operators/functions and `pg_cast` rules. Transactional statements roll back at statement end; families that require autocommit (`VACUUM`, cluster-wide DDL, `CREATE/DROP DATABASE` pairs, etc.) are tagged in family metadata. A failed statement gets a best-effort `ROLLBACK`. Every statement records status, SQLSTATE, message, row count, elapsed time and (for unexpected/mismatch/timeout) the RNG state before generation.
 4. **post_test**: the isolated schema is dropped with `DROP SCHEMA ... CASCADE`, a residual probe checks schema/relations/routines, and the outcome (`cleanup_ok`, `schema_exists`, `residual_objects`, ledger path) is recorded in `summary.json` + `post_test_cleanup.json`. Cleanup also runs on pre_test failure paths and via an exception guard.
 
+### Adaptive fuzzing controls (P0/P1/P2)
+
+The default run is tuned for steady discovery rather than a few noisy families:
+
+- **Known-unsupported filtering**: in `ivorysql_oracle` mode, 21 known-unsupported families/features from the support matrix are filtered out by default (use `--include-ivory-unsupported` to probe them explicitly). The matrix is exported in `summary.json` as `ivorysql_support_matrix`.
+- **Complexity and timeout budgets**: planner gates bound SQL bytes, relation count, FROM items, SELECT items and `generate_series` rows; `statement_timeout` defaults to 2000 ms. This removed the long-tail timeout bottleneck observed in the baseline 10-minute run.
+- **Fair scheduling and shape dedup**: `family_scheduler` picks among eligible families with weighted fairness, caps effective weights (`--weight-cap=4`), applies cooldown penalties after timeouts and rejects over-repeated normalized SQL shapes per family (`--max-family-shape=8`). Statistics are written to `family_scheduler` in `summary.json`.
+- **Legacy self-check retirement**: the six fixed-expectation self-check families are disabled by default (`--legacy-self-check` re-enables them); catalog-target result checks and the generic repeatability checker remain active. This avoids fixed SQL skeletons dominating the run while keeping semantic checking.
+- **Metadata refresh and fixture reset**: `schema::fill_scope` rebuilds scope references after `reload_test_schema`; `--metadata-refresh-every=1000` reloads the test schema periodically. `--fixture-reset-every=N` replays fixture deletes/inserts in dependency order (disabled by default). Counter fields are in `adaptive_runtime` in `summary.json`.
+- **Concurrent sessions**: extra connections execute independent random rollback statements concurrently; probes are counted in `adaptive_runtime` (`concurrent_probes`, `concurrent_executions`, `concurrent_errors`).
+- **New P2 families**: `transaction_dml_lifecycle` (transaction rollback/commit around DML), `partitioned_table_lifecycle` (PG-only partitioned tables), and `rls_policy_lifecycle` (PG-only row-level security policies) exercise object dependency and session/transaction lifecycle paths.
+- **Type/value domain expansion**: pre_test fixtures now cover `bit`, `varbit` (typmod lengths), `inet`, `cidr`, `macaddr`, `macaddr8` in addition to scalar/JSON/UUID/bytea domains; `cidr` literals mask host bits. `xml` remains in scalar value generation but is excluded from pre_test fixture columns because some PostgreSQL builds have no libxml support; missing-libxml errors are classified as `environmental_error`, not bugs.
+
 ### Error classification, dedup and evidence
 
-Each executed statement is classified as `ok`, `expected_error` (class `22` data exceptions, `23` integrity constraints, `54` program limit), `timeout` (`57014`), `environmental_error` (`42501` permission, class `08` connection, `53`/`58` resources), or `unexpected_error`. Unexpected errors are deduplicated by a normalized fingerprint (SQLSTATE + message with literal values/numbers normalized). Evidence files:
+Each executed statement is classified as `ok`, `expected_error` (class `22` data exceptions for PostgreSQL families, `23` integrity constraints, `54` program limit), `timeout` (`57014`), `environmental_error` (`42501` permission, class `08` connection, `53`/`58` resources, or missing libxml support for XML helpers), or `unexpected_error`. Oracle-compatible `oracle_*` families keep class `22` as `unexpected_error`: those generators emit type-checked expressions, so a data exception there is a semantic candidate rather than random DML noise. Unexpected errors are deduplicated by a normalized fingerprint (SQLSTATE + message with literal values/numbers normalized). Evidence files:
 
 - `manifest.json`: sanitized target/dialect/version/seed and initial RNG state file path;
 - `queries.jsonl`: streamed one record per generated statement (SQL, family, executed flag, status, rows, elapsed_ms, SQLSTATE, message, `result_checked`, `result_digest`, `result_preview`, and `rng_state_before` for unexpected/mismatch/timeout records);
@@ -63,7 +88,7 @@ Each executed statement is classified as `ok`, `expected_error` (class `22` data
 - `rng_state.initial` and `repro/error-<index>.sql` / `.rngstate`: replay inputs for recorded failures and their generating RNG state;
 - `pre_test_fixture.sql`, `pre_test_objects.json`, `post_test_cleanup.json`: fixture and cleanup evidence.
 
-Statements from value-checked families set `result_checked=true`; the runner requires a single-row scalar result `1`, otherwise the statement is recorded as `result_mismatch` and `result_mismatches` is incremented.
+Statements from value-checked families set `result_checked=true`; the runner requires a single-row scalar result `1`, otherwise the statement is recorded as `result_mismatch` and `result_mismatches` is incremented. In addition, the default `--result-check=repeatability` re-executes eligible single-statement rollback `SELECT`/DML statements on the same driver and compares column layout, result digest and first row; volatile/stateful constructs (time/random/sequence/`pg_export_snapshot`/advisory-lock/`tablesample`, `pg_stat_*`/`pg_ls_*`/`pg_current_*`/`v$*` catalog or session views, `ora_dbms_random`/`ora_dbms_output` and similar stateful helpers, autocommit statements, multi-statement blocks and legacy self-check families) are skipped. Repeatability counts are in `result_verification` in `summary.json`.
 
 Passwords in libpq connection strings (`password=...`, including quoted values) are redacted before being written to reports/evidence.
 
@@ -75,12 +100,12 @@ Connect IvorySQL Oracle mode through the independent Oracle port configured by `
 
 The three generators are kept separate:
 - `pg` emits base PostgreSQL statement families only.
-- `ivorysql_oracle` emits base Oracle-compatible families plus all shared Oracle families and the `ora_gram.y` `REPACK`/`WAIT` extras; it no longer silently filters families IvorySQL does not support yet (for example `CREATE SYNONYM`, `INSERT ALL`, collection types/`BULK COLLECT`/`FORALL`, `EXECUTE IMMEDIATE`, `GOTO`, `MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`) and instead exposes real compatibility gaps as error/result-differential evidence.
+- `ivorysql_oracle` emits base Oracle-compatible families plus all shared Oracle families and the `ora_gram.y` `REPACK`/`WAIT` extras. By default it filters the 21 known-unsupported families/features from the support matrix (for example `CREATE SYNONYM`, `INSERT ALL`, collection types/`BULK COLLECT`/`FORALL`, `EXECUTE IMMEDIATE`, `GOTO`, `MINUS`/`CONNECT BY`/`PIVOT`/`KEEP`/`XMLAGG.getClobVal`/`UTL_RAW.CAST_TO_VARCHAR2`, package overload, type body) so they do not flood unexpected-error counts; pass `--include-ivory-unsupported` to emit them explicitly for compatibility probing.
 - `oracle` emits the complete official-syntax family table (shared + official-only); `--skip-ivory-unsupported` filters it down to the 35 shared families IvorySQL also supports for differential runs against both databases.
 
 The shared Oracle families cover package spec/body (including overloads, package variables, initialization blocks, package-level records and member procedures), `ALTER PACKAGE`, object type body, package calls, anonymous blocks/PL/iSQL control flow/cursors/exceptions/records/`%TYPE`/`%ROWTYPE`, standalone functions/procedures, `(+)` outer joins, a safe-API matrix for all 12 built-in packages (`DBMS_LOCK`, `DBMS_OUTPUT`, `DBMS_RANDOM`, `DBMS_SCHEDULER`, `DBMS_SESSION`, `DBMS_TRANSACTION`, `DBMS_UTILITY`, `UTL_ENCODE`, `UTL_FILE`, `UTL_MATCH`, `UTL_RAW`, `UTL_URL`), Oracle built-in function/type matrices, and high-risk path families. `package_meta` parses `pg_catalog.pg_package.pkgsrc` declarations so loaded packages remain callable. Explicit `--generator=oracle` (and `ivorysql_oracle`, which no longer hides unsupported families) makes unsupported syntax visible as classified errors/evidence when run against IvorySQL without the skip flag.
 
-Edge inputs and structural diversity are built into the Oracle generators. Values and expressions are composed recursively with SQLsmith-style randomness instead of fixed templates or fixed parameter pools: numeric/string/date/timestamp/RAW parameters are generated randomly by type with boundary, failure and combination coverage (zero, signed values, int32/int64 boundaries, high precision and scientific notation; empty/space/quotes/`%_`/Chinese/emoji/long strings; years 0001 through 9999 and leap days). `oracle_select` and `oracle_vary_select` vary `from dual` queries into derived tables, CTEs, `ROWNUM` filters and `UNION ALL`; `oracle_datatype_declarations` isolates numeric, datetime/interval, character, RAW/LOB, XMLTYPE, BOOLEAN, ROWID/UROWID, PLS_INTEGER/SIMPLE_INTEGER and NVARCHAR2 cases into independent random scenarios so one unsupported type cannot mask the others. `oracle_structured_query` composes 1–10 random CTE rows with 2–6 random steps covering predicates, `IN`/`EXISTS`/correlated subqueries, `DISTINCT`, ordering/`FETCH`/`OFFSET`/`ROWNUM`/`FETCH WITH TIES`, `DENSE_RANK`/`RANK`/`ROW_NUMBER` and partitioned window aggregates, `ROWS BETWEEN` window frames, `JOIN`/`LEFT JOIN` semi and anti joins, `GROUP BY`/`HAVING` aggregation, set operations, `LIKE`/`BETWEEN` predicates and nested derived tables. Function, package and syntax families validate results rather than only checking unexpected errors: `oracle_expr_selfcheck`, `oracle_structured_query` and each family compute expected values independently in C++ and embed `CASE WHEN ... THEN 1 ELSE 0 END` checks validated by the runner; self-check expectations (including multibyte `LPAD`/`RPAD` padding and `TO_BLOB` byte lengths) follow Oracle semantics.
+Edge inputs and structural diversity are built into the Oracle generators. Values and expressions are composed recursively with SQLsmith-style randomness instead of fixed templates or fixed parameter pools: numeric/string/date/timestamp/RAW parameters are generated randomly by type with boundary, failure and combination coverage (zero, signed values, int32/int64 boundaries, high precision and scientific notation; empty/space/quotes/`%_`/Chinese/emoji/long strings; years 0001 through 9999 and leap days). `oracle_select` and `oracle_vary_select` vary `from dual` queries into derived tables, CTEs, `ROWNUM` filters and `UNION ALL`; `oracle_datatype_declarations` isolates numeric, datetime/interval, character, RAW/LOB, XMLTYPE, BOOLEAN, ROWID/UROWID, PLS_INTEGER/SIMPLE_INTEGER and NVARCHAR2 cases into independent random scenarios so one unsupported type cannot mask the others. `oracle_structured_query` composes 1–10 random CTE rows with 2–6 random steps covering predicates, `IN`/`EXISTS`/correlated subqueries, `DISTINCT`, ordering/`FETCH`/`OFFSET`/`ROWNUM`/`FETCH WITH TIES`, `DENSE_RANK`/`RANK`/`ROW_NUMBER` and partitioned window aggregates, `ROWS BETWEEN` window frames, `JOIN`/`LEFT JOIN` semi and anti joins, `GROUP BY`/`HAVING` aggregation, set operations, `LIKE`/`BETWEEN` predicates and nested derived tables. Semantic checking now relies on catalog-target result families and the generic repeatability checker described above; the six fixed-expectation legacy self-check families are retired to `--legacy-self-check` opt-in mode to remove fixed SQL skeletons and increase random shape coverage.
 
 `oracle_diff.py` by default loads all generated families and compares deterministic read-only queries plus DDL, PL/SQL and non-SELECT multi-statement cases against a real Oracle instance through SQL*Plus CSV batch output and against IvorySQL via `psql`, cleaning generated objects on both engines; `--read-only` keeps the legacy read-only SELECT/WITH mode and `--family` filters families. It also includes 18 curated edge cases:
 
@@ -93,10 +118,10 @@ python3 oracle_diff.py --queries <evidence-run-dir> \
 It classifies each query as `match`, `value_mismatch`, `shape_mismatch`, `ivory_error`, `oracle_error` or `both_error`, normalizes numeric/temporal/interval/RAW values, and treats top-level `ORDER BY` as ordered. `--oracle-cmd` is user-supplied so credentials stay out of the repository; when the wrapper calls `docker exec`, run it as a user allowed to access `/var/run/docker.sock` (for example `root` or a `docker` group member). `--fail-on-mismatch` makes mismatches exit non-zero.
 
 `--grammar-coverage` reports per-generator **static registry metadata** as grammar-v3 JSON; it is not execution coverage (`coverage_semantics.runtime_measured=false`):
-- `pg`: PostgreSQL 16 `gram.y` statement productions, `124/124` supported (`120` live-emittable; 4 `syntax_only` families).
-- `ivorysql_oracle`: IvorySQL 6.0 Oracle grammar (`ora_gram.y`/`pl_gram.y`) statement productions, `129/129` supported (`125` live-emittable), including `CREATE PACKAGE`/`ALTER PACKAGE`/package call productions.
-- `oracle`: no in-tree Oracle yacc grammar exists in this repository, so statement-production coverage is explicitly `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`; the generator reports its official-syntax family count (68, including 14 `oracle_official_*` additions and 35 shared families usable with `--skip-ivory-unsupported`) and feature areas instead of pretending a grammar denominator.
-The union has 206 family records, each tagged with its `generators` membership. `CREATE ASSERTION`, `CREATE TABLESPACE`, `IMPORT FOREIGN SCHEMA` and `SECURITY LABEL` are registered as `syntax_only` because the tested servers do not implement or lack required providers/fixtures. Keywords are embedded catalogues (PG 471, IvorySQL PG 511, Oracle 582 keywords) with deltas; keyword grammar coverage is declared `NOT_MEASURED`.
+- `pg`: PostgreSQL 16 `gram.y` statement productions, `124/124` supported (`120` live-emittable productions; 4 `syntax_only` families); 139 registered families (`135` live-emittable).
+- `ivorysql_oracle`: IvorySQL 6.0 Oracle grammar (`ora_gram.y`/`pl_gram.y`) statement productions, `129/129` supported (`125` live-emittable productions); 197 registered families (`193` live-emittable), including `CREATE PACKAGE`/`ALTER PACKAGE`/package call productions.
+- `oracle`: no in-tree Oracle yacc grammar exists in this repository, so statement-production coverage is explicitly `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`; the generator reports its official-syntax family count (72, including 14 `oracle_official_*` additions and 37 shared families usable with `--skip-ivory-unsupported`) and feature areas instead of pretending a grammar denominator.
+The union has 213 family records (`209` live-emittable), each tagged with its `generators` membership. `CREATE ASSERTION`, `CREATE TABLESPACE`, `IMPORT FOREIGN SCHEMA` and `SECURITY LABEL` are registered as `syntax_only` because the tested servers do not implement or lack required providers/fixtures. Keywords are embedded catalogues (PG 471, IvorySQL PG 511, Oracle 582 keywords) with deltas; keyword grammar coverage is declared `NOT_MEASURED`.
 
 ### Execution-backed coverage measurement
 
@@ -140,22 +165,24 @@ Nested subqueries are controlled by `query_depth`: scalar subqueries, EXISTS/IN/
 
 ## Latest live verification
 
-On 2026-12-27, `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261227 --skip-file=docs/skip-known-coredump.list` ran against IvorySQL 6.0 Oracle-compatible mode (PostgreSQL 19.0 protocol, port 55435) with the default `pre_test → test_doing → post_test` lifecycle:
+On 2026-12-27, `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261228 --skip-file=docs/skip-known-coredump.list --metadata-refresh-every=1000 --fixture-reset-every=2000 --concurrent-sessions=2 --concurrent-every=25` ran against IvorySQL 6.0 Oracle-compatible mode (PostgreSQL 19.0 protocol, port 55435) with the default `pre_test → test_doing → post_test` lifecycle:
 
 | Metric | Result |
 | --- | --- |
-| Wall-clock duration | 610.3 s (`--max-seconds=600`) |
-| Generated / executed / unique SQL | 15,094 / 15,094 / 14,049 |
-| `ok` | 11,731 |
-| `expected_error` / `timeout` / `environmental_error` | 2,103 / 50 / 0 |
-| `unexpected_error` / `result_mismatch` | 1,054 / 156 (`unexpected_errors` summary count 1,210 includes mismatches) |
-| Result self-checks | 4,546 checked; 156 mismatches |
-| Unique error fingerprints | 1,652 (including expected data errors) |
-| `pre_test` | 34 fixtures created, 0 failures |
-| `post_test` | `cleanup_ok=true`, `schema_exists=false`, `residual_objects=0`; 0 leftover `sqlsmith_pt_*` schemas |
-| Process / server | exit code 0; no new core files and no backend crash lines during the run window |
+| Wall-clock duration | 600.3 s (`--max-seconds=600`) |
+| Generated / executed / unique SQL | 80,244 / 80,244 / 78,097 |
+| `ok` | 70,661 |
+| `expected_error` / `timeout` / `environmental_error` | 8,884 / 3 / 0 |
+| `unexpected_error` / `result_mismatch` | 696 / 0 |
+| Result self-checks | 21,950 value-checked, 0 mismatches; 3,637 repeatability re-executions, 0 mismatches |
+| Unique error fingerprints | 3,404 |
+| `pre_test` | 32 fixtures created, 0 failures |
+| `post_test` | `cleanup_ok=true`, `schema_exists=false`, `residual_objects=0` |
+| Process / server | exit code 0; 0 broken connections, 0 environmental errors, no new core files |
 
-The non-`ok` records are deliberately exposed rather than filtered: they preserve reproducible SQL and RNG state in the evidence directory. The dominant unexpected records are `42601` syntax errors from Oracle constructs not yet accepted by IvorySQL (for example `GOTO`, `VARRAY`, `SYNONYM`, `MINUS`, `PIVOT`, `ALTER PACKAGE ... COMPILE BODY`, object-constructor member calls), PL/iSQL `EXECUTE IMMEDIATE` handling gaps, and result self-check mismatches. `--skip-file` excludes only known coredump paths. A companion PostgreSQL 16 60-second run (`--seed=31415`) generated 2,427 statements: 1,968 `ok`, 454 `expected_error`, 5 timeouts and 0 unexpected errors, with the same clean `pre_test`/`post_test` outcome.
+The non-`ok` records are deliberately exposed rather than filtered: they preserve reproducible SQL and RNG state in the evidence directory. The dominant unexpected records are Oracle compatibility/support gaps (`ALTER PACKAGE ... COMPILE` 239, predefined exception names 233, PL/iSQL `REVERSE` loop self-checks 98, empty-string `COPY`/`NOTIFY`/`LISTEN` literals 50, `DBMS_OUTPUT.GET_LINE` / `DBMS_SCHEDULER` / `DBMS_TRANSACTION` 25), boundary/domain errors from `oracle_builtin_function` (39), `oracle_structured_query` `MOD(ABS(NUMBER), int)` failures caused by `ABS(NUMBER)` returning `float8` (4), and a small set of random-input/state artifacts. Candidate defects with minimal reproductions are tracked in [`docs/candidate-bug-report-20261227.md`](docs/candidate-bug-report-20261227.md). `--skip-file` excludes only known coredump paths.
+
+A companion PostgreSQL 16 run (`--generator=pg --max-queries=3000 --seed=5555 --skip-file=docs/skip-known-coredump.list --concurrent-sessions=2 --concurrent-every=50`) generated 3,000 statements: 2,724 `ok`, 275 `expected_error`, 1 `environmental_error`, 0 timeouts, 0 unexpected errors; 202 repeatability re-executions had 0 mismatches, `pre_test` created 36 fixtures and `post_test` cleaned up cleanly.
 
 ## CI matrix, tests and baseline comparison
 

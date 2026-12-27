@@ -106,6 +106,12 @@ std::string canonicalize_normalized(const std::string &n)
     return "uuid";
   if (n == "json" || n == "jsonb")
     return "json";
+  if (n == "bit varying" || n == "varbit")
+    return "varbit";
+  if (n == "bit")
+    return "bit";
+  if (n == "xml")
+    return "xml";
   if (n == "name")
     return "name";
   return n;
@@ -231,9 +237,29 @@ std::string numeric_literal(const spec &sp, std::mt19937_64 &rng, mode m)
   }
   if (m == mode::boundary) {
     static const char *bounds[] = {
-      "0", "-999999999999999999.999999", "999999999999999999.999999"
+      "0",
+      "-999999999999999999.999999",
+      "999999999999999999.999999",
+      "999999999999999999999999999999.999999999",
+      "-0.000000000000000000000001",
+      "0.000000000000000000000001"
     };
-    return bounds[next_u64(rng) % 3];
+    return bounds[next_u64(rng) %
+                  (sizeof(bounds) / sizeof(bounds[0]))];
+  }
+  if ((next_u64(rng) % 5) == 0) {
+    int int_digits = 1 + random_at_most(rng, 30);
+    int frac_digits = random_at_most(rng, 12);
+    std::string digits = random_digits(rng, int_digits);
+    size_t nz = digits.find_first_not_of('0');
+    if (nz == std::string::npos)
+      digits = "0";
+    else if (nz > 0)
+      digits.erase(0, nz);
+    std::string out = digits;
+    if (frac_digits > 0)
+      out += "." + random_digits(rng, frac_digits);
+    return (negative ? "-" : "") + out;
   }
   long long whole = random_int(rng, -99999999LL, 99999999LL);
   int frac_len = random_at_most(rng, 6);
@@ -254,12 +280,21 @@ std::string text_literal(const spec &sp, std::mt19937_64 &rng, mode m)
     int extra = std::min(8, std::max(1, max_len / 4 + 1));
     value = random_ascii(rng, max_len + extra);
   } else if (m == mode::boundary) {
-    if (next_u64(rng) & 1)
+    unsigned pick = static_cast<unsigned>(next_u64(rng) % 3);
+    if (pick == 0)
       value = "";
+    else if (pick == 1 && sp.length < 0)
+      value = random_ascii(rng, 1024); // long text / TOAST-scale value
     else
       value = random_text(rng, max_len, true);
   } else {
-    value = random_text(rng, max_len, false);
+    // Occasionally emit a long value for unbounded text columns so TOAST and
+    // length-sensitive paths are exercised, while most rows stay small.
+    if (sp.length < 0 && (next_u64(rng) % 25) == 0) {
+      value = random_ascii(rng, 256 + static_cast<int>(next_u64(rng) % 768));
+    } else {
+      value = random_text(rng, max_len, false);
+    }
   }
   return sql_quote(value);
 }
@@ -418,15 +453,142 @@ std::string json_literal(std::mt19937_64 &rng, mode m)
   int kind = static_cast<int>(next_u64(rng) % 3);
   std::ostringstream out;
   if (kind == 0) {
+    std::string text = random_ascii(rng, 1 + random_at_most(rng, 8));
+    std::string json_text = "\"";
+    for (unsigned char ch : text) {
+      switch (ch) {
+      case '"':
+        json_text += "\\\"";
+        break;
+      case '\\':
+        json_text += "\\\\";
+        break;
+      case '\b':
+        json_text += "\\b";
+        break;
+      case '\f':
+        json_text += "\\f";
+        break;
+      case '\n':
+        json_text += "\\n";
+        break;
+      case '\r':
+        json_text += "\\r";
+        break;
+      case '\t':
+        json_text += "\\t";
+        break;
+      default:
+        if (ch < 0x20) {
+          static const char hex[] = "0123456789abcdef";
+          json_text += "\\u00";
+          json_text.push_back(hex[(ch >> 4) & 0xf]);
+          json_text.push_back(hex[ch & 0xf]);
+        } else {
+          json_text.push_back(static_cast<char>(ch));
+        }
+        break;
+      }
+    }
+    json_text += "\"";
     out << "{\"a\": " << random_int(rng, -1000, 1000)
-        << ", \"s\": " << sql_quote(random_ascii(rng, 1 + random_at_most(rng, 8)))
-        << "}";
+        << ", \"s\": " << json_text << "}";
   } else if (kind == 1) {
     out << "[" << random_int(rng, -100, 100) << ", "
         << random_int(rng, -100, 100) << "]";
   } else {
     out << "true";
   }
+  return sql_quote(out.str());
+}
+
+std::string bit_literal(const spec &sp, std::mt19937_64 &rng, mode m)
+{
+  int max_len = sp.length >= 0 ? sp.length : 32;
+  if (m == mode::failure)
+    return "B'2'";
+  int len = max_len;
+  if (sp.base == "varbit" && m != mode::boundary)
+    len = random_at_most(rng, max_len);
+  std::string bits;
+  bits.reserve(static_cast<size_t>(len));
+  if (m == mode::boundary) {
+    bool zero = (next_u64(rng) & 1) != 0;
+    bits.assign(static_cast<size_t>(std::max(0, len)), zero ? '0' : '1');
+  } else {
+    for (int i = 0; i < len; ++i)
+      bits.push_back((next_u64(rng) & 1) ? '1' : '0');
+  }
+  return "B'" + bits + "'";
+}
+
+std::string inet_literal(const spec &sp, std::mt19937_64 &rng, mode m)
+{
+  if (m == mode::failure)
+    return sql_quote("999.999.999.999/99");
+  if (m == mode::boundary)
+    return (sp.base == "cidr")
+        ? ((next_u64(rng) & 1) ? "'0.0.0.0/0'" : "'255.255.255.255/32'")
+        : ((next_u64(rng) & 1) ? "'0.0.0.0'" : "'::1'");
+  if (sp.base != "cidr" && (next_u64(rng) % 4) == 0) {
+    std::ostringstream out;
+    out << "'2001:db8::" << std::hex << (next_u64(rng) & 0xffff) << "'";
+    return out.str();
+  }
+  std::ostringstream out;
+  unsigned int a = 1 + static_cast<unsigned int>(random_at_most(rng, 223));
+  unsigned int b = static_cast<unsigned int>(random_at_most(rng, 255));
+  unsigned int c = static_cast<unsigned int>(random_at_most(rng, 255));
+  unsigned int d = static_cast<unsigned int>(random_at_most(rng, 255));
+  if (sp.base == "cidr") {
+    int prefix = 8 + random_at_most(rng, 22); // 8..30
+    unsigned int ip = (a << 24) | (b << 16) | (c << 8) | d;
+    unsigned int mask = (~0u) << (32 - prefix);
+    ip &= mask;
+    out << "'" << ((ip >> 24) & 0xff) << "." << ((ip >> 16) & 0xff) << "."
+        << ((ip >> 8) & 0xff) << "." << (ip & 0xff) << "/" << prefix << "'";
+    return out.str();
+  }
+  out << "'" << a << "." << b << "." << c << "." << d << "'";
+  return out.str();
+}
+
+std::string macaddr_literal(const spec &sp, std::mt19937_64 &rng, mode m)
+{
+  if (m == mode::failure)
+    return sql_quote("zz:zz:zz");
+  int groups = sp.base == "macaddr8" ? 8 : 6;
+  if (m == mode::boundary) {
+    std::string out;
+    for (int i = 0; i < groups; ++i) {
+      if (i)
+        out += ":";
+      out += (next_u64(rng) & 1) ? "00" : "ff";
+    }
+    return sql_quote(out);
+  }
+  static const char hex[] = "0123456789abcdef";
+  std::string out;
+  for (int i = 0; i < groups; ++i) {
+    if (i)
+      out += ":";
+    out.push_back(hex[next_u64(rng) & 0xf]);
+    out.push_back(hex[next_u64(rng) & 0xf]);
+  }
+  return sql_quote(out);
+}
+
+std::string xml_literal(std::mt19937_64 &rng, mode m)
+{
+  if (m == mode::failure)
+    return sql_quote("<root><child></root>");
+  if (m == mode::boundary)
+    return (next_u64(rng) & 1) ? sql_quote("<root/>")
+                               : sql_quote("<?xml version=\"1.0\"?><a>1</a>");
+  std::ostringstream out;
+  out << "<row id=\"" << random_int(rng, -1000, 1000) << "\">"
+      << random_ascii(rng, 1 + random_at_most(rng, 12))
+      << "<n>" << random_int(rng, -100, 100) << "</n></row>";
   return sql_quote(out.str());
 }
 
@@ -545,6 +707,24 @@ bool builtin_spec(const std::string &type_name, spec &out)
     out.kind = family::json;
     return true;
   }
+  if (n == "bit" || n == "varbit") {
+    out.kind = family::bit_string;
+    out.default_length = n == "bit" ? 1 : 32;
+    out.length = out.default_length;
+    return true;
+  }
+  if (n == "inet" || n == "cidr") {
+    out.kind = family::inet;
+    return true;
+  }
+  if (n == "macaddr" || n == "macaddr8") {
+    out.kind = family::macaddr;
+    return true;
+  }
+  if (n == "xml") {
+    out.kind = family::xml;
+    return true;
+  }
   return false;
 }
 
@@ -574,6 +754,8 @@ void apply_type_declaration(const std::string &declaration, spec &out)
     return;
   in >> s;
   if (base == "varchar" || base == "bpchar") {
+    out.length = std::max(0, p);
+  } else if (base == "bit" || base == "varbit") {
     out.length = std::max(0, p);
   } else if (base == "numeric") {
     out.precision = std::max(0, p);
@@ -688,6 +870,14 @@ std::string literal(const spec &sp, std::mt19937_64 &rng, mode sample_mode)
     return uuid_literal(rng, sample_mode);
   case family::json:
     return json_literal(rng, sample_mode);
+  case family::bit_string:
+    return bit_literal(sp, rng, sample_mode);
+  case family::inet:
+    return inet_literal(sp, rng, sample_mode);
+  case family::macaddr:
+    return macaddr_literal(sp, rng, sample_mode);
+  case family::xml:
+    return xml_literal(rng, sample_mode);
   case family::enumeration:
     return sql_quote("__sqlsmith_unknown_enum__");
   case family::unknown:

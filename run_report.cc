@@ -73,16 +73,25 @@ std::string normalize_message(const std::string &message)
   int digits = 0;
   for (size_t i = 0; i < message.size(); ++i) {
     unsigned char c = static_cast<unsigned char>(message[i]);
-    if (c == '\'') {
-      in_quote = !in_quote;
-      if (out.empty() || out.back() != '?')
-        out.push_back('\'');
-      out.push_back('?');
-      continue;
-    }
     if (in_quote) {
+      if (c == '\'') {
+        if (i + 1 < message.size() && message[i + 1] == '\'') {
+          ++i;
+          continue;
+        }
+        in_quote = false;
+        out.push_back('\'');
+        continue;
+      }
       if (c == '\\' && i + 1 < message.size())
         ++i;
+      continue;
+    }
+    if (c == '\'') {
+      in_quote = true;
+      out.push_back('\'');
+      out.push_back('?');
+      last_space = false;
       continue;
     }
     if (std::isdigit(c)) {
@@ -198,6 +207,15 @@ error_class classify_error(const std::string &sqlstate,
        msg.find("cannot be binned into intervals containing months or "
                 "years") != std::string::npos))
     return error_class::expected;
+
+  // XML helpers exist in pg_proc even on builds compiled without libxml;
+  // calling them there is a build-configuration limitation, not an engine
+  // bug.  Keep the diagnostic visible in the summary as environmental.
+  if (state == "0A000" &&
+      (msg.find("unsupported xml feature") != std::string::npos ||
+       msg.find("requires the server to be built with libxml support") !=
+           std::string::npos))
+    return error_class::environmental;
 
   if (state == "55000" &&
       (msg.find("extension") != std::string::npos ||
@@ -495,7 +513,7 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << ", \"unique_errors\": " << errors_.size()
       << ", \"avg_elapsed_ms\": "
       << std::fixed << std::setprecision(3)
-      << (rows_known_ ? total_elapsed_ms_ / executed_ : 0.0)
+      << (executed_ ? total_elapsed_ms_ / executed_ : 0.0)
       << "},\n";
   out << "  \"coverage_scope\": "
       << json_escape("runtime counts are per generated statement family; "

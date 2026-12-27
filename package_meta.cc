@@ -358,6 +358,12 @@ std::vector<param> parse_params(const std::string &text)
     } else {
       par.direction = "in";
     }
+    if (par.direction == "out" || par.direction == "inout") {
+      size_t np = 0;
+      std::string w3 = lower_copy(read_word(np));
+      if (w3 == "nocopy")
+        rest = trim(rest.substr(np));
+    }
     par.type_name = strip_quotes(rest);
     params.push_back(par);
   }
@@ -437,6 +443,50 @@ bool parse_member_decl(const std::string &piece, member &m)
       return false;
     }
     m.restype = trim(rest.substr(after));
+    // Strip optional Oracle subprogram clauses that may follow RETURN type.
+    // Only clauses at top level (outside parentheses/) are considered.
+    {
+      static const char *clauses[] = {
+        "deterministic", "pipelined", "parallel_enable", "result_cache",
+        "authid", "accessible", "sharing", "aggregate"
+      };
+      std::string lower_type = lower_copy(m.restype);
+      size_t cut = std::string::npos;
+      int depth = 0;
+      bool in_quote = false;
+      for (size_t i = 0; i < lower_type.size(); ++i) {
+        char ch = lower_type[i];
+        if (ch == '\'') {
+          in_quote = !in_quote;
+          continue;
+        }
+        if (in_quote)
+          continue;
+        if (ch == '(')
+          ++depth;
+        else if (ch == ')' && depth > 0)
+          --depth;
+        if (depth != 0)
+          continue;
+        if (i > 0 && !std::isspace(static_cast<unsigned char>(lower_type[i - 1])))
+          continue;
+        for (const char *kw : clauses) {
+          size_t len = std::char_traits<char>::length(kw);
+          if (lower_type.compare(i, len, kw) != 0)
+            continue;
+          size_t end = i + len;
+          if (end < lower_type.size() &&
+              !std::isspace(static_cast<unsigned char>(lower_type[end])) &&
+              lower_type[end] != '(')
+            continue;
+          if (cut == std::string::npos || i < cut)
+            cut = i;
+          break;
+        }
+      }
+      if (cut != std::string::npos)
+        m.restype = trim(m.restype.substr(0, cut));
+    }
     if (m.restype.empty()) {
       m.diagnostic = "function with empty RETURN type: " + piece;
       return false;

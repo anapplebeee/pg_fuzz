@@ -12,10 +12,13 @@
 #include "schema.hh"
 #include "impedance.hh"
 #include "query_depth.hh"
+#include "query_budget.hh"
 
 using namespace std;
 
 shared_ptr<table_ref> table_ref::factory(prod *p) {
+  if (query_budget::enabled() && !query_budget::can_add_relation(1))
+    throw runtime_error("relation budget exhausted");
   try {
     if (p->level < 3 + d6()) {
       if (d6() > 3 && p->level < d6() && query_depth::can_recurse())
@@ -39,6 +42,7 @@ shared_ptr<table_ref> table_ref::factory(prod *p) {
 
 table_or_query_name::table_or_query_name(prod *p) : table_ref(p) {
   t = random_pick(scope->tables);
+  query_budget::note_relation();
   refs.push_back(make_shared<aliased_relation>(scope->stmt_uid("ref"), t));
 }
 
@@ -74,7 +78,9 @@ table_sample::table_sample(prod *p) : table_ref(p) {
   } while (!t || !t->is_base_table);
   
   refs.push_back(make_shared<aliased_relation>(scope->stmt_uid("sample"), t));
-  percent = 0.1 * d100();
+  query_budget::note_relation();
+  // Keep sampled row counts bounded on large tables; percentage still varies.
+  percent = 0.1 * (1 + d100() % 100);
   method = (d6() > 2) ? "system" : "bernoulli";
 }
 
@@ -87,6 +93,7 @@ void table_sample::out(std::ostream &out) {
 
 table_subquery::table_subquery(prod *p, bool lateral)
   : table_ref(p), is_lateral(lateral) {
+  query_budget::note_relation();
   query_depth::guard g;
   query = make_shared<query_spec>(this, scope, lateral);
   string alias = scope->stmt_uid("subq");
@@ -371,7 +378,11 @@ from_clause::from_clause(prod *p) : prod(p) {
   for (auto r : reflist.back()->refs)
     scope->refs.push_back(&*r);
 
-  while (d6() > 4) {
+  const std::size_t max_items =
+      query_budget::enabled()
+          ? static_cast<std::size_t>(query_budget::max_from_items())
+          : static_cast<std::size_t>(-1);
+  while (reflist.size() < max_items && d6() > 4) {
     if (!impedance::matched(typeid(lateral_subquery)))
       break;
     // add another FROM item (comma separated / implicit cross join)
@@ -387,6 +398,10 @@ from_clause::from_clause(prod *p) : prod(p) {
 
 select_list::select_list(prod *p) : prod(p)
 {
+  const std::size_t max_items =
+      query_budget::enabled()
+          ? static_cast<std::size_t>(query_budget::max_select_items())
+          : static_cast<std::size_t>(-1);
   do {
     shared_ptr<value_expr> e = value_expr::factory(this);
     value_exprs.push_back(e);
@@ -395,7 +410,7 @@ select_list::select_list(prod *p) : prod(p)
     sqltype *t=e->type;
     assert(t);
     derived_table.columns().push_back(column(name.str(), t));
-  } while (d6() > 1);
+  } while (value_exprs.size() < max_items && d6() > 1);
 }
 
 select_list::select_list(prod *p, const std::vector<sqltype*> *target_types)

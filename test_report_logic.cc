@@ -93,6 +93,10 @@ try {
   require(classify_error("0A000", "other unsupported feature") ==
               error_class::unexpected,
           "unrelated 0A000 remains unexpected");
+  require(classify_error("0A000",
+      "unsupported XML feature\nDETAIL:  This functionality requires the "
+      "server to be built with libxml support.") == error_class::environmental,
+          "missing libxml support is environmental");
   require(classify_error("XX000", "internal error") == error_class::unexpected,
           "internal unexpected");
 
@@ -100,6 +104,9 @@ try {
   require(error_fingerprint("22012", "division by zero") ==
               error_fingerprint("22012", "division by zero"),
           "fingerprint stable");
+  require(error_fingerprint("42601", "near 'ABC': syntax") ==
+              "42601|near '?': syntax",
+          "fingerprint replaces quoted literal with one placeholder");
   require(error_fingerprint("22P02", "invalid input syntax for type integer: \"12\"") ==
               error_fingerprint("22P02", "invalid input syntax for type integer: \"99\""),
           "fingerprint normalizes quoted literals");
@@ -266,6 +273,15 @@ try {
   require(dollar.size() == 2 &&
               dollar[1].find("return 1") != std::string::npos,
           "dollar quoted body kept together");
+  auto slash = sql_minimizer::tokenize("select 'a\\' , 2");
+  require(slash.size() == 4 && slash[1] == "'a\\'",
+          "standard string keeps trailing backslash inside literal");
+  auto hash_shift = sql_minimizer::tokenize("select a #>> '{x}'");
+  bool saw_hash_shift = false;
+  for (const auto &tok : hash_shift)
+    if (tok == "#>>")
+      saw_hash_shift = true;
+  require(saw_hash_shift, "tokenizer prefers longest multi-character operator");
 
   auto predicate = [](const std::string &sql) {
     return sql.find("1 / 0") != std::string::npos &&

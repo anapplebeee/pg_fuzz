@@ -1,0 +1,310 @@
+/// @file
+/// @brief Unit tests for generation policy modules: complexity budget,
+/// SQL shape normalization/limiting, fair family scheduling, target rotation
+/// and generic result repeatability checks.
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <random>
+#include <string>
+
+#include "family_scheduler.hh"
+#include "query_budget.hh"
+#include "result_verify.hh"
+#include "sql_shape.hh"
+#include "target_rotation.hh"
+
+namespace {
+
+void test_query_budget()
+{
+  query_budget::config cfg;
+  cfg.enabled = true;
+  cfg.max_sql_bytes = 1024;
+  cfg.max_relations = 3;
+  cfg.max_from_items = 2;
+  cfg.max_select_items = 4;
+  cfg.max_srf_rows = 50;
+  query_budget::set_config(cfg);
+  query_budget::reset_run_stats();
+  assert(query_budget::enabled());
+  assert(query_budget::max_relations() == 3);
+
+  query_budget::begin_statement();
+  assert(query_budget::can_add_relation(3));
+  assert(!query_budget::can_add_relation(4));
+  query_budget::note_relation();
+  query_budget::note_relation();
+  query_budget::note_relation();
+  assert(!query_budget::can_add_relation(1));
+
+  assert(query_budget::consume_from_item());
+  assert(query_budget::consume_from_item());
+  assert(!query_budget::consume_from_item());
+  for (int i = 0; i < 4; ++i)
+    assert(query_budget::consume_select_item());
+  assert(!query_budget::consume_select_item());
+
+  query_budget::note_accepted_size(120);
+  query_budget::note_accepted_size(80);
+  query_budget::note_over_limit();
+  query_budget::note_retry();
+  assert(query_budget::accepted_statements() == 2);
+  assert(query_budget::over_limit_rejections() == 1);
+  assert(query_budget::budget_retries() == 1);
+  assert(query_budget::max_observed_bytes() == 120);
+  assert(query_budget::average_bytes() == 100.0);
+  std::string stats = query_budget::stats_json();
+  assert(stats.find("\"max_relations\": 3") != std::string::npos);
+  assert(stats.find("\"accepted_statements\": 2") != std::string::npos);
+
+  int out = 0;
+  std::string err;
+  assert(query_budget::parse_limit("42", 0, 100, out, err));
+  assert(out == 42);
+  assert(!query_budget::parse_limit("101", 0, 100, out, err));
+  assert(!query_budget::parse_limit("x", 0, 100, out, err));
+
+  cfg.enabled = false;
+  query_budget::set_config(cfg);
+  query_budget::begin_statement();
+  assert(query_budget::can_add_relation(100));
+  assert(query_budget::consume_from_item());
+  assert(query_budget::consume_select_item());
+}
+
+void test_sql_shape()
+{
+  std::string a = "SELECT t.col1, 42 FROM public.t WHERE t.id = 'abc'";
+  std::string b = "select t.other, 7 from public.t where t.id = 'xyz'";
+  std::string c = "select t.col1, 42 from public.t where t.id = 'abc'";
+  assert(sql_shape::normalize(a) == sql_shape::normalize(b));
+  assert(sql_shape::normalize(a) == sql_shape::normalize(c));
+  assert(sql_shape::hash_sql(a) == sql_shape::hash_sql(b));
+  std::string d = "select upper(t.col1) from public.t";
+  std::string e = "select lower(t.col1) from public.t";
+  assert(sql_shape::normalize(d) != sql_shape::normalize(e));
+  std::string f = "select 1 /* comment */ from t -- tail\n";
+  std::string g = "select 2 from t";
+  assert(sql_shape::normalize(f) == sql_shape::normalize(g));
+  // Dollar-quoted bodies are recursively normalized so different function
+  // bodies remain distinct shapes.
+  std::string h = "create function f() returns int language sql as $$ select 1 $$";
+  std::string i = "create function f() returns int language sql as $$ select 2 $$";
+  std::string j = "create function f() returns int language sql as $$ select x $$";
+  assert(sql_shape::normalize(h) != sql_shape::normalize(j));
+  assert(sql_shape::normalize(i) != sql_shape::normalize(j));
+
+  sql_shape::shape_limiter limiter;
+  limiter.configure(2);
+  assert(limiter.enabled());
+  assert(limiter.try_accept("f", a));
+  assert(limiter.try_accept("f", b));
+  assert(!limiter.try_accept("f", c));
+  assert(limiter.try_accept("g", c));
+  std::string stats = limiter.stats_json();
+  assert(stats.find("\"accepted\": 3") != std::string::npos);
+  assert(stats.find("\"rejected_duplicates\": 1") != std::string::npos);
+  assert(stats.find("\"unique_shapes\": 2") != std::string::npos);
+
+  sql_shape::shape_limiter disabled;
+  disabled.configure(0);
+  assert(!disabled.enabled());
+  assert(disabled.try_accept("f", a));
+  assert(disabled.try_accept("f", a));
+}
+
+void test_family_scheduler()
+{
+  family_scheduler::scheduler sched;
+  sched.configure(1, 4);
+  sched.reset();
+  std::vector<family_scheduler::candidate> cands = {
+      {"a", 1}, {"b", 2}, {"c", 4}};
+  std::mt19937_64 rng(12345);
+  for (int i = 0; i < 700; ++i) {
+    std::string picked = sched.pick(cands, rng);
+    assert(!picked.empty());
+    sched.record_result(picked, "ok");
+  }
+  std::uint64_t a = sched.picks_for("a");
+  std::uint64_t b = sched.picks_for("b");
+  std::uint64_t c = sched.picks_for("c");
+  assert(a + b + c == 700);
+  // Weight ratio is 1:2:4 (with cap 4). Fair scheduling stays close.
+  assert(a >= 70 && a <= 130);
+  assert(b >= 165 && b <= 235);
+  assert(c >= 350 && c <= 430);
+  std::string stats = sched.stats_json();
+  assert(stats.find("\"families_seen\": 3") != std::string::npos);
+  assert(stats.find("\"families_picked\": 3") != std::string::npos);
+
+  // Timeout cooldown: the timed-out family is skipped while alternatives
+  // remain available.
+  family_scheduler::scheduler cd;
+  cd.configure(8, 4);
+  cd.reset();
+  std::vector<family_scheduler::candidate> two = {{"slow", 1}, {"fast", 1}};
+  std::string first = cd.pick(two, rng);
+  cd.record_result(first, "timeout");
+  std::string other = first == "slow" ? "fast" : "slow";
+  for (int i = 0; i < 10; ++i) {
+    std::string p = cd.pick(two, rng);
+    assert(p == other);
+    cd.record_result(p, "ok");
+  }
+  assert(cd.timeouts_for(first) == 1);
+
+  // Shape limiter integration: after duplicate shapes exceed the cap the
+  // scheduler stops accepting them.
+  cd.configure(1, 4);
+  assert(cd.try_accept_shape("f", "select 1"));
+  assert(!cd.try_accept_shape("f", "select 2"));
+}
+
+void test_target_rotation()
+{
+  target_rotation::rotator rot;
+  rot.configure(true, true);
+  rot.reset();
+  std::vector<target_rotation::target_entry> targets = {
+      {"a", 1}, {"b", 1}, {"c", 1}};
+  std::mt19937_64 rng(99);
+  std::vector<std::string> first_cycle;
+  for (int i = 0; i < 3; ++i)
+    first_cycle.push_back(rot.pick(targets, rng));
+  std::sort(first_cycle.begin(), first_cycle.end());
+  assert((first_cycle == std::vector<std::string>{"a", "b", "c"}));
+  for (int i = 0; i < 30; ++i) {
+    std::string id = rot.pick(targets, rng);
+    assert(!id.empty());
+  }
+  assert(rot.uses_for("a") >= 10);
+  assert(rot.uses_for("b") >= 10);
+  assert(rot.uses_for("c") >= 10);
+  assert(rot.uses_for("a") <= 12);
+  assert(rot.uses_for("b") <= 12);
+  assert(rot.uses_for("c") <= 12);
+  std::string stats = rot.stats_json();
+  assert(stats.find("\"targets_registered\": 3") != std::string::npos);
+  assert(stats.find("\"targets_used\": 3") != std::string::npos);
+
+  // Disabling rotation keeps weighted random selection and still records uses.
+  target_rotation::rotator plain;
+  plain.configure(true, false);
+  plain.reset();
+  for (int i = 0; i < 20; ++i)
+    plain.pick(targets, rng);
+  assert(plain.uses_for("a") + plain.uses_for("b") + plain.uses_for("c") == 20);
+}
+
+void test_result_verify()
+{
+  result_verify::check_mode mode = result_verify::check_mode::off;
+  std::string err;
+  assert(result_verify::parse_check_mode("repeatability", mode, err));
+  assert(mode == result_verify::check_mode::repeatability);
+  assert(result_verify::parse_check_mode("off", mode, err));
+  assert(mode == result_verify::check_mode::off);
+  assert(!result_verify::parse_check_mode("bogus", mode, err));
+
+  assert(result_verify::classify_statement(" select 1") ==
+         result_verify::statement_kind::query);
+  assert(result_verify::classify_statement("with x as (select 1) select * from x") ==
+         result_verify::statement_kind::query);
+  assert(result_verify::classify_statement("with x as (select 1) update t set a=1") ==
+         result_verify::statement_kind::dml);
+  assert(result_verify::classify_statement("insert into t values (1)") ==
+         result_verify::statement_kind::dml);
+  assert(result_verify::classify_statement("create table t(a int)") ==
+         result_verify::statement_kind::other);
+
+  assert(result_verify::is_single_statement("select 1;"));
+  assert(!result_verify::is_single_statement("select 1; select 2"));
+  assert(result_verify::contains_volatile_construct("select random()"));
+  assert(result_verify::contains_volatile_construct("select now()"));
+  assert(result_verify::contains_volatile_construct("select nextval('s')"));
+  assert(result_verify::contains_volatile_construct(
+      "select * from t tablesample system (10)"));
+  assert(!result_verify::contains_volatile_construct(
+      "select a + 1 from t where b = 'random'"));
+  assert(!result_verify::contains_volatile_construct(
+      "select pg_catalog.pg_typeof(a) from t"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_stat_get_numscans('t'::regclass)"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_try_advisory_lock(1)"));
+  assert(result_verify::contains_volatile_construct(
+      "select sys.ora_dbms_random_random() from dual"));
+  assert(result_verify::contains_volatile_construct(
+      "select sys.ora_dbms_output_get_line() from dual"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_catalog.uuidv4()"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_catalog.txid_current_if_assigned()"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_catalog.pg_log_standby_snapshot()"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_catalog.pg_export_snapshot()"));
+  assert(result_verify::contains_volatile_construct(
+      "select * from sys.v$session"));
+  assert(result_verify::contains_volatile_construct(
+      "select * from pg_catalog.pg_stat_wal"));
+  assert(!result_verify::contains_volatile_construct(
+      "select pg_catalog.pg_typeof(1)"));
+
+  auto eligible = [](const std::string &family, const std::string &sql,
+                     bool autocommit = false, bool checked = false) {
+    return result_verify::repeatability_eligible(
+        family, sql, autocommit, checked,
+        result_verify::check_mode::repeatability);
+  };
+  assert(eligible("select_simple", "select a from t"));
+  assert(eligible("dml_update", "update t set a = 1"));
+  assert(!eligible("select_simple", "select a from t", true));
+  assert(!eligible("select_simple", "select a from t", false, true));
+  assert(!eligible("select_simple", "select random()"));
+  assert(!eligible("select_simple", "select 1; select 2"));
+  assert(!eligible("transaction_dml_lifecycle", "select 1"));
+  assert(!eligible("select_simple", "create table t(a int)"));
+
+  dut_exec_result r1;
+  r1.ok = true;
+  r1.rows = 2;
+  r1.columns = 1;
+  r1.has_result_set = true;
+  r1.digest = "abc";
+  r1.first_row = "1";
+  dut_exec_result r2 = r1;
+  std::string detail;
+  assert(result_verify::results_match(r1, r2, detail));
+  assert(detail.empty());
+  r2.digest = "def";
+  assert(!result_verify::results_match(r1, r2, detail));
+  assert(detail.find("digest") != std::string::npos);
+  r2 = r1;
+  r2.rows = 3;
+  assert(!result_verify::results_match(r1, r2, detail));
+  assert(detail.find("row count") != std::string::npos);
+  r2 = r1;
+  r2.ok = false;
+  r2.sqlstate = "57014";
+  r2.message = "canceling statement due to statement timeout";
+  assert(!result_verify::results_match(r1, r2, detail));
+  assert(detail.find("re-execution failed") != std::string::npos);
+}
+
+} // namespace
+
+int main()
+{
+  test_query_budget();
+  test_sql_shape();
+  test_family_scheduler();
+  test_target_rotation();
+  test_result_verify();
+  std::cout << "generation policy tests passed" << std::endl;
+  return 0;
+}

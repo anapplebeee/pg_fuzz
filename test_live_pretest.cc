@@ -126,6 +126,20 @@ try {
   for (const auto &m : bad.members)
     require(m.parsed || !m.diagnostic.empty(), "malformed member lacks diagnostic");
 
+  auto extras = package_meta::parse_source(
+      "function fdet(x integer) return integer deterministic; "
+      "procedure pout(x out nocopy integer); end",
+      "ext", "sc");
+  const auto *fdet = find_member(extras, "fdet");
+  require(fdet && fdet->parsed &&
+          package_meta::canonical_type_name(fdet->restype) == "int4",
+          "trailing function clause stripped from return type");
+  const auto *pout = find_member(extras, "pout");
+  require(pout && pout->parsed && pout->params.size() == 1 &&
+          pout->params[0].direction == "out" &&
+          package_meta::canonical_type_name(pout->params[0].type_name) == "int4",
+          "NOCOPY stripped from OUT parameter type");
+
   // --- Oracle pre-test plan -----------------------------------------------
   auto ora = live_pretest::build_plan(1234, true);
   require(contains(ora.test_schema, "sqlsmith_pt_"), "isolated schema name");
@@ -289,6 +303,37 @@ try {
                 h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && se >= 0 && se <= 59,
             "timestamp normal literal has a valid time");
   }
+  type_value::spec api;
+  require(type_value::builtin_spec("json", api), "json spec");
+  require(type_value::builtin_spec("jsonb", api), "jsonb spec");
+  auto decode_sql_string = [](const std::string &lit) {
+    std::string decoded;
+    if (lit.size() < 2 || lit.front() != '\'' || lit.back() != '\'')
+      return decoded;
+    for (size_t i = 1; i + 1 < lit.size(); ++i) {
+      if (lit[i] == '\'' && i + 2 < lit.size() && lit[i + 1] == '\'') {
+        decoded.push_back('\'');
+        ++i;
+      } else {
+        decoded.push_back(lit[i]);
+      }
+    }
+    return decoded;
+  };
+  for (int i = 0; i < 300; ++i) {
+    type_value::mode jm = (i % 2 == 0) ? type_value::mode::normal
+                                       : type_value::mode::boundary;
+    std::string jlit = type_value::literal(api, trng, jm);
+    std::string decoded = decode_sql_string(jlit);
+    bool shape_ok =
+        decoded == "null" || decoded == "[]" || decoded == "true" ||
+        (decoded.size() >= 2 && decoded.front() == '[' &&
+         decoded.back() == ']') ||
+        (decoded.compare(0, 6, "{\"a\": ") == 0 &&
+         contains(decoded, ", \"s\": \"") && decoded.back() == '}');
+    require(shape_ok, "json literal is valid JSON-shaped text");
+  }
+
   type_value::spec en;
   en.kind = type_value::family::enumeration;
   en.labels = {"alpha", "beta"};
@@ -408,6 +453,14 @@ try {
   filtered.targetable = false;
   filtered.filter_reason = "requires_config:track_commit_timestamp";
   cat.add(filtered);
+  builtin_catalog::target control_char;
+  control_char.id = "fn:pg_catalog.control()";
+  control_char.target_kind = builtin_catalog::kind::scalar;
+  control_char.schema = "pg_catalog";
+  control_char.name = std::string("c\x01");
+  control_char.targetable = false;
+  control_char.filter_reason = std::string("bad\x01");
+  cat.add(control_char);
   std::ostringstream inv;
   builtin_catalog::write_inventory_json(inv, cat, "ivorysql_oracle",
                                         "19.0", "oracle");
@@ -415,6 +468,8 @@ try {
           contains(inv.str(), "\"targetable\": false") &&
           contains(inv.str(), "requires_config:track_commit_timestamp"),
           "inventory JSON carries targetability and filter reason");
+  require(contains(inv.str(), "\\u0001"),
+          "inventory JSON pads control escapes to four hex digits");
 
   // --- skip list parsing and matching ------------------------------------
   skip_filter::list skip;
@@ -591,8 +646,154 @@ try {
   }
   require(rejected_sig, "malformed signature rejected with line number");
 
+  skip_filter::list reloaded;
+  {
+    std::istringstream first("function foo\n");
+    reloaded.parse(first, "first-list");
+    std::istringstream second("function bar\n");
+    reloaded.parse(second, "second-list");
+  }
+  require(reloaded.size() == 1 &&
+          reloaded.matches_callable(builtin_catalog::kind::scalar, "public",
+                                    "", "bar", {}) &&
+          !reloaded.matches_callable(builtin_catalog::kind::scalar, "public",
+                                     "", "foo", {}),
+          "reload replaces previous skip rules");
+  bool failed_parse_preserved = false;
+  try {
+    std::istringstream invalid("bogus foo\n");
+    reloaded.parse(invalid, "invalid-list");
+  } catch (const skip_filter::parse_error &) {
+    failed_parse_preserved = reloaded.size() == 1;
+  }
+  require(failed_parse_preserved, "failed parse preserves previous rules");
+
+  skip_filter::list spaced_id;
+  {
+    std::istringstream in("fn:pg_catalog.foo(int4, text)\n");
+    spaced_id.parse(in, "spaced-id");
+  }
+  builtin_catalog::target spaced_target;
+  spaced_target.id = "fn:pg_catalog.foo(int4,text)";
+  spaced_target.target_kind = builtin_catalog::kind::scalar;
+  spaced_target.schema = "pg_catalog";
+  spaced_target.name = "foo";
+  spaced_target.signature = "foo(int4,text)";
+  builtin_catalog::param sp1, sp2;
+  sp1.type_name = "int4";
+  sp2.type_name = "text";
+  spaced_target.params = {sp1, sp2};
+  require(spaced_id.matches_target(spaced_target),
+          "target id with spaces in signature parsed");
+  bool rejected_target_tail = false;
+  try {
+    std::istringstream in("fn:pg_catalog.foo extra\n");
+    skip_filter::list bad;
+    bad.parse(in, "bad-id");
+  } catch (const skip_filter::parse_error &) {
+    rejected_target_tail = true;
+  }
+  require(rejected_target_tail, "target id rejects stray trailing text");
+
+  // --- P1/P2 additions: type domains, cidr validity, large fixture, reset ---
+  {
+    type_value::spec cidr;
+    require(type_value::builtin_spec("cidr", cidr), "cidr spec available");
+    std::mt19937_64 trng(777);
+    for (int i = 0; i < 300; ++i) {
+      std::string lit = type_value::literal(cidr, trng,
+                                             type_value::mode::normal);
+      require(lit.size() >= 5 && lit.front() == '\'' && lit.back() == '\'',
+              "cidr literal is quoted");
+      std::string body = lit.substr(1, lit.size() - 2);
+      std::size_t slash = body.find('/');
+      require(slash != std::string::npos, "cidr literal has prefix length");
+      int prefix = std::stoi(body.substr(slash + 1));
+      require(prefix >= 0 && prefix <= 32, "cidr prefix in IPv4 range");
+      std::istringstream octets(body.substr(0, slash));
+      std::string part;
+      unsigned int ip = 0;
+      int count = 0;
+      while (std::getline(octets, part, '.')) {
+        unsigned int value = static_cast<unsigned int>(std::stoul(part));
+        require(value <= 255, "cidr octet in range");
+        ip = (ip << 8) | value;
+        ++count;
+      }
+      require(count == 4, "cidr has four octets");
+      unsigned int mask = prefix == 0 ? 0u : (~0u << (32 - prefix));
+      require((ip & ~mask) == 0, "cidr has zero host bits");
+    }
+    type_value::spec bits;
+    require(type_value::builtin_spec("varbit", bits), "varbit spec available");
+    bits.length = 9;
+    for (int i = 0; i < 20; ++i) {
+      std::string lit = type_value::literal(bits, trng,
+                                             type_value::mode::normal);
+      require(lit.rfind("B'", 0) == 0 && lit.back() == '\'' &&
+              lit.size() >= 3 && lit.size() <= 12,
+              "bit varying literal length");
+      for (std::size_t k = 2; k + 1 < lit.size(); ++k)
+        require(lit[k] == '0' || lit[k] == '1', "bit literal only 0/1");
+    }
+  }
+  {
+    auto pg = live_pretest::build_plan(4242, false);
+    bool big_table = false, big_rows = false;
+    std::vector<live_pretest::created_object> fixtures;
+    for (const auto &obj : pg.objects) {
+      if (obj.kind == "table" && contains(obj.ident, "_big"))
+        big_table = true;
+      if (obj.kind == "fixture_dml" && contains(obj.ddl, "generate_series(1, 2000)")) {
+        big_rows = true;
+      }
+      if (obj.kind == "fixture_dml")
+        fixtures.push_back(obj);
+    }
+    require(big_table && big_rows,
+            "PG pre_test plan includes large fixture table and rows");
+
+    live_pretest::result rr;
+    rr.active = true;
+    rr.test_schema = pg.test_schema;
+    rr.created = fixtures;
+    auto stmts = live_pretest::reset_fixture_sql(rr);
+    require(!stmts.empty(), "reset_fixture_sql produces replay statements");
+    // Deletes come first, in reverse creation order, then inserts in original
+    // order.
+    std::size_t delete_count = 0;
+    for (const auto &obj : fixtures)
+      if (obj.kind == "fixture_dml" && !obj.ident.empty())
+        ++delete_count;
+    require(delete_count > 0 && stmts.size() >= delete_count,
+            "reset fixture has delete + insert statements");
+    for (std::size_t i = 0; i < delete_count; ++i)
+      require(stmts[i].rfind("delete from ", 0) == 0,
+              "reset starts with deletes");
+    for (std::size_t i = delete_count; i < stmts.size(); ++i)
+      require(stmts[i].rfind("insert into ", 0) == 0,
+              "reset replays inserts after deletes");
+
+    std::vector<std::string> executed;
+    auto report = live_pretest::reset_fixtures(
+        rr, [&](const std::string &stmt) { executed.push_back(stmt); });
+    require(report.attempted && report.ok && executed == stmts,
+            "reset_fixtures executes every statement");
+    bool stopped = false;
+    auto failed = live_pretest::reset_fixtures(
+        rr, [&](const std::string &) {
+          if (!stopped) {
+            stopped = true;
+            throw std::runtime_error("boom");
+          }
+        });
+    require(failed.attempted && !failed.ok && failed.statements == 1 &&
+                failed.error == "boom",
+            "reset_fixtures records first failure and stops");
+  }
+
   std::cout << "PASS package parsing, type normalization, pre-test DDL, "
-               "built-in inventory and seed determinism\n";
+               "built-in inventory, reset fixtures and seed determinism\n";
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

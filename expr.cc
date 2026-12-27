@@ -481,6 +481,63 @@ funcall::funcall(prod *p, sqltype *type_constraint, bool agg)
     retry();
     goto retry;
   }
+  // These XML helpers execute their text argument as SQL or look up a named
+  // object.  Generic random text arguments turn them into syntax/undefined
+  // object noise ("QUERY: <random>") instead of exercising the catalog API.
+  if (proc->name == "query_to_xml" || proc->name == "query_to_xmlschema" ||
+      proc->name == "query_to_xml_and_xmlschema" ||
+      proc->name == "table_to_xml" || proc->name == "table_to_xmlschema" ||
+      proc->name == "table_to_xml_and_xmlschema" ||
+      proc->name == "database_to_xml" ||
+      proc->name == "database_to_xmlschema" ||
+      proc->name == "database_to_xml_and_xmlschema" ||
+      proc->name == "cursor_to_xml" || proc->name == "cursor_to_xmlschema") {
+    retry();
+    goto retry;
+  }
+  // The two-argument text form of ts_rewrite executes its second argument as
+  // SQL; arbitrary generated text only produces syntax errors.
+  if (proc->name == "ts_rewrite" && proc->argtypes.size() == 2 &&
+      proc->argtypes[1] &&
+      schema::base_type_name(proc->argtypes[1]->name) == "text") {
+    retry();
+    goto retry;
+  }
+  // Registry lookup helpers parse arbitrary text as a possibly-qualified
+  // object name and raise syntax errors on random punctuation.
+  if (proc->name == "to_regtype" || proc->name == "to_regclass" ||
+      proc->name == "to_regproc" || proc->name == "to_regprocedure" ||
+      proc->name == "to_regoper" || proc->name == "to_regoperator" ||
+      proc->name == "to_regnamespace" || proc->name == "to_regrole" ||
+      proc->name == "to_regdictionary" || proc->name == "to_regcollation") {
+    retry();
+    goto retry;
+  }
+  // Object-definition helpers, registry casts and qualified-name helpers parse
+  // their textual argument as a relation/object name.  Feeding them arbitrary
+  // random strings only produces invalid-name/undefined-object noise; keep
+  // their oid/int overloads but skip the text/name overloads here.
+  if (!proc->argtypes.empty() && proc->argtypes[0]) {
+    string first_type = schema::base_type_name(proc->argtypes[0]->name);
+    bool textual = first_type == "text" || first_type == "name" ||
+                   first_type == "varchar";
+    if (textual &&
+        (proc->name == "pg_get_viewdef" ||
+         proc->name == "pg_get_ruledef" ||
+         proc->name == "pg_get_indexdef" ||
+         proc->name == "pg_get_constraintdef" ||
+         proc->name == "pg_get_expr" ||
+         proc->name == "pg_get_serial_sequence" ||
+         proc->name == "regclass" || proc->name == "regcollation" ||
+         proc->name == "regconfig" || proc->name == "regdictionary" ||
+         proc->name == "regnamespace" || proc->name == "regoper" ||
+         proc->name == "regoperator" || proc->name == "regproc" ||
+         proc->name == "regprocedure" || proc->name == "regrole" ||
+         proc->name == "regtype")) {
+      retry();
+      goto retry;
+    }
+  }
 
   if (type_constraint)
     type = type_constraint;
@@ -503,7 +560,10 @@ funcall::funcall(prod *p, sqltype *type_constraint, bool agg)
     sqltype *argtype = proc->argtypes[i];
     assert(argtype);
     shared_ptr<value_expr> expr;
-    if (takes_schema_name_first(proc, i))
+    if (proc->name == "setweight" && i == 1 &&
+        schema::base_type_name(argtype->name) == "char")
+      expr = make_shared<literal_expr>(this, argtype, "'A'");
+    else if (takes_schema_name_first(proc, i))
       expr = make_shared<catalog_schema_name_expr>(this, argtype);
     else
       expr = value_expr::factory(this, argtype);

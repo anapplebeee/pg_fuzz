@@ -97,6 +97,21 @@ cleanup_report cleanup_checked(
     const result &r,
     const std::function<void(const std::string &stmt)> &execute);
 
+/// Build SQL statements that empty fixture tables (child-first) and replay
+/// their original fixture_dml inserts.  Intended for --fixture-reset-every
+/// experiments; callers execute each statement in autocommit mode.
+std::vector<std::string> reset_fixture_sql(const result &r);
+
+struct reset_report {
+  bool attempted = false;
+  bool ok = true;
+  int statements = 0;
+  std::string error;
+};
+reset_report reset_fixtures(
+    const result &r,
+    const std::function<void(const std::string &stmt)> &execute);
+
 } // namespace live_pretest
 
 #endif

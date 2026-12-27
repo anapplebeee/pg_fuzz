@@ -39,6 +39,9 @@ struct oracle_official_generator : meta_generator {
   std::string type_load_query() const override;
   std::string routine_filter_sql() const override;
   std::string sequence_restart_clause() const override;
+  std::string sequence_no_cycle_clause() const override {
+    return "nocycle";
+  }
 };
 
 #endif

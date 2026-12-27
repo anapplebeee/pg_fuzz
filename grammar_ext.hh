@@ -6,6 +6,7 @@
 
 #include <iosfwd>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "builtin_catalog.hh"
@@ -70,8 +71,21 @@ void oracle_set_active_scope(struct scope *s);
 /// True when an Oracle family is supported by IvorySQL rather than requiring
 /// the official Oracle-only generator. Used by --skip-ivory-unsupported.
 bool oracle_family_ivorysql_supported(const char *name);
+/// Fixed-expectation self-check families that generated mostly repeated
+/// expectation noise in long runs.  Kept behind --legacy-self-check.
+bool oracle_family_legacy_selfcheck(const char *name);
+void set_legacy_self_check(bool enabled);
+bool legacy_self_check_enabled();
+std::vector<std::string> ivorysql_unsupported_family_names();
+/// JSON object recording the IvorySQL support matrix decisions and the
+/// legacy self-check family list; written into the run report summary.
+std::string ivorysql_support_matrix_json();
 void set_skip_ivory_unsupported(bool enabled);
 bool skip_ivory_unsupported_enabled();
+/// Include families marked unsupported by the IvorySQL support matrix in the
+/// ivorysql_oracle generator (for explicitly probing known gaps).
+void set_include_ivory_unsupported(bool enabled);
+bool include_ivory_unsupported_enabled();
 /// IvorySQL-specific gram.y extras (REPACK and WAIT, present in ora_gram.y).
 std::vector<statement_family> ivory_statement_families();
 std::shared_ptr<table_ref> make_table_func_ref(struct prod *p);

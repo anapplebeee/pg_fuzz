@@ -10,6 +10,14 @@ using namespace pqxx;
 
 void schema::generate_indexes() {
 
+  routines_returning_type.clear();
+  aggregates_returning_type.clear();
+  parameterless_routines_returning_type.clear();
+  tables_with_columns_of_type.clear();
+  operators_returning_type.clear();
+  concrete_type.clear();
+  base_tables.clear();
+
   if (generator)
     generator->bind_schema(this);
 

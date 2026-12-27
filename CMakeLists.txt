@@ -16,6 +16,9 @@ target_sources(sqlsmith PRIVATE
         relmodel.cc schema.cc random.cc prod.cc query_depth.cc expr.cc grammar.cc grammar_ext.cc
         grammar_tree.cc grammar_tree.hh
         query_depth.hh grammar_ext.hh grammar_manifest.hh keyword_manifest.hh keyword_manifest.cc oracle_grammar.cc oracle_official_grammar.cc
+        query_budget.cc query_budget.hh sql_shape.cc sql_shape.hh
+        family_scheduler.cc family_scheduler.hh result_verify.cc result_verify.hh
+        target_rotation.cc target_rotation.hh
         package_meta.cc package_meta.hh builtin_catalog.cc builtin_catalog.hh
         type_value.cc type_value.hh
         skip_filter.cc skip_filter.hh
@@ -28,6 +31,8 @@ target_sources(sqlsmith PRIVATE
         oracle_official.cc oracle_official.hh)
 
 target_link_libraries(sqlsmith PostgreSQL::PostgreSQL)
+find_package(Threads REQUIRED)
+target_link_libraries(sqlsmith Threads::Threads)
 
 # Workaround for outdated cmake packages on debian
 set(PostgreSQL_ADDITIONAL_VERSIONS 11 12 13 14)
@@ -124,6 +129,11 @@ if (BUILD_TESTING)
     add_executable(test_report_logic test_report_logic.cc run_report.cc sql_minimizer.cc)
     set_target_properties(test_report_logic PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
     add_test(NAME report_minimizer_unit COMMAND test_report_logic)
+    add_executable(test_generation_policy test_generation_policy.cc
+        query_budget.cc sql_shape.cc family_scheduler.cc result_verify.cc
+        target_rotation.cc keyword_manifest.cc)
+    set_target_properties(test_generation_policy PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
+    add_test(NAME generation_policy_unit COMMAND test_generation_policy)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
         add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"

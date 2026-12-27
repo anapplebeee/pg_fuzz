@@ -225,6 +225,17 @@ static void prune_skipped_routines(schema &sc)
     return skip->matches_callable(builtin_catalog::kind::package_procedure,
                                   pp.schema, pp.package, pp.name, args);
   }), sc.package_procedures.end());
+  sc.standalone_procedures.erase(
+      std::remove_if(sc.standalone_procedures.begin(),
+                     sc.standalone_procedures.end(),
+                     [&](const package_proc &pp) {
+    vector<string> args;
+    args.reserve(pp.argtypes.size());
+    for (auto *at : pp.argtypes)
+      args.push_back(at ? at->name : std::string());
+    return skip->matches_callable(builtin_catalog::kind::standalone_procedure,
+                                  pp.schema, "", pp.name, args);
+  }), sc.standalone_procedures.end());
 }
 
 void schema_pqxx::load_type_value_metadata(pqxx::work &w)
@@ -659,9 +670,12 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   r = w.exec(routines_q);
 
   for (auto row : r) {
+    auto rt = oid2type.find(row[2].as<OID>());
+    if (rt == oid2type.end() || !rt->second || rt->second->pseudo)
+      continue;
     routine proc(row[0].as<string>(),
 		 row[1].as<string>(),
-		 oid2type[row[2].as<long>()],
+		 rt->second,
 		 row[3].as<string>());
     register_routine(proc);
   }
@@ -676,11 +690,20 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     q += " where oid = " + w.quote(proc.specific_name);
       
     r = w.exec(q);
+    bool params_ok = true;
+    vector<sqltype *> args;
     for (auto row : r) {
-      sqltype *t = oid2type[row[0].as<OID>()];
-      assert(t);
-      proc.argtypes.push_back(t);
+      auto at = oid2type.find(row[0].as<OID>());
+      if (at == oid2type.end() || !at->second) {
+	params_ok = false;
+	break;
+      }
+      args.push_back(at->second);
     }
+    if (params_ok)
+      proc.argtypes = std::move(args);
+    else
+      proc.restype = nullptr;
   }
   cerr << "done." << endl;
 
@@ -694,6 +717,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     if (has_package)
       load_package_members(w, "");
   }
+  if (version_num >= 110000)
+    load_standalone_procedures(w, "");
 
   cerr << "Loading aggregates...";
   r = w.exec("select (select nspname from pg_namespace where oid = pronamespace), oid, prorettype, proname "
@@ -708,9 +733,12 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "and " + procedure_is_aggregate + " order by 2");
 
   for (auto row : r) {
+    auto rt = oid2type.find(row[2].as<OID>());
+    if (rt == oid2type.end() || !rt->second || rt->second->pseudo)
+      continue;
     routine proc(row[0].as<string>(),
 		 row[1].as<string>(),
-		 oid2type[row[2].as<OID>()],
+		 rt->second,
 		 row[3].as<string>());
     register_aggregate(proc);
   }
@@ -725,11 +753,20 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     q += " where oid = " + w.quote(proc.specific_name);
       
     r = w.exec(q);
+    bool params_ok = true;
+    vector<sqltype *> args;
     for (auto row : r) {
-      sqltype *t = oid2type[row[0].as<OID>()];
-      assert(t);
-      proc.argtypes.push_back(t);
+      auto at = oid2type.find(row[0].as<OID>());
+      if (at == oid2type.end() || !at->second) {
+	params_ok = false;
+	break;
+      }
+      args.push_back(at->second);
     }
+    if (params_ok)
+      proc.argtypes = std::move(args);
+    else
+      proc.restype = nullptr;
   }
   cerr << "done." << endl;
 
@@ -830,8 +867,26 @@ void schema_pqxx::load_package_members(pqxx::work &w, const std::string &nsp)
     return;
 
   std::string where;
-  if (!nsp.empty())
+  if (!nsp.empty()) {
     where = " and n.nspname = " + w.quote(nsp);
+    // Package functions are stored in routines with schema "nsp.pkg", while
+    // package procedures keep the bare namespace.  Drop the previous copy so
+    // repeated catalog reloads replace rather than duplicate members.
+    const std::string pkg_prefix = nsp + ".";
+    routines.erase(
+      std::remove_if(routines.begin(), routines.end(),
+                     [&](const routine &r) {
+                       return r.schema.compare(0, pkg_prefix.size(),
+                                               pkg_prefix) == 0;
+                     }),
+      routines.end());
+    package_procedures.erase(
+      std::remove_if(package_procedures.begin(), package_procedures.end(),
+                     [&](const package_proc &pp) {
+                       return pp.schema == nsp && !pp.package.empty();
+                     }),
+      package_procedures.end());
+  }
 
   pqxx::result r = w.exec(
     "select n.nspname, p.pkgname, p.pkgsrc "
@@ -1242,17 +1297,15 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
     "from information_schema.tables where table_schema = " +
     w.quote(nsp) + " order by table_name");
 
+  // Replace the namespace's table entries so dropped/created tables and
+  // altered columns are reflected on metadata refresh.  Pointers into
+  // schema::tables change; callers rebuild scope.tables after refresh.
+  tables.erase(std::remove_if(tables.begin(), tables.end(),
+                              [&](const table &t) { return t.schema == nsp; }),
+               tables.end());
   size_t first_new = tables.size();
   for (auto row : r) {
     string name = row[0].as<string>();
-    bool exists = false;
-    for (const auto &t : tables)
-      if (t.schema == nsp && t.name == name) {
-        exists = true;
-        break;
-      }
-    if (exists)
-      continue;
     string insertable = row[1].as<string>();
     string table_type = row[2].as<string>();
     tables.push_back(table(name, nsp, insertable == "YES",
@@ -1351,20 +1404,25 @@ void schema_pqxx::load_test_types(pqxx::work &w, const std::string &nsp)
 void schema_pqxx::load_standalone_procedures(pqxx::work &w,
                                              const std::string &nsp)
 {
-  // Refresh only the requested namespace so built-in procedures are not
-  // duplicated across reloads.
-  standalone_procedures.erase(
-    std::remove_if(standalone_procedures.begin(),
-                   standalone_procedures.end(),
-                   [&](const package_proc &pp) { return pp.schema == nsp; }),
-    standalone_procedures.end());
-  if (nsp.empty())
-    return;
+  // Initial load refreshes all user schemas; reload_test_schema() refreshes
+  // only the requested namespace so built-in procedures are not duplicated.
+  std::string where;
+  if (nsp.empty()) {
+    standalone_procedures.clear();
+    where = "n.nspname not in ('pg_catalog', 'information_schema', 'sys')";
+  } else {
+    standalone_procedures.erase(
+      std::remove_if(standalone_procedures.begin(),
+                     standalone_procedures.end(),
+                     [&](const package_proc &pp) { return pp.schema == nsp; }),
+      standalone_procedures.end());
+    where = "n.nspname = " + w.quote(nsp);
+  }
 
   pqxx::result r = w.exec(
     "select n.nspname, p.oid::text, p.proname "
     "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
-    "where n.nspname = " + w.quote(nsp) + " and p.prokind = 'p' "
+    "where " + where + " and p.prokind = 'p' "
     "order by p.oid");
   for (auto row : r) {
     package_proc pp;
@@ -1394,6 +1452,16 @@ void schema_pqxx::reload_test_schema(const std::string &nsp)
   pqxx::work w(c);
 
   load_test_types(w, nsp);
+
+  const std::string pkg_prefix = nsp + ".";
+  routines.erase(
+    std::remove_if(routines.begin(), routines.end(),
+                   [&](const routine &r) {
+                     return r.schema == nsp ||
+                            r.schema.compare(0, pkg_prefix.size(),
+                                             pkg_prefix) == 0;
+                   }),
+    routines.end());
 
   pqxx::result r = w.exec(
     "select n.nspname, p.proname, p.prorettype, p.oid "
@@ -1428,15 +1496,8 @@ void schema_pqxx::reload_test_schema(const std::string &nsp)
     catalog_schemas.push_back(nsp);
 
   // register_routine()/tables growth invalidates pointers stored in the
-  // catalog indexes.  Rebuild all indexes after a pre_test refresh.
+  // catalog indexes.  generate_indexes() rebuilds them from scratch.
   prune_skipped_routines(*this);
-  routines_returning_type.clear();
-  aggregates_returning_type.clear();
-  parameterless_routines_returning_type.clear();
-  tables_with_columns_of_type.clear();
-  operators_returning_type.clear();
-  concrete_type.clear();
-  base_tables.clear();
   generate_indexes();
 }
 
@@ -1446,22 +1507,28 @@ static void load_extra_routine_catalog(pqxx::work &w, const string &query,
 {
   pqxx::result r = w.exec(query);
   for (auto row : r) {
-    routine proc(row[0].as<string>(), row[1].as<string>(),
-                 oid2type[row[2].as<long>()], row[3].as<string>());
-    if (!proc.restype || proc.restype->pseudo)
+    auto rt = oid2type.find(row[2].as<OID>());
+    if (rt == oid2type.end() || !rt->second || rt->second->pseudo)
       continue;
-    target.push_back(proc);
-  }
-  for (auto &proc : target) {
+    routine proc(row[0].as<string>(), row[1].as<string>(),
+                 rt->second, row[3].as<string>());
     string q("select unnest(proargtypes) from pg_proc where oid = ");
     q += w.quote(proc.specific_name);
     pqxx::result args = w.exec(q);
-    for (auto row : args) {
-      sqltype *t = oid2type[row[0].as<OID>()];
-      if (!t)
+    bool args_ok = true;
+    vector<sqltype *> argtypes;
+    for (auto arg_row : args) {
+      auto at = oid2type.find(arg_row[0].as<OID>());
+      if (at == oid2type.end() || !at->second) {
+        args_ok = false;
         break;
-      proc.argtypes.push_back(t);
+      }
+      argtypes.push_back(at->second);
     }
+    if (!args_ok)
+      continue;
+    proc.argtypes = std::move(argtypes);
+    target.push_back(proc);
   }
 }
 

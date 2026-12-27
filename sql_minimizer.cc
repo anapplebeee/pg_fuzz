@@ -65,6 +65,7 @@ std::vector<std::string> tokenize(const std::string &sql)
     // E'..', B'..', X'..', U&'..' literal prefixes stay attached.
     if ((c == 'e' || c == 'E' || c == 'b' || c == 'B' || c == 'x' ||
          c == 'X') && i + 1 < n && sql[i + 1] == '\'') {
+      bool escape_aware = (c == 'e' || c == 'E');
       size_t start = i;
       i += 2;
       while (i < n) {
@@ -76,7 +77,7 @@ std::vector<std::string> tokenize(const std::string &sql)
           ++i;
           break;
         }
-        if (sql[i] == '\\' && i + 1 < n)
+        if (escape_aware && sql[i] == '\\' && i + 1 < n)
           i += 2;
         else
           ++i;
@@ -84,9 +85,10 @@ std::vector<std::string> tokenize(const std::string &sql)
       tokens.push_back(sql.substr(start, i - start));
       continue;
     }
-    if (c == '\'') {
-      size_t start = i++;
-      bool closed = false;
+    if ((c == 'u' || c == 'U') && i + 2 < n && sql[i + 1] == '&' &&
+        sql[i + 2] == '\'') {
+      size_t start = i;
+      i += 3;
       while (i < n) {
         if (sql[i] == '\'') {
           if (i + 1 < n && sql[i + 1] == '\'') {
@@ -94,15 +96,26 @@ std::vector<std::string> tokenize(const std::string &sql)
             continue;
           }
           ++i;
-          closed = true;
           break;
         }
-        if (sql[i] == '\\' && i + 1 < n)
-          i += 2;
-        else
-          ++i;
+        ++i;
       }
-      (void)closed;
+      tokens.push_back(sql.substr(start, i - start));
+      continue;
+    }
+    if (c == '\'') {
+      size_t start = i++;
+      while (i < n) {
+        if (sql[i] == '\'') {
+          if (i + 1 < n && sql[i + 1] == '\'') {
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        ++i;
+      }
       tokens.push_back(sql.substr(start, i - start));
       continue;
     }
@@ -139,7 +152,7 @@ std::vector<std::string> tokenize(const std::string &sql)
     }
     // Keep multi-character operators together.
     static const char *ops[] = {"->>", "::", ":=", "<=", ">=", "<>", "!=",
-                                "||", "->", "#>", "#>>", "@>", "<@", "&&",
+                                "||", "->", "#>>", "#>", "@>", "<@", "&&",
                                 "..", "=>", "?|", "?&"};
     bool matched = false;
     for (const char *op : ops) {

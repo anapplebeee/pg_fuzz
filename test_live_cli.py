@@ -41,7 +41,14 @@ class StaticChecks(unittest.TestCase):
                      "--require-test-db", "--allow-database",
                      "--statement-timeout-ms", "--minimize", "--max-seconds",
                      "--generator=NAME", "--skip-ivory-unsupported",
-                     "--skip-file=PATH"):
+                     "--include-ivory-unsupported", "--legacy-self-check",
+                     "--skip-file=PATH", "--max-sql-bytes=N",
+                     "--max-relations=N", "--max-from-items=N",
+                     "--max-select-items=N", "--max-srf-rows=N",
+                     "--max-family-shape=N", "--weight-cap=N",
+                     "--result-check=MODE", "--metadata-refresh-every=N",
+                     "--fixture-reset-every=N", "--target-rotate=0|1",
+                     "--concurrent-sessions=N", "--concurrent-every=N"):
             self.assertIn(flag, help_text, flag)
         self.assertNotIn("--offline-select", help_text)
 
@@ -94,6 +101,23 @@ class StaticChecks(unittest.TestCase):
         self.assertEqual(run("--statement-timeout-ms=0").returncode, 1)
         self.assertEqual(run("--generator=bogus").returncode, 1)
         self.assertEqual(run("--skip-ivory-unsupported").returncode, 1)
+        for bad in (
+            "--result-check=bogus",
+            "--max-sql-bytes=-1",
+            "--max-relations=0",
+            "--max-from-items=0",
+            "--max-select-items=0",
+            "--max-srf-rows=0",
+            "--max-family-shape=-1",
+            "--weight-cap=0",
+            "--metadata-refresh-every=-1",
+            "--fixture-reset-every=-1",
+            "--concurrent-sessions=-1",
+            "--concurrent-sessions=33",
+            "--concurrent-every=0",
+            "--target-rotate=maybe",
+        ):
+            self.assertEqual(run(bad).returncode, 1, bad)
         self.assertEqual(run("--generator=ivorysql_oracle",
                              "--skip-ivory-unsupported").returncode, 1)
         self.assertEqual(run("--skip-file=missing-skip-list.txt").returncode, 1)

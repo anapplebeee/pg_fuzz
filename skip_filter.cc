@@ -358,6 +358,7 @@ void list::parse(std::istream &in, const std::string &source_name)
   std::string line;
   std::size_t line_no = 0;
   bool first_line = true;
+  std::vector<rule> parsed_rules;
 
   auto fail = [&](std::size_t ln, const std::string &msg) {
     std::string where = source_.empty()
@@ -471,6 +472,38 @@ void list::parse(std::istream &in, const std::string &source_name)
         continue;
     }
 
+    size_t colon = line.find(':');
+    if (colon != std::string::npos) {
+      rule_kind id_kind = rule_kind::any;
+      if (target_id_kind(lower_copy(line.substr(0, colon)), id_kind)) {
+        rule r;
+        r.kind = id_kind;
+        r.target_id = normalize_target_id(line);
+        std::string body = trim_copy(line.substr(colon + 1));
+        size_t open = body.find('(');
+        std::string head = open == std::string::npos
+                               ? body
+                               : body.substr(0, open);
+        if (head.find_first_of(" \t\r\n") != std::string::npos)
+          fail(line_no, "unexpected whitespace in target id");
+        std::string for_parse = body;
+        size_t hash = body.rfind('#');
+        if (hash != std::string::npos && hash + 1 < body.size()) {
+          bool digits = true;
+          for (size_t i = hash + 1; i < body.size(); ++i)
+            if (!std::isdigit(static_cast<unsigned char>(body[i]))) {
+              digits = false;
+              break;
+            }
+          if (digits)
+            for_parse = body.substr(0, hash);
+        }
+        parse_pattern(r, for_parse, line_no);
+        parsed_rules.push_back(std::move(r));
+        continue;
+      }
+    }
+
     size_t sep = 0;
     while (sep < line.size() &&
            !std::isspace(static_cast<unsigned char>(line[sep])))
@@ -495,36 +528,8 @@ void list::parse(std::istream &in, const std::string &source_name)
       if (ck == rule_kind::package &&
           split_segments(r.pattern).size() > 2)
         fail(line_no, "package rule accepts PACKAGE or SCHEMA.PACKAGE");
-      rules_.push_back(std::move(r));
+      parsed_rules.push_back(std::move(r));
       continue;
-    }
-
-    size_t colon = first.find(':');
-    if (colon != std::string::npos) {
-      rule_kind id_kind = rule_kind::any;
-      if (target_id_kind(first.substr(0, colon), id_kind)) {
-        if (!rest.empty())
-          fail(line_no, "unexpected text after target id");
-        rule r;
-        r.kind = id_kind;
-        r.target_id = normalize_target_id(first);
-        std::string body = first.substr(colon + 1);
-        std::string for_parse = body;
-        size_t hash = body.rfind('#');
-        if (hash != std::string::npos && hash + 1 < body.size()) {
-          bool digits = true;
-          for (size_t i = hash + 1; i < body.size(); ++i)
-            if (!std::isdigit(static_cast<unsigned char>(body[i]))) {
-              digits = false;
-              break;
-            }
-          if (digits)
-            for_parse = body.substr(0, hash);
-        }
-        parse_pattern(r, for_parse, line_no);
-        rules_.push_back(std::move(r));
-        continue;
-      }
     }
 
     if (!rest.empty())
@@ -533,8 +538,9 @@ void list::parse(std::istream &in, const std::string &source_name)
     rule r;
     r.kind = rule_kind::any;
     parse_pattern(r, line, line_no);
-    rules_.push_back(std::move(r));
+    parsed_rules.push_back(std::move(r));
   }
+  rules_.swap(parsed_rules);
 }
 
 void list::load_file(const std::string &path)

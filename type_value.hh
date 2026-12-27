@@ -34,6 +34,10 @@ enum class family {
   bytea,
   uuid,
   json,
+  bit_string,
+  inet,
+  macaddr,
+  xml,
   enumeration
 };
 

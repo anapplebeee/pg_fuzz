@@ -195,6 +195,8 @@ struct schema {
       " user table(s) in information schema." << std::endl;
   }
   void fill_scope(struct scope &s) {
+    s.tables.clear();
+    s.refs.clear();
     for (auto &t : tables)
       s.tables.push_back(&t);
     s.schema = this;

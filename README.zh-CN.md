@@ -138,6 +138,25 @@ python3 coverage_report.py --dialect ivorysql_oracle \
 
 嵌套子查询由 `query_depth` 控制：标量子查询、EXISTS/IN/ANY/SOME/ALL 子链接、FROM 派生表、LATERAL 与 CTE 递归到配置深度后回退到非子查询分支。
 
+## 最新真库验证
+
+2026-12-27 使用 `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261227 --skip-file=docs/skip-known-coredump.list` 在 IvorySQL 6.0 Oracle 兼容模式（PostgreSQL 19.0 协议版本，端口 55435）上按默认 `pre_test → test_doing → post_test` 生命周期完成 10 分钟随机测试：
+
+| 指标 | 结果 |
+| --- | --- |
+| 实际耗时 | 610.3 秒（`--max-seconds=600`） |
+| 生成 / 执行 / 去重 SQL | 15,094 / 15,094 / 14,049 |
+| `ok` | 11,731 |
+| `expected_error` / `timeout` / `environmental_error` | 2,103 / 50 / 0 |
+| `unexpected_error` / `result_mismatch` | 1,054 / 156（`summary.json` 的 `unexpected_errors=1,210` 含 mismatch） |
+| 返回值自校验 | 4,546 条已校验；156 条不一致 |
+| 唯一错误指纹 | 1,652（含预期数据异常） |
+| `pre_test` | 34 个夹具创建成功，0 失败 |
+| `post_test` | `cleanup_ok=true`、`schema_exists=false`、`residual_objects=0`；残留 `sqlsmith_pt_*` schema 为 0 |
+| 进程 / 服务端 | 退出码 0；运行窗口内无新增 core 文件、无后端崩溃日志 |
+
+非 `ok` 结果被有意保留为分类证据，并在证据目录记录可复现 SQL 与生成前 RNG 状态。主要意外记录包括：IvorySQL 尚未接受的 Oracle 语法 `42601` 错误（如 `GOTO`、`VARRAY`、`SYNONYM`、`MINUS`、`PIVOT`、`ALTER PACKAGE ... COMPILE BODY`、对象构造器成员调用）、PL/iSQL `EXECUTE IMMEDIATE` 行为差异，以及结果自校验不一致；`--skip-file` 仅跳过已知 coredump 路径。同期 PostgreSQL 16 的 60 秒测试（`--seed=31415`）生成 2,427 条语句：1,968 条 `ok`、454 条 `expected_error`、5 条 timeout、0 条 unexpected，`pre_test`/`post_test` 同样清理干净。
+
 ## CI 矩阵、测试与基线对比
 
 ```sh

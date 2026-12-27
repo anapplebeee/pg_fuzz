@@ -73,6 +73,21 @@ Oracle-only statement families, safety gates (=--safe-only=,
 (=--subquery-depth=), grammar/keyword coverage and the three-mode CI matrix
 ([[file:ci/run_live_matrix.sh][ci/run_live_matrix.sh]]).
 
+Latest live verification (2026-12-27):
+=sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261227
+--skip-file=docs/skip-known-coredump.list= ran against IvorySQL 6.0 Oracle mode
+for 610.3 s and generated/executed 15,094 statements (14,049 unique SQL):
+11,731 =ok=, 2,103 =expected_error=, 50 timeouts, 0 environmental errors,
+1,054 =unexpected_error= and 156 =result_mismatch= (4,546 result self-checks;
+1,652 unique error fingerprints including expected data errors).  =pre_test=
+created 34 fixtures with 0 failures; =post_test= reported
+=cleanup_ok=true=, =schema_exists=false= and =residual_objects=0= (0 leftover
+=sqlsmith_pt_*= schemas); exit code 0 with no new core files or backend crashes
+during the run window.  Non-=ok= records are retained as reproducible evidence
+with SQL and pre-generation RNG state; they expose unsupported Oracle syntax
+(42601), PL/iSQL =EXECUTE IMMEDIATE= gaps and self-check mismatches instead
+of being filtered out, while =--skip-file= excludes only known coredump paths.
+
 There is no offline/mock execution mode and no fixed SQL regression corpus.
 
 ** Usage

@@ -138,6 +138,25 @@ Primary coverage counts only records with `status=ok` (executed without unexpect
 
 Nested subqueries are controlled by `query_depth`: scalar subqueries, EXISTS/IN/ANY/SOME/ALL sublinks, FROM derived tables, LATERAL subqueries and CTE queries recurse up to the configured depth and fall back to non-subquery alternatives at the limit.
 
+## Latest live verification
+
+On 2026-12-27, `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261227 --skip-file=docs/skip-known-coredump.list` ran against IvorySQL 6.0 Oracle-compatible mode (PostgreSQL 19.0 protocol, port 55435) with the default `pre_test → test_doing → post_test` lifecycle:
+
+| Metric | Result |
+| --- | --- |
+| Wall-clock duration | 610.3 s (`--max-seconds=600`) |
+| Generated / executed / unique SQL | 15,094 / 15,094 / 14,049 |
+| `ok` | 11,731 |
+| `expected_error` / `timeout` / `environmental_error` | 2,103 / 50 / 0 |
+| `unexpected_error` / `result_mismatch` | 1,054 / 156 (`unexpected_errors` summary count 1,210 includes mismatches) |
+| Result self-checks | 4,546 checked; 156 mismatches |
+| Unique error fingerprints | 1,652 (including expected data errors) |
+| `pre_test` | 34 fixtures created, 0 failures |
+| `post_test` | `cleanup_ok=true`, `schema_exists=false`, `residual_objects=0`; 0 leftover `sqlsmith_pt_*` schemas |
+| Process / server | exit code 0; no new core files and no backend crash lines during the run window |
+
+The non-`ok` records are deliberately exposed rather than filtered: they preserve reproducible SQL and RNG state in the evidence directory. The dominant unexpected records are `42601` syntax errors from Oracle constructs not yet accepted by IvorySQL (for example `GOTO`, `VARRAY`, `SYNONYM`, `MINUS`, `PIVOT`, `ALTER PACKAGE ... COMPILE BODY`, object-constructor member calls), PL/iSQL `EXECUTE IMMEDIATE` handling gaps, and result self-check mismatches. `--skip-file` excludes only known coredump paths. A companion PostgreSQL 16 60-second run (`--seed=31415`) generated 2,427 statements: 1,968 `ok`, 454 `expected_error`, 5 timeouts and 0 unexpected errors, with the same clean `pre_test`/`post_test` outcome.
+
 ## CI matrix, tests and baseline comparison
 
 ```sh

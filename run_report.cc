@@ -191,8 +191,12 @@ error_class classify_error(const std::string &sqlstate,
 // known consequence of the fixture schema, not an engine bug.  Other 0A000
 // unsupported constructs remain unexpected.
   if (state == "0A000" &&
-      msg.find("cannot alter type of a column used by a view or rule") !=
-          std::string::npos)
+      (msg.find("cannot alter type of a column used by a view or rule") !=
+           std::string::npos ||
+       msg.find("cannot truncate a table referenced in a foreign key "
+                "constraint") != std::string::npos ||
+       msg.find("cannot be binned into intervals containing months or "
+                "years") != std::string::npos))
     return error_class::expected;
 
   if (state == "55000" &&
@@ -337,7 +341,11 @@ void reporter::query(const query_record &record)
     queries_out_ << "], \"check_kind\": "
                  << json_escape(record.check_kind)
                  << ", \"sweep\": " << (record.sweep ? "true" : "false")
-                 << ", \"sql\": " << json_escape(record.sql) << "}\n";
+                 << ", \"sql\": " << json_escape(record.sql);
+    if (!record.rng_state_before.empty())
+      queries_out_ << ", \"rng_state_before\": "
+                   << json_escape(record.rng_state_before);
+    queries_out_ << "}\n";
     queries_out_.flush();
   }
   if (!record.executed) {
@@ -397,6 +405,22 @@ void reporter::query(const query_record &record)
       g.example_family = record.family;
       g.example_sql = record.sql;
       g.example_elapsed_ms = record.elapsed_ms;
+      g.example_index = record.index;
+      if (!run_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(run_dir_ + "/repro", ec);
+        std::string suffix = std::to_string(record.index);
+        if (!record.sql.empty()) {
+          g.example_sql_file = run_dir_ + "/repro/error-" + suffix + ".sql";
+          write_text_file(g.example_sql_file, record.sql + "\n");
+        }
+        if (!record.rng_state_before.empty()) {
+          g.example_rng_state_file =
+              run_dir_ + "/repro/error-" + suffix + ".rngstate";
+          write_text_file(g.example_rng_state_file,
+                          record.rng_state_before + "\n");
+        }
+      }
     }
     ++g.count;
   }
@@ -503,8 +527,12 @@ std::string reporter::summary_json(const std::string &extra_members) const
         << ", \"classification\": " << json_escape(g.classification)
         << ", \"count\": " << g.count
         << ", \"example_family\": " << json_escape(g.example_family)
+        << ", \"example_index\": " << g.example_index
         << ", \"example_elapsed_ms\": " << std::fixed << std::setprecision(3)
         << g.example_elapsed_ms
+        << ", \"example_sql_file\": " << json_escape(g.example_sql_file)
+        << ", \"example_rng_state_file\": "
+        << json_escape(g.example_rng_state_file)
         << ", \"example_sql\": " << json_escape(g.example_sql) << "}"
         << (++ei == errors_.size() ? "\n" : ",\n");
   }
@@ -527,6 +555,11 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << json_escape(run_dir_.empty() ? "" : run_dir_ + "/summary.json")
       << ", \"manifest\": "
       << json_escape(run_dir_.empty() ? "" : run_dir_ + "/manifest.json")
+      << ", \"repro_dir\": "
+      << json_escape(run_dir_.empty() ? "" : run_dir_ + "/repro")
+      << ", \"rng_state_initial\": "
+      << json_escape(run_dir_.empty() || cfg_.initial_rng_state.empty()
+                         ? "" : run_dir_ + "/rng_state.initial")
       << "}";
   if (!extra_members.empty())
     out << ",\n" << extra_members;
@@ -557,12 +590,19 @@ std::string reporter::finish(const std::string &extra_members)
            << ", \"classification\": " << json_escape(g.classification)
            << ", \"message\": " << json_escape(g.normalized_message)
            << ", \"example_family\": " << json_escape(g.example_family)
+           << ", \"example_index\": " << g.example_index
+           << ", \"example_sql_file\": " << json_escape(g.example_sql_file)
+           << ", \"example_rng_state_file\": "
+           << json_escape(g.example_rng_state_file)
            << ", \"example_sql\": " << json_escape(g.example_sql) << "}"
            << (++i == errors_.size() ? "\n" : ",\n");
     }
     errs << "  ]\n}\n";
     write_text_file(run_dir_ + "/errors.jsonl", errs.str());
     write_text_file(run_dir_ + "/summary.json", summary);
+    if (!cfg_.initial_rng_state.empty())
+      write_text_file(run_dir_ + "/rng_state.initial",
+                      cfg_.initial_rng_state + "\n");
 
     std::ostringstream manifest;
     manifest << "{\n"
@@ -579,6 +619,10 @@ std::string reporter::finish(const std::string &extra_members)
              << ",\n"
              << opt("target_sanitized",
                     json_escape(sanitize_conninfo(cfg_.target_sanitized)))
+             << ",\n"
+             << opt("rng_state_initial_file",
+                    json_escape(cfg_.initial_rng_state.empty()
+                                    ? "" : run_dir_ + "/rng_state.initial"))
              << "\n}\n";
     write_text_file(run_dir_ + "/manifest.json", manifest.str());
   }

@@ -14,6 +14,7 @@
 
 struct sqltype;
 struct op;
+struct schema;
 
 enum class generator_kind { pg, ivorysql_oracle, oracle };
 
@@ -23,6 +24,12 @@ bool parse_generator_kind(const std::string &name, generator_kind &out);
 struct grammar_generator {
   virtual ~grammar_generator() { }
 
+  /// The catalog that owns this generator.  Set by schema construction so
+  /// cast policy can consult live pg_cast data without coupling every call
+  /// site to the schema.
+  const schema *bound_schema = nullptr;
+  void bind_schema(const schema *s) { bound_schema = s; }
+
   virtual generator_kind kind() const { return generator_kind::pg; }
   virtual bool include_base_families() const { return true; }
   virtual bool oracle_mode() const { return false; }
@@ -31,6 +38,10 @@ struct grammar_generator {
   virtual bool statement_allowed(bool oracle_ok) const { return true; }
 
   virtual bool allow_cast(sqltype *from, sqltype *to) const;
+  /// Catalog-backed cast policy with the dialect family fallback retained
+  /// only for backends that do not expose pg_cast.
+  bool cast_allowed_from_catalog(sqltype *from, sqltype *to,
+                                 bool oracle) const;
   virtual bool allow_coalesce(sqltype *type) const { (void)type; return true; }
   virtual bool allow_operator(const op &o) const { (void)o; return true; }
   virtual std::string render_column_name(const std::string &name) const {

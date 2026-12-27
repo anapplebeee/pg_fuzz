@@ -36,7 +36,7 @@ class StaticChecks(unittest.TestCase):
         proc = run("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         help_text = proc.stdout + proc.stderr
-        for flag in ("--pre-test", "--evidence-dir", "--report", "--verify",
+        for flag in ("--pre-test", "--pre-test-schema=NAME", "--evidence-dir", "--report", "--verify",
                      "--fail-on-unexpected", "--safe-only",
                      "--require-test-db", "--allow-database",
                      "--statement-timeout-ms", "--minimize", "--max-seconds",
@@ -86,6 +86,9 @@ class StaticChecks(unittest.TestCase):
     def test_invalid_combinations(self):
         self.assertEqual(run("--pre-test", "--dry-run").returncode, 1)
         self.assertEqual(run("--verify", "--dry-run").returncode, 1)
+        self.assertEqual(run("--pre-test-schema=public").returncode, 1)
+        self.assertEqual(run("--pre-test-schema=sqlsmith_pt_repro;drop").returncode, 1)
+        self.assertEqual(run("--pre-test=0", "--pre-test-schema=sqlsmith_pt_repro").returncode, 1)
         self.assertEqual(run("--minimize=missing.sql").returncode, 1)
         self.assertEqual(run("--max-queries=-1").returncode, 1)
         self.assertEqual(run("--statement-timeout-ms=0").returncode, 1)

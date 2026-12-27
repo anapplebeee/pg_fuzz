@@ -16,10 +16,22 @@
 #include <string>
 #include <vector>
 
+#include "type_value.hh"
+
 namespace live_pretest {
 
+struct catalog_type {
+  std::string ddl_name;     /// name observed in the catalog (diagnostic)
+  std::string base;         /// canonical base type (int4, numeric, varchar...)
+  type_value::spec spec;    /// value-domain metadata from pg_type/pg_enum
+};
+
+struct catalog_snapshot {
+  std::vector<catalog_type> types;
+};
+
 struct created_object {
-  std::string kind;     /// schema | function | procedure | package
+  std::string kind;     /// schema | table | view | sequence | index | fixture_dml | function | procedure | package | type | trigger ...
   std::string ident;    /// qualified identifier
   std::string ddl;      /// creation statement(s)
   std::string drop_sql; /// cleanup statement
@@ -43,8 +55,12 @@ struct result {
 /// Build the deterministic pre-test plan for a seed.  When test_schema is
 /// non-empty it overrides the default seed-derived schema name (used to add a
 /// PID suffix for concurrent runs) and object identifiers are rebuilt with it.
+/// The optional catalog snapshot supplies catalog-discovered scalar types for
+/// the generated TPC-C style and random CREATE/INSERT fixtures; without a
+/// snapshot a built-in portable scalar type set is used.
 plan build_plan(std::uint64_t seed, bool oracle_mode,
-                const std::string &test_schema = "");
+                const std::string &test_schema = "",
+                const catalog_snapshot *catalog = nullptr);
 
 /// Cleanup statements for a plan (drop schema cascade covers every object).
 std::vector<std::string> cleanup_sql(const plan &p);
@@ -62,11 +78,24 @@ std::string option_value(int argc, char *argv[]);
 result run(std::uint64_t seed, bool oracle_mode,
            const std::string &test_schema,
            const std::function<void(const std::string &stmt)> &execute,
-           const std::function<void(const std::string &nsp)> &refresh);
+           const std::function<void(const std::string &nsp)> &refresh,
+           const catalog_snapshot *catalog = nullptr);
 
-/// Drop every object recorded in a previous run.
+/// Drop every object recorded in a previous run.  Errors are swallowed.
 void cleanup(const result &r,
              const std::function<void(const std::string &stmt)> &execute);
+
+/// Same cleanup, reporting whether the DROP SCHEMA statement was accepted.
+/// Residual verification is intentionally left to the caller because it needs
+/// a scalar query interface.
+struct cleanup_report {
+  bool attempted = false;
+  bool drop_ok = true;
+  std::string error;
+};
+cleanup_report cleanup_checked(
+    const result &r,
+    const std::function<void(const std::string &stmt)> &execute);
 
 } // namespace live_pretest
 

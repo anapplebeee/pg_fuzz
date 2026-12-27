@@ -55,7 +55,12 @@ struct schema_pqxx : public schema {
   /// matching objects.
   void reload_test_schema(const std::string &nsp);
 private:
+  void load_type_value_metadata(pqxx::work &w);
+  void load_cast_catalog(pqxx::work &w);
+  void load_catalog_names(pqxx::work &w);
   void load_package_members(pqxx::work &w, const std::string &nsp);
+  void load_standalone_procedures(pqxx::work &w, const std::string &nsp);
+  void load_test_types(pqxx::work &w, const std::string &nsp);
   void load_builtin_catalog(pqxx::work &w);
   void load_test_tables(pqxx::work &w, const std::string &nsp);
   sqltype *resolve_type(const std::string &oracle_type);

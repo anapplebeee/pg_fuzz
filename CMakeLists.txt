@@ -17,6 +17,7 @@ target_sources(sqlsmith PRIVATE
         grammar_tree.cc grammar_tree.hh
         query_depth.hh grammar_ext.hh grammar_manifest.hh keyword_manifest.hh keyword_manifest.cc oracle_grammar.cc oracle_official_grammar.cc
         package_meta.cc package_meta.hh builtin_catalog.cc builtin_catalog.hh
+        type_value.cc type_value.hh
         skip_filter.cc skip_filter.hh
         live_pretest.cc live_pretest.hh
         run_report.cc run_report.hh live_verify.cc live_verify.hh
@@ -116,7 +117,7 @@ if (BUILD_TESTING)
     get_target_property(SQLSMITH_STD sqlsmith CXX_STANDARD)
     # Pure C++ tests: report classification/JSON/dedup, minimizer tokenizer and
     # pre_test plan/package parser; no pqxx or libpqxx linkage needed.
-    add_executable(test_live_pretest test_live_pretest.cc package_meta.cc live_pretest.cc builtin_catalog.cc skip_filter.cc)
+    add_executable(test_live_pretest test_live_pretest.cc package_meta.cc live_pretest.cc type_value.cc builtin_catalog.cc skip_filter.cc)
     set_target_properties(test_live_pretest PROPERTIES CXX_STANDARD ${SQLSMITH_STD})
     add_test(NAME live_pretest_unit COMMAND test_live_pretest)
     add_executable(test_report_logic test_report_logic.cc run_report.cc sql_minimizer.cc)

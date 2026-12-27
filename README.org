@@ -52,15 +52,24 @@ In order to build on Mac OSX, assuming you use Homebrew, run the following
 
 ** Native PostgreSQL / IvorySQL testing lifecycle
 
-The C++ fork runs a real-database lifecycle =pre_test -> doing_test ->
+The C++ fork runs a real-database lifecycle =pre_test -> test_doing ->
 post_test= against PostgreSQL 16 and IvorySQL 6.0 (PG and Oracle compatibility
-modes).  =--pre-test= creates seeded fixtures in an isolated schema and reloads
-new tables/routines/packages into the generator catalog; =--post-test= cleanup
-drops the schema with =CASCADE=.  See [[file:README.md][README.md]] and
-[[file:README.zh-CN.md][README.zh-CN.md]] for the online architecture,
-evidence/report format, error classification/dedup, SQL minimization,
-independent live verification, Oracle-only statement families, safety gates
-(=--safe-only=, =--require-test-db=, =--allow-database=), nested subquery depth
+modes).  =pre_test= is enabled by default for live PostgreSQL/IvorySQL targets:
+it creates seeded contract objects, TPC-C style tables and catalog-driven
+random CREATE/INSERT tables in an isolated schema, emits =pre_test_fixture.sql=
+and reloads new tables/routines/types/packages into the generator catalog.
+=post_test= drops the schema with =CASCADE=, runs a residual probe, writes a
+cleanup ledger, and the reporter keeps RNG state plus =repro/error-*.sql= /
+=.rngstate= context for unexpected errors, timeouts and result mismatches; pass
+the original =pre_test.schema= via =--pre-test-schema=NAME= during replay to
+recreate the same fixture schema name, or use =--pre-test=0= to disable
+fixtures.  See [[file:README.md][README.md]],
+[[file:README.zh-CN.md][README.zh-CN.md]] and the detailed lifecycle design
+[[file:docs/lifecycle-design.md][docs/lifecycle-design.md]] for the online
+architecture, type value domains, evidence/report format, error
+classification/dedup, SQL minimization, independent live verification,
+Oracle-only statement families, safety gates (=--safe-only=,
+=--require-test-db=, =--allow-database=), nested subquery depth
 (=--subquery-depth=), grammar/keyword coverage and the three-mode CI matrix
 ([[file:ci/run_live_matrix.sh][ci/run_live_matrix.sh]]).
 
@@ -102,7 +111,8 @@ The following options are currently supported:
 | =--max-seconds=long= | terminate after this wall-clock budget                   |
 | =--grammar-coverage= | print registered families/features/keywords JSON         |
 | =--subquery-depth=N= | maximum nested subquery depth (default 3, 1..64)        |
-| =--pre-test=         | create seeded fixtures in an isolated schema             |
+| =--pre-test[=0\|1][=] | create seeded fixtures (default on for live PG/IvorySQL) |
+| =--pre-test-schema=NAME= | pin pre_test schema name for deterministic replay |
 | =--evidence-dir=DIR= | write manifest/queries/errors/summary evidence           |
 | =--report=PATH=      | write machine-readable JSON run report                   |
 | =--verify=           | run independent live result-verification cases           |

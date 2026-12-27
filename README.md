@@ -11,7 +11,7 @@
 | `sqlsmith` (native C++) | Dialect-aware random SQL generator, live lifecycle (`pre_test → doing_test → post_test`), result verification, report/evidence writer and SQL minimizer. |
 | `grammar_ext.*`, `oracle_grammar.cc`, `oracle_official_grammar.cc` | Unified statement-family registry and metadata, IvorySQL-specific and shared Oracle families, and Oracle-official-only syntax families. |
 | `dialect.*`, `ivory_oracle.*`, `oracle_official.*` | Three explicit generator ids: `pg` (`pg_generator`), `ivorysql_oracle` (`ivory_oracle_generator` inheriting `pg_generator`), `oracle` (`oracle_official_generator`, official-syntax families only, no base PG families). |
-| `live_pretest.*`, `package_meta.*`, `postgres.*` | Seeded `pre_test` fixtures in an isolated schema, package source (`pg_package.pkgsrc`) member parsing, and reloading of new tables/routines/packages into the generator catalog. |
+| `live_pretest.*`, `type_value.*`, `package_meta.*`, `postgres.*` | Seeded `pre_test` fixtures in an isolated schema (contract objects, TPC-C style tables and catalog-driven random CREATE/INSERT tables), type-domain literal generation, package source (`pg_package.pkgsrc`) member parsing, and lazy reloading of new tables/routines/types/packages into the generator catalog. |
 | `live_verify.*` | Independent libpq connection checking generated-family semantics against values computed in C++. |
 | `run_report.*`, `sql_minimizer.*` | JSON reports/evidence, error classification/fingerprint deduplication, connection-string redaction, delta-debugging SQL minimization. |
 | `query_depth.*`, `keyword_manifest.*` | Bounded N-layer subquery nesting and embedded keyword catalogues for the three dialects. |
@@ -28,8 +28,10 @@ Core options:
 
 - `--max-queries=N`, `--max-seconds=N`: bounded live or dry-run loop (`--max-queries=0` runs only `pre_test`/`--verify` and cleanup). `--dry-run` prints SQL and records `skipped` evidence without connecting to execute.
 - `--seed=N`: deterministic PRNG seed (also determines `pre_test` fixtures).
-- `--pre-test[=0|1]`: run the seeded fixture lifecycle before the main loop. Fixtures are created in schema `sqlsmith_pt_<hex32(seed)>_<pid>` and dropped with `DROP SCHEMA ... CASCADE` after the loop.
-- `--evidence-dir=DIR` / `--report=PATH`: write a unique `run-YYYYMMDD-HHMMSS-PID/` directory (`manifest.json`, `queries.jsonl`, `errors.jsonl`, `summary.json`) and/or a single JSON report (`sqlsmith-run-report-v1`).
+- `--pre-test[=0|1|false|off]`: `pre_test` is enabled by default for live PostgreSQL/IvorySQL targets (disabled for `--dry-run` and embedded backends). Fixtures are created in schema `sqlsmith_pt_<hex32(seed)>_<pid>` and dropped with `DROP SCHEMA ... CASCADE` after the loop; pass `--pre-test=0` to disable.
+- `--pre-test-schema=NAME`: pin the `pre_test` schema name (must be a safe identifier starting with `sqlsmith_pt_`, requires enabled `pre_test`); use the failed run's `pre_test.schema` value during replay so the recreated fixtures have the same qualified names.
+- `--rng-state=STATE|@FILE`: restore the serialized `smith::rng` state to reproduce a recorded run/error.
+- `--evidence-dir=DIR` / `--report=PATH`: write a unique `run-YYYYMMDD-HHMMSS-PID/` directory (`manifest.json`, `queries.jsonl`, `errors.jsonl`, `summary.json`, RNG/pre_test/repro/cleanup evidence) and/or a single JSON report (`sqlsmith-run-report-v1`).
 - `--verify`: run independent live result-checking cases (arithmetic, three-valued logic, NULL propagation, N-layer scalar/derived-table subqueries, DML/transaction rollback, expected SQLSTATEs, `pre_test` functions/procedures, Oracle package calls and Oracle return-value assertions). Exits 1 on mismatch.
 - `--fail-on-unexpected`: exit non-zero when the run records unexpected errors or failed verification cases.
 - `--safe-only`: exclude administrative/DCL/bulk/maintenance families identified by family metadata.
@@ -43,21 +45,23 @@ Core options:
 
 ### Lifecycle and fixture scenarios
 
-`--pre-test` uses the same libpq target and the normal `pre_test → doing_test → post_test` phases:
+Live PostgreSQL/IvorySQL runs follow the `pre_test → test_doing → post_test` lifecycle. The full design (data flow, isolation, type domains, cleanup and reproduction) is documented in [`docs/lifecycle-design.md`](docs/lifecycle-design.md).
 
-1. **pre_test**: a deterministic plan selected from `--seed` creates an isolated schema with fixture rows and scenario objects. PostgreSQL/IvorySQL PG plans create table(s) with primary key/check/unique constraints, view, sequence, index, function, procedure, trigger function/trigger. Oracle plans use Oracle types (`number`, `varchar2`), table constraints, view, sequence, index, standalone function/procedure, package spec+body (a subset of `f_int`, `f_txt`, `f_num` plus `p_noarg`, `p_int(i integer)`, `p_txt(i varchar2)`), and an object type/type body. Each fixture is executed independently; failures are reported in `pre_test.failures`.
-2. **catalog refresh**: newly created tables, routines, package members and indexes are reloaded into the SQLsmith `schema` and indexes are rebuilt.
-3. **doing_test**: generated statements execute through a single libpq DUT. Transactional statements roll back at statement end; families that require autocommit (`VACUUM`, cluster-wide DDL, `CREATE/DROP DATABASE` pairs, etc.) are tagged in family metadata. A failed statement gets a best-effort `ROLLBACK`. `COPY ... TO STDOUT` consumes the COPY stream. Every statement records status, SQLSTATE, message, row count and elapsed time.
-4. **post_test**: the isolated schema is dropped with `DROP SCHEMA ... CASCADE`; cleanup outcome is recorded in `post_test`.
+1. **pre_test** (default on): a deterministic plan selected from `--seed` creates an isolated schema. It contains stable contract objects (table/view/sequence/index/function/procedure; PG trigger function/trigger; Oracle package spec+body, object type/type body), 9 TPC-C style relational tables with constraints and seed rows (`warehouse`, `district`, `customer`, `item`, `stock`, `orders`, `new_order`, `order_line`, `history`), and 2–3 catalog-driven random tables (`pt<hex>_rtN`) whose column types/typmods come from live catalog metadata and whose 5–8 rows are generated from type value domains (normal/boundary) and inserted with CREATE/INSERT only. Oracle `''`-as-NULL semantics are handled for NOT NULL text columns. Each fixture is executed independently; failures are reported in `pre_test.failures`, and successful runs emit `pre_test_fixture.sql` / `pre_test_objects.json` into the evidence directory.
+2. **catalog refresh**: `reload_test_schema` reloads new tables, columns/constraints, routines, standalone procedures, package members, types and indexes into the SQLsmith `schema`, rebuilds indexes, and binds the isolated schema as `active_test_schema`; generated DDL families route disposable objects into it and the DUT session sets `search_path` accordingly.
+3. **test_doing**: generated statements execute through a single libpq DUT. Values are generated per type domain (`type_value`: normal/boundary/failure, typmod-aware numeric/varchar, full-range float sampling, calendar-valid dates, enum labels, etc.); expressions use catalog-loaded types/operators/functions and `pg_cast` rules. Transactional statements roll back at statement end; families that require autocommit (`VACUUM`, cluster-wide DDL, `CREATE/DROP DATABASE` pairs, etc.) are tagged in family metadata. A failed statement gets a best-effort `ROLLBACK`. Every statement records status, SQLSTATE, message, row count, elapsed time and (for unexpected/mismatch/timeout) the RNG state before generation.
+4. **post_test**: the isolated schema is dropped with `DROP SCHEMA ... CASCADE`, a residual probe checks schema/relations/routines, and the outcome (`cleanup_ok`, `schema_exists`, `residual_objects`, ledger path) is recorded in `summary.json` + `post_test_cleanup.json`. Cleanup also runs on pre_test failure paths and via an exception guard.
 
 ### Error classification, dedup and evidence
 
 Each executed statement is classified as `ok`, `expected_error` (class `22` data exceptions, `23` integrity constraints, `54` program limit), `timeout` (`57014`), `environmental_error` (`42501` permission, class `08` connection, `53`/`58` resources), or `unexpected_error`. Unexpected errors are deduplicated by a normalized fingerprint (SQLSTATE + message with literal values/numbers normalized). Evidence files:
 
-- `manifest.json`: sanitized target/options/dialect/version/seed;
-- `queries.jsonl`: streamed one record per generated statement (SQL, family, executed flag, status, rows, elapsed_ms, SQLSTATE, message, `result_checked`, `result_digest`, `result_preview`);
-- `errors.jsonl`: unique error fingerprints with counts and first SQL/context;
-- `summary.json`: counts, family matrix (including `result_checked`/`result_mismatches`), verification cases, `pre_test`/`post_test` status and exit code.
+- `manifest.json`: sanitized target/dialect/version/seed and initial RNG state file path;
+- `queries.jsonl`: streamed one record per generated statement (SQL, family, executed flag, status, rows, elapsed_ms, SQLSTATE, message, `result_checked`, `result_digest`, `result_preview`, and `rng_state_before` for unexpected/mismatch/timeout records);
+- `errors.jsonl`: unique error fingerprints with counts and first SQL/context including `example_sql_file`, `example_rng_state_file` and `example_index`;
+- `summary.json`: counts, family matrix (including `result_checked`/`result_mismatches`), verification cases, `pre_test`/`post_test` status, repro/evidence paths and exit code;
+- `rng_state.initial` and `repro/error-<index>.sql` / `.rngstate`: replay inputs for recorded failures and their generating RNG state;
+- `pre_test_fixture.sql`, `pre_test_objects.json`, `post_test_cleanup.json`: fixture and cleanup evidence.
 
 Statements from value-checked families set `result_checked=true`; the runner requires a single-row scalar result `1`, otherwise the statement is recorded as `result_mismatch` and `result_mismatches` is incremented.
 
@@ -148,12 +152,12 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting and minimizer tokenization/delta debugging. `test_live_pretest.cc` covers package parsing, type normalization, deterministic fixture plans, schema override and CLI detection. `test_keyword_manifest.py`, `test_query_depth.py`, `test_native_grammar.py`, `test_oracle_diff.py` and `test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics.
+`test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting, RNG/repro evidence and minimizer tokenization/delta debugging. `test_live_pretest.cc` covers package parsing, type normalization/value domains, deterministic fixture plans including TPC-C/random tables, schema override and CLI detection. `test_keyword_manifest.py`, `test_query_depth.py`, `test_native_grammar.py`, `test_oracle_diff.py` and `test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics.
 
 ## Project layout and license
 
 - [`dialect.hh`](dialect.hh), [`dialect.cc`](dialect.cc), [`ivory_oracle.hh`](ivory_oracle.hh), [`ivory_oracle.cc`](ivory_oracle.cc), [`oracle_official.hh`](oracle_official.hh), [`oracle_official.cc`](oracle_official.cc): dialect generator hierarchy and generator selection; `ivory_oracle_generator` and `oracle_official_generator` are implemented independently.
 - [`grammar_ext.cc`](grammar_ext.cc), [`oracle_grammar.cc`](oracle_grammar.cc), [`oracle_official_grammar.cc`](oracle_official_grammar.cc): statement-family implementations, shared Oracle families and Oracle-official-only families.
-- [`live_pretest.*`](live_pretest.cc), [`live_verify.*`](live_verify.cc), [`run_report.*`](run_report.cc), [`sql_minimizer.*`](sql_minimizer.cc), [`package_meta.*`](package_meta.cc), [`query_depth.*`](query_depth.cc), [`keyword_manifest.*`](keyword_manifest.cc), [`coverage_report.py`](coverage_report.py), [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
+- [`live_pretest.*`](live_pretest.cc), [`type_value.*`](type_value.cc), [`live_verify.*`](live_verify.cc), [`run_report.*`](run_report.cc), [`sql_minimizer.*`](sql_minimizer.cc), [`package_meta.*`](package_meta.cc), [`query_depth.*`](query_depth.cc), [`keyword_manifest.*`](keyword_manifest.cc), [`coverage_report.py`](coverage_report.py), [`docs/lifecycle-design.md`](docs/lifecycle-design.md), [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live three-mode matrix and baseline regression comparison.
 - [`README.org`](README.org) retains upstream SQLsmith build instructions, authors and cautions. SQLsmith was created by Andreas Seltenreich; this repository retains the [GPLv3 license](COPYING).

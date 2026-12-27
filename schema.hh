@@ -9,11 +9,14 @@
 #include <pqxx/pqxx>
 #include <numeric>
 #include <memory>
+#include <set>
+#include <utility>
 
 #include "relmodel.hh"
 #include "random.hh"
 #include "dialect.hh"
 #include "builtin_catalog.hh"
+#include "type_value.hh"
 
 /// Package procedure discovered in Oracle mode: a callable member with no
 /// scalar result.  Kept separate from scalar routines because CALL syntax
@@ -45,12 +48,40 @@ struct schema {
   std::vector<op> operators;
   std::vector<routine> routines;
   std::vector<package_proc> package_procedures;
+  /// Standalone procedures (pg_proc.prokind='p'), including pre_test fixtures.
+  /// package is empty for these entries.
+  std::vector<package_proc> standalone_procedures;
   std::vector<routine> aggregates;
   // Window functions (pg_proc.prokind = 'w') and set-returning functions
   // usable as FROM items. Kept separate from scalar routines because their
   // call syntax is different.
   std::vector<routine> window_functions;
   std::vector<routine> set_routines;
+
+  /// Value-domain metadata keyed by canonical base type name (and raw name for
+  /// aliases). Populated from pg_type/pg_enum/domain bases and used to sample
+  /// type-correct random literals instead of hard-coded narrow ranges.
+  std::map<std::string, type_value::spec> type_specs;
+
+  /// Explicit cast pairs loaded from pg_cast.  When cast_catalog_loaded is
+  /// true the dialect allows exactly the catalog's explicit casts instead of
+  /// guessing families in C++.
+  std::set<std::pair<sqltype *, sqltype *> > catalog_casts;
+  bool cast_catalog_loaded = false;
+
+  /// Existing object names loaded from the target catalog (pg_namespace,
+  /// pg_database, pg_tablespace, pg_roles).  DDL/DCL generators reference
+  /// these instead of hard-coding names such as "postgres" or "public".
+  std::vector<std::string> catalog_schemas;
+  std::vector<std::string> catalog_databases;
+  std::vector<std::string> catalog_tablespaces;
+  std::vector<std::string> catalog_roles;
+
+  /// Isolated schema created by pre_test for this run.  DDL families that
+  /// create disposable objects target this schema so post_test's DROP SCHEMA
+  /// CASCADE removes every leftover, while their references still come from
+  /// the live catalog when no isolated schema is active.
+  std::string active_test_schema;
 
   /// Live built-in catalog inventory (functions, aggregates, window/set
   /// functions, built-in package members and standalone procedures).
@@ -130,6 +161,33 @@ struct schema {
   const char *true_literal = "true";
   const char *false_literal = "false";
   
+  const type_value::spec *find_type_spec(sqltype *type) const {
+    if (!type)
+      return 0;
+    const std::string base = base_type_name(type->name);
+    auto it = type_specs.find(base);
+    if (it != type_specs.end())
+      return &it->second;
+    const std::string canon = type_value::canonical_name(base);
+    it = type_specs.find(canon);
+    if (it != type_specs.end())
+      return &it->second;
+    return 0;
+  }
+
+  /// True when pg_cast explicitly allows from -> to.  Types with the same
+  /// canonical base name (domains/aliases) are always cast-compatible.
+  bool catalog_cast_allowed(sqltype *from, sqltype *to) const {
+    if (!from || !to)
+      return false;
+    if (from == to)
+      return true;
+    if (catalog_casts.count(std::make_pair(from, to)))
+      return true;
+    return type_value::canonical_name(from->name) ==
+           type_value::canonical_name(to->name);
+  }
+
   virtual std::string quote_name(const std::string &id) = 0;
   
   void summary() {
@@ -140,6 +198,8 @@ struct schema {
     for (auto &t : tables)
       s.tables.push_back(&t);
     s.schema = this;
+    if (generator)
+      generator->bind_schema(this);
   }
   virtual void register_operator(op& o) {
     operators.push_back(o);

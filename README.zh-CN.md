@@ -11,7 +11,7 @@
 | `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
 | `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族，以及 Oracle 官方语法专属家族。 |
 | `dialect.*`、`ivory_oracle.*`、`oracle_official.*` | 三个显式生成器：`pg`（`pg_generator`）、`ivorysql_oracle`（`ivory_oracle_generator` 继承 `pg_generator`）、`oracle`（`oracle_official_generator`，仅官方语法家族，不含 PG 基础家族）。 |
-| `live_pretest.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 预创建场景、`pg_package.pkgsrc` 成员解析、将新表/例程/package 重新加载进生成器目录并重建索引。 |
+| `live_pretest.*`、`type_value.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 夹具（契约对象、TPC-C 风格表、目录驱动的随机 CREATE/INSERT 表）、按类型值域生成随机字面量、`pg_package.pkgsrc` 成员解析，以及将新表/类型/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
 | `query_depth.*`、`keyword_manifest.*` | N 层子查询深度控制；三方言内嵌关键字清单。 |
@@ -28,8 +28,10 @@
 
 - `--max-queries=N`、`--max-seconds=N`：限制执行/生成数量或墙钟时间（`--max-queries=0` 只运行 `pre_test`/`--verify` 与清理）。`--dry-run` 只打印 SQL 并记录 `skipped` 证据，不真正执行。
 - `--seed=N`：确定性随机种子，同时决定 `pre_test` 场景对象。
-- `--pre-test[=0|1]`：主循环前执行预创建场景，隔离 schema 名为 `sqlsmith_pt_<hex32(seed)>_<pid>`，循环结束后 `DROP SCHEMA ... CASCADE` 清理。
-- `--evidence-dir=DIR` / `--report=PATH`：生成唯一 `run-YYYYMMDD-HHMMSS-PID/` 证据目录（`manifest.json`、`queries.jsonl`、`errors.jsonl`、`summary.json`）和/或单文件 JSON 报告（`sqlsmith-run-report-v1`）。
+- `--pre-test[=0|1|false|off]`：真实 PostgreSQL/IvorySQL 目标默认启用 `pre_test`（`--dry-run` 与嵌入式后端除外）；隔离 schema 名为 `sqlsmith_pt_<hex32(seed)>_<pid>`，循环结束后 `DROP SCHEMA ... CASCADE` 清理；传 `--pre-test=0` 可关闭。
+- `--pre-test-schema=NAME`：固定 `pre_test` 的 schema 名（必须是 `sqlsmith_pt_` 开头的安全标识符，且 `pre_test` 已启用）；复现失败时传入原运行的 `pre_test.schema`，使重建夹具的限定名保持一致。
+- `--rng-state=STATE|@FILE`：恢复序列化的 `smith::rng` 状态，用于复现记录中的运行或错误。
+- `--evidence-dir=DIR` / `--report=PATH`：生成唯一 `run-YYYYMMDD-HHMMSS-PID/` 证据目录（`manifest.json`、`queries.jsonl`、`errors.jsonl`、`summary.json`、RNG/pre_test/repro/清理台账）和/或单文件 JSON 报告（`sqlsmith-run-report-v1`）。
 - `--verify`：运行独立真库结果核验（算术、三值逻辑、NULL 传播、N 层标量/派生表子查询、DML/事务回滚、预期 SQLSTATE、`pre_test` 创建的 PG 例程、Oracle package 调用与 Oracle 返回值断言等），失败退出 1。
 - `--fail-on-unexpected`：存在 unexpected 错误或核验失败时非零退出。
 - `--safe-only`：按家族元数据排除管理/DCL/批量/维护等高风险家族。
@@ -43,19 +45,23 @@
 
 ### 生命周期与场景
 
-1. **pre_test**：按 `--seed` 生成确定性夹具计划并在隔离 schema 中执行。PostgreSQL/IvorySQL PG 创建带主键/CHECK/唯一约束的表、视图、序列、索引、函数、过程、触发器函数和触发器；Oracle 模式使用 `number`/`varchar2`、表约束、视图、序列、索引、独立函数/过程、package 规范+包体（`f_int`、`f_txt`、`f_num` 的子集，以及 `p_noarg`、`p_int(i integer)`、`p_txt(i varchar2)`）以及对象类型/类型体。每个夹具独立执行，失败记录在 `pre_test.failures`。
-2. **目录刷新**：新表、例程、package 成员和索引加载回 `schema` 并重建全部索引。
-3. **doing_test**：生成语句由单个 libpq DUT 执行；事务型语句执行后回滚，需要 autocommit 的家族（`VACUUM`、集群级 DDL、`CREATE/DROP DATABASE` 对等）按家族元数据执行；失败后 best-effort `ROLLBACK`；`COPY ... TO STDOUT` 消费 COPY 流；每条语句记录状态、SQLSTATE、消息、行数和耗时。
-4. **post_test**：`DROP SCHEMA ... CASCADE` 清理隔离 schema，结果写入 `post_test`。
+真实 PostgreSQL/IvorySQL 运行遵循 `pre_test → test_doing → post_test` 三段式生命周期，完整的数据流、隔离、类型值域、清理与复现设计见 [`docs/lifecycle-design.md`](docs/lifecycle-design.md)。
+
+1. **pre_test**（默认启用）：按 `--seed` 生成确定性夹具计划并在隔离 schema 中执行。计划包含三类对象：① 稳定契约对象——表/视图/序列/索引/函数/过程（PG 另有触发器函数与触发器；Oracle 模式含 package 规范+包体、对象类型/类型体）；② 9 张 TPC-C 风格关系表及约束/种子行（`warehouse`、`district`、`customer`、`item`、`stock`、`orders`、`new_order`、`order_line`、`history`）；③ 2–3 张目录驱动的随机表 `pt<hex>_rtN`——列类型/typmod 来自实时 catalog 元数据，每张表执行 5–8 行随机 INSERT（normal/boundary 值，可空列含 NULL），只包含 CREATE/INSERT。Oracle 模式已处理 `''` 等价于 NULL 的语义，NOT NULL 文本列不会写入空串。每个夹具独立执行，失败记录在 `pre_test.failures`；成功时写出 `pre_test_fixture.sql` 与 `pre_test_objects.json`。
+2. **目录刷新**：`reload_test_schema` 把新表/列与约束/独立函数与过程/package 成员/类型/索引加载回生成器 `schema` 并重建索引，同时绑定 `active_test_schema`；生成器的临时 DDL 家族会优先写入该隔离 schema，DUT 会话也会设置对应 `search_path`。
+3. **test_doing**：生成语句由单个 libpq DUT 执行。参数由 `type_value` 按类型值域随机生成（normal/boundary/failure，支持 typmod 的 numeric/varchar、全范围浮点采样、合法日历日期、枚举标签等）；表达式/类型/运算符/cast 来自真实系统表目录与 `pg_cast` 规则。事务型语句执行后回滚，需要 autocommit 的家族按元数据执行；每条语句记录状态、SQLSTATE、消息、行数、耗时，并在意外错误/结果不一致/超时时记录生成前 RNG 状态。
+4. **post_test**：执行 `DROP SCHEMA ... CASCADE`，随后用残留探针检查 schema、关系对象与函数/过程是否清空，并把 `cleanup_ok`、`schema_exists`、`residual_objects`、台账路径写入 `summary.json` 的 `post_test` 与 `post_test_cleanup.json`；`pre_test` 失败路径和异常展开路径也会触发清理。
 
 ### 错误分类、去重与证据
 
 语句归类为 `ok`、`expected_error`（22 数据异常、23 完整性约束、54 程序限制）、`timeout`（57014）、`environmental_error`（42501 权限、08 连接、53/58 资源）或 `unexpected_error`。unexpected 错误按归一化指纹（SQLSTATE + 去除字面量/数字后的消息）去重。证据文件：
 
-- `manifest.json`：脱敏后的目标连接串、选项、方言、版本与种子；
-- `queries.jsonl`：流式逐条记录 SQL、family、是否执行、状态、行数、耗时、SQLSTATE、消息，以及 `result_checked`、`result_digest`、`result_preview`；
-- `errors.jsonl`：唯一错误指纹、计数及首条 SQL/上下文；
-- `summary.json`：计数、family 矩阵（含 `result_checked`/`result_mismatches`）、核验用例、`pre_test`/`post_test` 状态与退出码。
+- `manifest.json`：脱敏后的目标连接串、选项、方言、版本、种子与初始 RNG 文件路径；
+- `queries.jsonl`：流式逐条记录 SQL、family、是否执行、状态、行数、耗时、SQLSTATE、消息、`result_checked`、`result_digest`、`result_preview`，以及意外错误/结果不一致/超时记录的 `rng_state_before`；
+- `errors.jsonl`：唯一错误指纹、计数及首条 SQL/上下文（含 `example_sql_file`、`example_rng_state_file`、`example_index`）；
+- `summary.json`：计数、family 矩阵（含 `result_checked`/`result_mismatches`）、核验用例、`pre_test`/`post_test` 状态、证据与复现路径及退出码；
+- `rng_state.initial` 与 `repro/error-<index>.sql` / `.rngstate`：失败语句及其生成前 RNG 状态，用于复现；
+- `pre_test_fixture.sql`、`pre_test_objects.json`、`post_test_cleanup.json`：夹具与清理台账证据。
 
 带返回值校验的家族会将 `result_checked` 置为 true；执行器要求结果恰好为单行标量且值为 `1`，否则将语句记为 `result_mismatch` 并累加 `result_mismatches`。
 
@@ -146,12 +152,12 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告及最小化词法与 delta-debugging；`test_live_pretest.cc` 覆盖 package 源解析、类型规范化、确定性夹具计划、schema 覆盖与 CLI 识别；`test_keyword_manifest.py`、`test_query_depth.py`、`test_native_grammar.py`、`test_oracle_diff.py` 与 `test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
+`test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、RNG/复现文件以及最小化词法与 delta-debugging；`test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`test_keyword_manifest.py`、`test_query_depth.py`、`test_native_grammar.py`、`test_oracle_diff.py` 与 `test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
 
 ## 目录结构与许可
 
 - [`dialect.hh`](dialect.hh)、[`dialect.cc`](dialect.cc)、[`ivory_oracle.hh`](ivory_oracle.hh)、[`ivory_oracle.cc`](ivory_oracle.cc)、[`oracle_official.hh`](oracle_official.hh)、[`oracle_official.cc`](oracle_official.cc)：方言生成器继承层次与生成器选择；`ivory_oracle_generator` 与 `oracle_official_generator` 分别独立实现。
 - [`grammar_ext.cc`](grammar_ext.cc)、[`oracle_grammar.cc`](oracle_grammar.cc)、[`oracle_official_grammar.cc`](oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。
-- [`live_pretest.*`](live_pretest.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)、[`coverage_report.py`](coverage_report.py)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
+- [`live_pretest.*`](live_pretest.cc)、[`type_value.*`](type_value.cc)、[`live_verify.*`](live_verify.cc)、[`run_report.*`](run_report.cc)、[`sql_minimizer.*`](sql_minimizer.cc)、[`package_meta.*`](package_meta.cc)、[`query_depth.*`](query_depth.cc)、[`keyword_manifest.*`](keyword_manifest.cc)、[`coverage_report.py`](coverage_report.py)、[`docs/lifecycle-design.md`](docs/lifecycle-design.md)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。

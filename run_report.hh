@@ -53,6 +53,10 @@ struct query_record {
   std::string check_kind;
   /// True when this query came from the target-directed built-in sweep.
   bool sweep = false;
+  /// Serialized smith::rng state immediately before generating this statement.
+  /// Populated only for unexpected errors/timeouts/result mismatches so
+  /// queries.jsonl does not grow by an RNG dump for every successful query.
+  std::string rng_state_before;
 };
 
 struct error_group {
@@ -63,7 +67,10 @@ struct error_group {
   long count = 0;
   std::string example_family;
   std::string example_sql;
+  long example_index = 0;
   double example_elapsed_ms = 0;
+  std::string example_sql_file;
+  std::string example_rng_state_file;
 };
 
 struct family_count {
@@ -97,6 +104,8 @@ struct run_config {
   bool fail_on_unexpected = false;
   std::string evidence_root;
   std::string report_path;
+  /// Serialized initial smith::rng state for source-level replay.
+  std::string initial_rng_state;
 };
 
 /// Remove password=... from a libpq connection string before recording it.

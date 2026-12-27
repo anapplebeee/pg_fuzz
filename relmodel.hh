@@ -41,6 +41,9 @@ struct column {
   bool not_null = false;
   bool has_default = false;
   bool is_foreign_key = false;
+  /// Column declaration returned by format_type(atttypid, atttypmod), e.g.
+  /// varchar(20) or numeric(10,2).  Used to constrain generated literals.
+  string type_decl;
   column(string name) : name(name) { }
   column(string name, sqltype *t) : name(name), type(t) {
     assert(t);

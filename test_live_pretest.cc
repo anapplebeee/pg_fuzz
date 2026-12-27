@@ -6,9 +6,12 @@
 #include "live_pretest.hh"
 #include "package_meta.hh"
 #include "skip_filter.hh"
+#include "type_value.hh"
 
 #include <algorithm>
+#include <cstdio>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -206,6 +209,124 @@ try {
   }
   require(fn && proc && trigger && trigger_fn,
           "PG plan creates function/procedure/trigger scenarios");
+
+  // --- type value domains and fixtures ------------------------------------
+  require(type_value::canonical_name("character varying(20)") == "varchar",
+          "varchar typmod canonicalization");
+  require(type_value::canonical_name("number(10,2)") == "numeric",
+          "Oracle number canonicalization");
+  require(type_value::canonical_name("timestamp(3) with time zone") ==
+              "timestamptz",
+          "timestamp typmod preserves time-zone suffix");
+  type_value::spec int2;
+  require(type_value::builtin_spec("smallint", int2) &&
+          int2.kind == type_value::family::integer &&
+          int2.min_int == -32768 && int2.max_int == 32767,
+          "int2 domain from builtin specification");
+  type_value::spec num;
+  require(type_value::builtin_spec("numeric", num), "numeric spec");
+  type_value::apply_type_declaration("numeric(8,3)", num);
+  require(num.precision == 8 && num.scale == 3,
+          "numeric typmod parsed");
+  type_value::spec vc;
+  require(type_value::builtin_spec("varchar", vc), "varchar spec");
+  type_value::apply_type_declaration("varchar2(12)", vc);
+  require(vc.length == 12, "varchar2 length parsed");
+  std::mt19937_64 trng(20261227);
+  std::string int_min = type_value::literal(int2, trng,
+                                            type_value::mode::boundary);
+  require(int_min == "-32768" || int_min == "32767" ||
+              int_min == "-32767" || int_min == "32766",
+          "integer boundary comes from domain bounds");
+  std::string num_bound = type_value::literal(num, trng,
+                                               type_value::mode::boundary);
+  require(contains(num_bound, "."), "numeric boundary respects scale");
+  std::string vc_bound = type_value::literal(vc, trng,
+                                             type_value::mode::boundary);
+  size_t decoded = 0;
+  require(vc_bound.size() >= 2 && vc_bound.front() == '\'' &&
+              vc_bound.back() == '\'',
+          "bounded varchar literal is quoted");
+  for (size_t i = 1; i + 1 < vc_bound.size(); ++i) {
+    ++decoded;
+    if (vc_bound[i] == '\'' && i + 2 < vc_bound.size() &&
+        vc_bound[i + 1] == '\'')
+      ++i;
+  }
+  require(decoded <= 12, "bounded varchar boundary fits typmod");
+  type_value::spec dat;
+  require(type_value::builtin_spec("date", dat), "date spec");
+  std::string date_bad = type_value::literal(dat, trng,
+                                             type_value::mode::failure);
+  require(contains(date_bad, "2023-02-30") || contains(date_bad, "2023-13-01") ||
+              contains(date_bad, "not-a-date"),
+          "date failure literal is invalid");
+  type_value::spec ts_spec;
+  require(type_value::builtin_spec("timestamp", ts_spec), "timestamp spec");
+  auto valid_ymd = [](const std::string &lit) {
+    int y = 0, m = 0, d = 0;
+    if (lit.size() < 12 || lit.front() != '\'' || lit[1] == '-' ||
+        sscanf(lit.c_str() + 1, "%4d-%2d-%2d", &y, &m, &d) != 3)
+      return false;
+    static const int md[] = {31, 28, 31, 30, 31, 30,
+                             31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12)
+      return false;
+    int dim = md[m - 1];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))
+      dim = 29;
+    return d >= 1 && d <= dim;
+  };
+  for (int i = 0; i < 2000; ++i) {
+    std::string d = type_value::literal(dat, trng, type_value::mode::normal);
+    std::string t = type_value::literal(ts_spec, trng, type_value::mode::normal);
+    require(valid_ymd(d), "date normal literal has a valid calendar date");
+    require(valid_ymd(t), "timestamp normal literal has a valid calendar date");
+    int h = 0, mi = 0, se = 0;
+    size_t space = t.find(' ');
+    require(space != std::string::npos &&
+                sscanf(t.c_str() + space + 1, "%2d:%2d:%2d", &h, &mi, &se) == 3 &&
+                h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && se >= 0 && se <= 59,
+            "timestamp normal literal has a valid time");
+  }
+  type_value::spec en;
+  en.kind = type_value::family::enumeration;
+  en.labels = {"alpha", "beta"};
+  std::string label = type_value::literal(en, trng, type_value::mode::normal);
+  require(contains(label, "alpha") || contains(label, "beta"),
+          "enum literal uses live labels");
+
+  // --- catalog-driven pre_test fixtures -----------------------------------
+  live_pretest::catalog_snapshot snap;
+  live_pretest::catalog_type cty;
+  cty.ddl_name = "integer";
+  cty.base = "int4";
+  type_value::builtin_spec("int4", cty.spec);
+  snap.types.push_back(cty);
+  live_pretest::catalog_type cty_text;
+  cty_text.ddl_name = "text";
+  cty_text.base = "text";
+  type_value::builtin_spec("text", cty_text.spec);
+  snap.types.push_back(cty_text);
+  auto with_catalog = live_pretest::build_plan(4321, false, "", &snap);
+  bool has_tpcc_tables = false, has_random_table = false,
+       has_random_dml = false;
+  for (const auto &obj : with_catalog.objects) {
+    if (obj.kind == "table" && contains(obj.ident, "_warehouse"))
+      has_tpcc_tables = true;
+    if (obj.kind == "table" && contains(obj.ident, "_rt")) {
+      has_random_table = true;
+      require(contains(obj.ddl, "primary key") && contains(obj.ddl, "check"),
+              "random fixture table has key and check constraints");
+    }
+    if (obj.kind == "fixture_dml" && contains(obj.ident, "_rt")) {
+      has_random_dml = true;
+      require(contains(obj.ddl, "insert into "), "random fixture rows");
+    }
+  }
+  require(has_tpcc_tables, "pre_test includes TPC-C style tables");
+  require(has_random_table && has_random_dml,
+          "pre_test includes catalog-driven random tables and rows");
 
   // --- seed determinism ---------------------------------------------------
   auto again = live_pretest::build_plan(1234, true);

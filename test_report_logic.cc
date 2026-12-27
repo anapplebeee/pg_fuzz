@@ -82,6 +82,17 @@ try {
       "cannot alter type of a column used by a view or rule") ==
               error_class::expected,
           "view-dependent column type change expected");
+  require(classify_error("0A000",
+      "cannot truncate a table referenced in a foreign key constraint") ==
+              error_class::expected,
+          "truncate FK dependency expected");
+  require(classify_error("0A000",
+      "timestamps cannot be binned into intervals containing months or years") ==
+              error_class::expected,
+          "time_bucket month/year interval expected");
+  require(classify_error("0A000", "other unsupported feature") ==
+              error_class::unexpected,
+          "unrelated 0A000 remains unexpected");
   require(classify_error("XX000", "internal error") == error_class::unexpected,
           "internal unexpected");
 
@@ -120,6 +131,7 @@ try {
   cfg.server_version = "16.4";
   cfg.evidence_root = root;
   cfg.fail_on_unexpected = true;
+  cfg.initial_rng_state = "17 4242 1";
   reporter rep;
   rep.begin(cfg);
   require(!rep.run_dir().empty(), "run dir created");
@@ -140,6 +152,7 @@ try {
     bad.sqlstate = "42P01";
     bad.message = "relation \"x" + std::to_string(i) + "\" does not exist";
     bad.elapsed_ms = 1.0;
+    bad.rng_state_before = "state-" + std::to_string(i);
     rep.query(bad);
   }
   query_record expected;
@@ -177,6 +190,7 @@ try {
   mismatch.result_digest = "fedcba9876543210";
   mismatch.result_preview = "0";
   mismatch.message = "self-check expected one row with value 1, got rows=1 first_row=[0]";
+  mismatch.rng_state_before = "state-mismatch";
   rep.query(mismatch);
   rep.verify_case("expr_arithmetic", true, "passed");
   rep.verify_case("subquery_depth", false, "mismatch");
@@ -219,6 +233,28 @@ try {
           "result digest serialized in queries.jsonl");
   require(contains(qlines, "\"result_preview\": \"0\""),
           "result preview serialized in queries.jsonl");
+  require(contains(qlines, "\"rng_state_before\": \"state-0\""),
+          "rng state before serialized for unexpected errors");
+  require(std::filesystem::exists(rep.run_dir() + "/rng_state.initial"),
+          "initial rng state evidence exists");
+  require(contains(slurp(rep.run_dir() + "/rng_state.initial"), "17 4242 1"),
+          "initial rng state content");
+  require(std::filesystem::exists(rep.run_dir() + "/repro/error-2.sql") &&
+              slurp(rep.run_dir() + "/repro/error-2.sql") == "select a from t\n",
+          "repro SQL example saved for first error occurrence");
+  require(slurp(rep.run_dir() + "/repro/error-2.rngstate") == "state-0\n",
+          "repro RNG state saved for first error occurrence");
+  require(std::filesystem::exists(rep.run_dir() + "/repro/error-7.sql") &&
+              slurp(rep.run_dir() + "/repro/error-7.rngstate") ==
+                  "state-mismatch\n",
+          "repro context saved for result mismatch");
+  require(contains(summary, "\"example_rng_state_file\":") &&
+              contains(summary, "error-2.rngstate") &&
+              contains(summary, "\"rng_state_initial\":"),
+          "summary exposes repro context and initial RNG evidence");
+  require(contains(slurp(rep.run_dir() + "/manifest.json"),
+                   "rng_state.initial"),
+          "manifest records initial rng state file");
 
   // Minimizer tokenizer and delta debugging
   std::vector<std::string> toks = sql_minimizer::tokenize(

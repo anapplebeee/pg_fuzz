@@ -62,7 +62,24 @@ bool dialect_cast_allowed(sqltype *from, sqltype *to, bool oracle)
 
 bool grammar_generator::allow_cast(sqltype *from, sqltype *to) const
 {
-  return dialect_cast_allowed(from, to, false);
+  return cast_allowed_from_catalog(from, to, false);
+}
+
+bool grammar_generator::cast_allowed_from_catalog(sqltype *from, sqltype *to,
+                                                  bool oracle) const
+{
+  if (bound_schema && bound_schema->cast_catalog_loaded) {
+    // IvorySQL Oracle mode rejects an explicit timestamptz -> timestamp cast
+    // even though the underlying PostgreSQL catalog exposes the cast.
+    if (oracle) {
+      string fn = schema::base_type_name(from ? from->name : "");
+      string tn = schema::base_type_name(to ? to->name : "");
+      if (fn == "timestamptz" && tn == "timestamp")
+        return false;
+    }
+    return bound_schema->catalog_cast_allowed(from, to);
+  }
+  return dialect_cast_allowed(from, to, oracle);
 }
 
 std::string grammar_generator::type_load_query() const

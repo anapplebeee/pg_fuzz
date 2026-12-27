@@ -22,7 +22,7 @@ bool is_textual(sqltype *t)
 
 bool ivory_oracle_generator::allow_cast(sqltype *from, sqltype *to) const
 {
-  return dialect_cast_allowed(from, to, true);
+  return cast_allowed_from_catalog(from, to, true);
 }
 
 bool ivory_oracle_generator::allow_coalesce(sqltype *type) const

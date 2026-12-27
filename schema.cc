@@ -10,6 +10,9 @@ using namespace pqxx;
 
 void schema::generate_indexes() {
 
+  if (generator)
+    generator->bind_schema(this);
+
   cerr << "Generating indexes...";
 
   for (auto &type: types) {

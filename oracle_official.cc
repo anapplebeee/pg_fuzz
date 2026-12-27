@@ -55,7 +55,7 @@ bool oracle_official_generator::statement_allowed(bool oracle_ok) const
 
 bool oracle_official_generator::allow_cast(sqltype *from, sqltype *to) const
 {
-  return dialect_cast_allowed(from, to, true);
+  return cast_allowed_from_catalog(from, to, true);
 }
 
 bool oracle_official_generator::allow_coalesce(sqltype *type) const

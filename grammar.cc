@@ -739,13 +739,37 @@ insert_stmt::insert_stmt(prod *p, struct scope *s, table *v,
     return is_unique_key_column(victim, col.name) ||
            (col.not_null && !col.has_default);
   };
-  auto make_value = [&](column &col) -> shared_ptr<value_expr> {
+  auto make_typed_literal = [&](column &col) -> shared_ptr<value_expr> {
+      const type_value::spec *base_sp = scope->schema->find_type_spec(col.type);
+      if (!base_sp)
+        return shared_ptr<value_expr>();
+      type_value::spec sp = *base_sp;
+      if (!col.type_decl.empty())
+        type_value::apply_type_declaration(col.type_decl, sp);
+      if (sp.kind == type_value::family::unknown && sp.labels.empty())
+        return shared_ptr<value_expr>();
+      // Keep rows valid: boundary and normal values only; failure literals are
+      // exercised by value expressions, not table fixtures.
+      type_value::mode m = (d6() > 3) ? type_value::mode::boundary
+                                      : type_value::mode::normal;
+      string literal = type_value::literal(sp, smith::rng, m);
+      if (literal.empty())
+        return shared_ptr<value_expr>();
+      return make_shared<literal_expr>(this, col.type,
+        "cast(" + literal + " as " + col.type->name + ")");
+    };
+    auto make_value = [&](column &col) -> shared_ptr<value_expr> {
     if (col.is_foreign_key && !col.not_null)
       return make_shared<literal_expr>(this, col.type,
                                        "cast(null as " + col.type->name + ")");
     if (is_unique_key_column(victim, col.name) ||
         (col.not_null && !col.has_default))
       return make_key_expr(this, col);
+    if (d6() > 3) {
+      auto typed = make_typed_literal(col);
+      if (typed)
+        return typed;
+    }
     auto expr = value_expr::factory(this, col.type);
     return ensure_type(this, expr, col.type);
   };

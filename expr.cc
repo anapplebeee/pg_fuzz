@@ -392,7 +392,18 @@ const_expr::const_expr(prod *p, sqltype *type_constraint)
     : value_expr(p), expr("")
 {
   type = type_constraint ? type_constraint : scope->schema->inttype;
-      
+
+  const type_value::spec *sp = scope->schema->find_type_spec(type);
+  if (sp && (sp->kind != type_value::family::unknown || !sp->labels.empty())) {
+    type_value::mode sample_mode = type_value::pick_mode(smith::rng, true);
+    string literal = type_value::literal(*sp, smith::rng, sample_mode);
+    if (!literal.empty()) {
+      expr = "cast(" + literal + " as " + type->name + ")";
+      return;
+    }
+  }
+
+  // Fallback for scalar backends that do not publish type metadata.
   if (type == scope->schema->inttype)
     expr = to_string(d100());
   else if (type == scope->schema->booltype)

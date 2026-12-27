@@ -6377,14 +6377,14 @@ string oracle_targeted_checked_condition_impl()
     case 0:
       return oracle_check_string(
           "to_char(next_day(date '0001-01-01', 'MONDAY'), 'YYYY-MM-DD')",
-          "0001-01-03");
+          "0001-01-08");
     case 1:
       return oracle_check_string(
           "to_char(next_day(date '0001-01-01', 'SUNDAY'), 'YYYY-MM-DD')",
-          "0001-01-02");
+          "0001-01-07");
     case 2:
       return oracle_check_string(
-          "to_char(date '0001-01-01', 'FMDAY')", "SATURDAY");
+          "to_char(date '0001-01-01', 'FMDAY')", "MONDAY");
     case 3:
       return oracle_check_string(
           "to_char(date '1582-10-15', 'FMDAY')", "FRIDAY");

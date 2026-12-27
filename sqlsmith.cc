@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <chrono>
@@ -80,13 +81,16 @@ string hex32(uint64_t value)
   return out.str();
 }
 
-string pre_test_summary_json(const live_pretest::result *res, bool enabled)
+string pre_test_summary_json(const live_pretest::result *res, bool enabled,
+                             const string &fixture_sql_path = "")
 {
   ostringstream out;
   out << "\"pre_test\": {\"enabled\": " << (enabled ? "true" : "false")
       << ", \"active\": " << (res && res->active ? "true" : "false")
       << ", \"ok\": " << (!res || res->failures.empty() ? "true" : "false")
       << ", \"schema\": " << run_report::json_escape(res ? res->test_schema : "")
+      << ", \"fixture_sql\": "
+      << run_report::json_escape(fixture_sql_path)
       << ", \"created\": " << (res ? res->created.size() : 0)
       << ", \"failures\": [";
   if (res) {
@@ -95,7 +99,81 @@ string pre_test_summary_json(const live_pretest::result *res, bool enabled)
       out << run_report::json_escape(res->failures[i]);
     }
   }
+  out << "], \"objects\": [";
+  if (res) {
+    for (size_t i = 0; i < res->created.size(); ++i) {
+      if (i) out << ", ";
+      out << "{\"kind\": "
+          << run_report::json_escape(res->created[i].kind)
+          << ", \"ident\": "
+          << run_report::json_escape(res->created[i].ident) << "}";
+    }
+  }
   out << "]}";
+  return out.str();
+}
+
+string quote_sql_ident(const string &ident)
+{
+  string out = "\"";
+  for (char ch : ident) {
+    if (ch == '"')
+      out += "\"\"";
+    else
+      out.push_back(ch);
+  }
+  out.push_back('"');
+  return out;
+}
+
+bool write_evidence_text(const string &path, const string &content,
+                         string &error)
+{
+  if (path.empty())
+    return true;
+  ofstream out(path, ios::binary | ios::trunc);
+  if (!out) {
+    error = "cannot write " + path;
+    return false;
+  }
+  out << content;
+  out.close();
+  if (!out) {
+    error = "failed writing " + path;
+    return false;
+  }
+  return true;
+}
+
+string fixture_sql_text(const live_pretest::result &res)
+{
+  ostringstream out;
+  out << "-- sqlsmith pre_test fixture for schema " << res.test_schema
+      << " (seed " << res.seed << ")\n";
+  for (const auto &obj : res.created) {
+    out << "-- " << obj.kind << " " << obj.ident << "\n";
+    const string &ddl = obj.ddl;
+    out << ddl;
+    if (ddl.empty() || ddl.back() != ';')
+      out << ';';
+    out << "\n";
+  }
+  return out.str();
+}
+
+string fixture_objects_json(const live_pretest::result &res)
+{
+  ostringstream out;
+  out << "{\"format\": \"sqlsmith-pre-test-objects-v1\""
+      << ", \"schema\": " << run_report::json_escape(res.test_schema)
+      << ", \"objects\": [";
+  for (size_t i = 0; i < res.created.size(); ++i) {
+    if (i) out << ", ";
+    out << "{\"kind\": " << run_report::json_escape(res.created[i].kind)
+        << ", \"ident\": " << run_report::json_escape(res.created[i].ident)
+        << ", \"ddl\": " << run_report::json_escape(res.created[i].ddl) << "}";
+  }
+  out << "]}\n";
   return out.str();
 }
 
@@ -193,14 +271,56 @@ bool database_name_allowed(const string &db_name, const string &allow_option)
          lower.rfind("pg_fuzz", 0) == 0;
 }
 
+live_pretest::catalog_snapshot snapshot_from_schema(const schema &s)
+{
+  live_pretest::catalog_snapshot snap;
+  std::map<std::string, live_pretest::catalog_type> unique;
+  for (sqltype *t : s.types) {
+    if (!t || t->pseudo)
+      continue;
+    const type_value::spec *sp = s.find_type_spec(t);
+    if (!sp)
+      continue;
+    if (sp->kind == type_value::family::unknown || !sp->labels.empty())
+      continue; // enums require dedicated DDL; scalar types are sampled here
+    std::string base = sp->base.empty()
+        ? type_value::canonical_name(t->name) : sp->base;
+    base = type_value::canonical_name(base);
+    if (base.empty() || unique.count(base))
+      continue;
+    live_pretest::catalog_type ct;
+    ct.ddl_name = t->name;
+    ct.base = base;
+    ct.spec = *sp;
+    ct.spec.base = base;
+    unique.emplace(base, ct);
+  }
+  for (auto &entry : unique)
+    snap.types.push_back(entry.second);
+  return snap;
+}
+
 } // namespace
+
+struct scope_cleanup_guard {
+  std::function<void()> fn;
+  ~scope_cleanup_guard() {
+    if (fn) {
+      try {
+        fn();
+      } catch (...) {
+      }
+    }
+  }
+  void dismiss() { fn = nullptr; }
+};
 
 int main(int argc, char *argv[])
 {
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|skip-file|builtin-sweep|builtin-inventory)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|skip-file|builtin-sweep|builtin-inventory)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -234,6 +354,7 @@ int main(int argc, char *argv[])
       "    --grammar-coverage   print registered families/features/keywords JSON and exit" << endl <<
       "    --subquery-depth=int maximum subquery nesting level (default 3; 1..64)" << endl <<
       "    --pre-test[=0|1]     create seeded isolated-schema fixtures before doing_test" << endl <<
+      "    --pre-test-schema=NAME pin pre_test schema (sqlsmith_pt_* only; for replay)" << endl <<
       "    --evidence-dir=DIR   write manifest/queries/errors/summary JSON evidence" << endl <<
       "    --report=PATH        write machine-readable summary JSON to PATH" << endl <<
       "    --verify             run independent live result-verification cases" << endl <<
@@ -335,10 +456,18 @@ int main(int argc, char *argv[])
          << options["skip-file"] << endl;
   }
 
-  bool pre_test_enabled = options.count("pre-test") &&
-      options["pre-test"] != "0" && options["pre-test"] != "false" &&
-      options["pre-test"] != "off";
+  bool pre_test_enabled = false;
+  bool pre_test_explicit = options.count("pre-test") != 0;
   bool dry_run = options.count("dry-run");
+  bool target_is_pg = !options.count("sqlite") && !options.count("monetdb");
+  if (pre_test_explicit) {
+    string v = options["pre-test"];
+    pre_test_enabled = !(v == "0" || v == "false" || v == "off");
+  } else {
+    // Design lifecycle: pre_test is part of every disposable live PostgreSQL
+    // / IvorySQL run; dry-run and embedded backends stay read-only.
+    pre_test_enabled = !dry_run && target_is_pg;
+  }
   if (pre_test_enabled && dry_run) {
     cerr << "--pre-test cannot be combined with --dry-run" << endl;
     return 1;
@@ -347,9 +476,30 @@ int main(int argc, char *argv[])
     cerr << "--verify cannot be combined with --dry-run" << endl;
     return 1;
   }
-  if (pre_test_enabled && (options.count("sqlite") || options.count("monetdb"))) {
+  if (pre_test_enabled && !target_is_pg) {
     cerr << "--pre-test is only supported for PostgreSQL/IvorySQL targets" << endl;
     return 1;
+  }
+  string pre_test_schema_override;
+  if (options.count("pre-test-schema")) {
+    pre_test_schema_override = options["pre-test-schema"];
+    bool valid = pre_test_schema_override.rfind("sqlsmith_pt_", 0) == 0;
+    for (char c : pre_test_schema_override) {
+      if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) {
+      cerr << "--pre-test-schema must be a safe identifier starting with "
+              "sqlsmith_pt_"
+           << endl;
+      return 1;
+    }
+    if (!pre_test_enabled) {
+      cerr << "--pre-test-schema requires an enabled pre_test" << endl;
+      return 1;
+    }
   }
   if (options.count("safe-only"))
     set_safe_only(true);
@@ -395,10 +545,37 @@ int main(int argc, char *argv[])
 	                                   generator_override);
 
       long seed = options.count("seed") ? stol(options["seed"]) : getpid();
+      string initial_rng_state;
       if (options.count("rng-state")) {
-	   istringstream(options["rng-state"]) >> smith::rng;
+        string rng_arg = options["rng-state"];
+        string serialized;
+        if (!rng_arg.empty() && rng_arg[0] == '@') {
+          string path = rng_arg.substr(1);
+          ifstream f(path, ios::binary);
+          if (!f) {
+            cerr << "cannot read --rng-state file: " << path << endl;
+            return 1;
+          }
+          ostringstream ss;
+          ss << f.rdbuf();
+          serialized = ss.str();
+        } else {
+          serialized = rng_arg;
+        }
+        istringstream state_stream(serialized);
+        state_stream >> smith::rng;
+        if (state_stream.fail()) {
+          cerr << "invalid --rng-state value" << endl;
+          return 1;
+        }
+        ostringstream normalized;
+        normalized << smith::rng;
+        initial_rng_state = normalized.str();
       } else {
-	   smith::rng.seed(seed);
+        smith::rng.seed(seed);
+        ostringstream normalized;
+        normalized << smith::rng;
+        initial_rng_state = normalized.str();
       }
 
       string db_name, server_version, compat_mode;
@@ -451,6 +628,7 @@ int main(int argc, char *argv[])
       rcfg.fail_on_unexpected = options.count("fail-on-unexpected") != 0;
       rcfg.evidence_root = options.count("evidence-dir") ? options["evidence-dir"] : "";
       rcfg.report_path = options.count("report") ? options["report"] : "";
+      rcfg.initial_rng_state = initial_rng_state;
 
       run_report::reporter reporter;
       reporter.begin(rcfg);
@@ -527,35 +705,241 @@ int main(int argc, char *argv[])
       };
 
       live_pretest::result pretest_result;
-      string post_test_json = "\"post_test\": {\"cleanup_ok\": false}";
+      string post_test_json;
+      string pre_test_fixture_sql_path;
 
+      auto exec_ddl = [&](const string &stmt) {
+        dut_exec_result r = ensure_dut()->execute(stmt, true);
+        if (!r.ok)
+          throw runtime_error(r.message + " [" + r.sqlstate + "]");
+      };
+
+      auto probe_schema_residual = [&](const string &nsp, bool &schema_exists,
+                                       long &residual_objects,
+                                       string &probe_error) -> bool {
+        schema_exists = false;
+        residual_objects = 0;
+        probe_error.clear();
+        if (nsp.empty())
+          return true;
+        try {
+          string esc;
+          for (char ch : nsp) {
+            if (ch == '\'')
+              esc += "''";
+            else
+              esc.push_back(ch);
+          }
+          string q =
+              "select (select count(*) from pg_catalog.pg_namespace "
+              "where nspname = '" + esc + "')::text || ',' || "
+              "(select count(*) from pg_catalog.pg_class c "
+              "join pg_catalog.pg_namespace n on n.oid = c.relnamespace "
+              "where n.nspname = '" + esc + "')::text || ',' || "
+              "(select count(*) from pg_catalog.pg_proc p "
+              "join pg_catalog.pg_namespace n on n.oid = p.pronamespace "
+              "where n.nspname = '" + esc + "')::text";
+          dut_exec_result r = ensure_dut()->execute(q, true);
+          if (!r.ok) {
+            probe_error = r.message + " [" + r.sqlstate + "]";
+            return false;
+          }
+          string value = r.scalar_value.empty() ? r.first_row : r.scalar_value;
+          size_t a = value.find(',');
+          size_t b = a == string::npos ? string::npos : value.find(',', a + 1);
+          if (a == string::npos || b == string::npos) {
+            probe_error = "unexpected residual probe output: " + value;
+            return false;
+          }
+          schema_exists = stol(value.substr(0, a)) > 0;
+          long rels = stol(value.substr(a + 1, b - a - 1));
+          long procs = stol(value.substr(b + 1));
+          residual_objects = rels + procs;
+          return true;
+        } catch (const std::exception &e) {
+          probe_error = e.what();
+          return false;
+        }
+      };
+
+      auto make_post_test_json = [&](bool cleanup_ok, const string &schema,
+                                     bool schema_exists, long residual,
+                                     const string &cleanup_error,
+                                     const string &ledger_path) {
+        ostringstream out;
+        out << "\"post_test\": {\"cleanup_ok\": "
+            << (cleanup_ok ? "true" : "false")
+            << ", \"schema\": " << run_report::json_escape(schema)
+            << ", \"schema_exists\": " << (schema_exists ? "true" : "false")
+            << ", \"residual_objects\": " << residual
+            << ", \"cleanup_error\": "
+            << run_report::json_escape(cleanup_error)
+            << ", \"policy\": \"drop_schema_cascade\""
+            << ", \"ledger\": " << run_report::json_escape(ledger_path)
+            << "}";
+        return out.str();
+      };
+
+      auto cleanup_pre_test = [&](const live_pretest::result &pres,
+                                  bool &cleanup_ok, bool &schema_exists,
+                                  long &residual_objects,
+                                  string &cleanup_error,
+                                  string &ledger_path) {
+        cleanup_ok = true;
+        schema_exists = false;
+        residual_objects = 0;
+        cleanup_error.clear();
+        ledger_path.clear();
+        if (!pres.active) {
+          post_test_json = make_post_test_json(true, pres.test_schema, false,
+                                               0, "", "");
+          return;
+        }
+        live_pretest::cleanup_report cr =
+            live_pretest::cleanup_checked(pres, exec_ddl);
+        if (!cr.drop_ok) {
+          cleanup_ok = false;
+          cleanup_error = cr.error;
+        }
+        string probe_error;
+        if (!probe_schema_residual(pres.test_schema, schema_exists,
+                                   residual_objects, probe_error)) {
+          cleanup_ok = false;
+          if (cleanup_error.empty())
+            cleanup_error = probe_error;
+        } else if (schema_exists || residual_objects > 0) {
+          cleanup_ok = false;
+          ostringstream detail;
+          detail << "schema_exists=" << (schema_exists ? "true" : "false")
+                 << " residual_objects=" << residual_objects;
+          if (!cleanup_error.empty())
+            cleanup_error += "; ";
+          cleanup_error += detail.str();
+        }
+        if (!reporter.run_dir().empty()) {
+          ledger_path = reporter.run_dir() + "/post_test_cleanup.json";
+          ostringstream ledger;
+          ledger << "{\"format\": \"sqlsmith-post-test-cleanup-v1\""
+                 << ", \"schema\": "
+                 << run_report::json_escape(pres.test_schema)
+                 << ", \"drop_attempted\": "
+                 << (cr.attempted ? "true" : "false")
+                 << ", \"drop_ok\": " << (cr.drop_ok ? "true" : "false")
+                 << ", \"cleanup_ok\": "
+                 << (cleanup_ok ? "true" : "false")
+                 << ", \"schema_exists\": "
+                 << (schema_exists ? "true" : "false")
+                 << ", \"residual_objects\": " << residual_objects
+                 << ", \"cleanup_error\": "
+                 << run_report::json_escape(cleanup_error) << "}\n";
+          string werr;
+          if (!write_evidence_text(ledger_path, ledger.str(), werr))
+            cerr << "warning: " << werr << endl;
+        }
+        post_test_json = make_post_test_json(cleanup_ok, pres.test_schema,
+                                             schema_exists, residual_objects,
+                                             cleanup_error, ledger_path);
+      };
+
+      scope_cleanup_guard pretest_cleanup_guard;
+
+      auto search_path_sql = [&](const string &test_schema) {
+        return "set search_path to " + quote_sql_ident(test_schema) +
+               ", public";
+      };
       if (pre_test_enabled) {
-        shared_ptr<dut_base> exec_dut = ensure_dut();
-        auto exec_ddl = [&](const string &stmt) {
-          dut_exec_result r = exec_dut->execute(stmt, true);
-          if (!r.ok)
-            throw runtime_error(r.message + " [" + r.sqlstate + "]");
-        };
         auto refresh = [&](const string &nsp) {
           if (auto sp = dynamic_pointer_cast<schema_pqxx>(schema))
             sp->reload_test_schema(nsp);
         };
-        string test_schema = "sqlsmith_pt_" + hex32(static_cast<uint64_t>(seed)) +
-                             "_" + to_string(getpid());
+        string test_schema = pre_test_schema_override.empty()
+            ? "sqlsmith_pt_" + hex32(static_cast<uint64_t>(seed)) + "_" +
+                  to_string(getpid())
+            : pre_test_schema_override;
+        live_pretest::catalog_snapshot snapshot =
+            snapshot_from_schema(*schema);
         pretest_result = live_pretest::run(
             static_cast<uint64_t>(seed), oracle_mode, test_schema,
-            exec_ddl, refresh);
+            exec_ddl, refresh, &snapshot);
+        if (!reporter.run_dir().empty() && !pretest_result.created.empty()) {
+          pre_test_fixture_sql_path =
+              reporter.run_dir() + "/pre_test_fixture.sql";
+          string werr;
+          if (!write_evidence_text(pre_test_fixture_sql_path,
+                                   fixture_sql_text(pretest_result), werr))
+            cerr << "warning: " << werr << endl;
+          werr.clear();
+          if (!write_evidence_text(reporter.run_dir() +
+                                       "/pre_test_objects.json",
+                                   fixture_objects_json(pretest_result), werr))
+            cerr << "warning: " << werr << endl;
+        }
         if (!pretest_result.ok()) {
           cerr << "pre_test failed:" << endl;
           for (const auto &f : pretest_result.failures)
             cerr << "  " << f << endl;
-          live_pretest::cleanup(pretest_result, exec_ddl);
-          reporter.finish(pre_test_summary_json(&pretest_result, true));
+          bool cleanup_ok = false, schema_exists = false;
+          long residual_objects = 0;
+          string cleanup_error, ledger_path;
+          cleanup_pre_test(pretest_result, cleanup_ok, schema_exists,
+                           residual_objects, cleanup_error, ledger_path);
+          pretest_cleanup_guard.dismiss();
+          string extra = pre_test_summary_json(&pretest_result, true,
+                                               pre_test_fixture_sql_path);
+          if (!post_test_json.empty())
+            extra += ",\n" + post_test_json;
+          reporter.finish(extra);
           return 1;
+        }
+        schema->active_test_schema = pretest_result.test_schema;
+        // Route unqualified generated DDL into the isolated pre_test schema so
+        // post_test's DROP SCHEMA CASCADE removes it; public remains as the
+        // fallback for pre-existing objects.
+        try {
+          ensure_dut()->execute(
+              search_path_sql(pretest_result.test_schema), true);
+        } catch (const std::exception &e) {
+          cerr << "warning: could not set test schema search_path: "
+               << e.what() << endl;
         }
         cerr << "pre_test created " << pretest_result.created.size()
              << " fixtures in schema " << pretest_result.test_schema << endl;
+        pretest_cleanup_guard.fn = [&]() {
+          bool cleanup_ok = false, schema_exists = false;
+          long residual_objects = 0;
+          string cleanup_error, ledger_path;
+          cleanup_pre_test(pretest_result, cleanup_ok, schema_exists,
+                           residual_objects, cleanup_error, ledger_path);
+          cerr << "post_test emergency cleanup "
+               << (cleanup_ok ? "ok" : "failed") << " for schema "
+               << pretest_result.test_schema;
+          if (!cleanup_ok)
+            cerr << ": " << cleanup_error;
+          cerr << endl;
+        };
       }
+
+      // Some generated statements (DISCARD ALL / RESET ALL / SET search_path)
+      // reset the session search_path.  Re-apply the isolated pre_test schema
+      // so subsequent unqualified DDL stays inside the drop-safe schema.
+      auto restore_search_path_if_needed = [&](const string &sql_text) {
+        if (!pre_test_enabled || pretest_result.test_schema.empty())
+          return;
+        string lower = sql_text;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        bool resets = lower.find("discard all") != string::npos ||
+                      lower.find("reset all") != string::npos ||
+                      (lower.find("set search_path") != string::npos &&
+                       lower.find("set local search_path") == string::npos);
+        if (!resets)
+          return;
+        try {
+          ensure_dut()->execute(search_path_sql(pretest_result.test_schema),
+                                true);
+        } catch (const std::exception &) {
+        }
+      };
 
       schema->fill_scope(scope);
 
@@ -607,7 +991,8 @@ int main(int argc, char *argv[])
       long generation_failures = 0;
       auto loop_start = steady_clock::now();
 
-      auto run_generated = [&](shared_ptr<prod> gen, bool sweep) {
+      auto run_generated = [&](shared_ptr<prod> gen, bool sweep,
+                               const std::mt19937_64 &rng_before) {
         ++queries_generated;
         string family = last_statement_family();
         bool autocommit = last_statement_autocommit();
@@ -619,6 +1004,7 @@ int main(int argc, char *argv[])
           l->generated(*gen);
 
         dut_exec_result result = ensure_dut()->execute(sql_text, autocommit);
+        restore_search_path_if_needed(sql_text);
         run_report::query_record rec;
         rec.index = queries_generated;
         rec.family = family;
@@ -705,6 +1091,13 @@ int main(int argc, char *argv[])
                    << e.what() << endl;
             }
         }
+        if (rec.status == "unexpected_error" ||
+            rec.status == "result_mismatch" ||
+            rec.status == "timeout") {
+          ostringstream rng_out;
+          rng_out << rng_before;
+          rec.rng_state_before = rng_out.str();
+        }
         reporter.query(rec);
 
         if (result.broken) {
@@ -752,6 +1145,7 @@ int main(int argc, char *argv[])
               duration_cast<milliseconds>(steady_clock::now() - loop_start)
                       .count() >= max_seconds * 1000)
             break;
+          std::mt19937_64 rng_before = smith::rng;
           try {
             shared_ptr<prod> gen =
                 make_builtin_target_production(&scope, *t, true);
@@ -763,7 +1157,7 @@ int main(int argc, char *argv[])
             set_last_statement_meta(t->family, autocommit,
                                     t->risk_class ==
                                         builtin_catalog::risk::pure);
-            run_generated(gen, true);
+            run_generated(gen, true, rng_before);
           } catch (const std::exception &e) {
             reporter.note_generation_failure();
             ++queries_generated;
@@ -798,6 +1192,7 @@ int main(int argc, char *argv[])
           break;
 
         shared_ptr<prod> gen;
+        std::mt19937_64 rng_before = smith::rng;
         try {
           gen = statement_factory(&scope);
         } catch (const std::exception &e) {
@@ -809,35 +1204,30 @@ int main(int argc, char *argv[])
           continue;
         }
         generation_failures = 0;
-        run_generated(gen, false);
+        run_generated(gen, false, rng_before);
       }
       }
 
       if (pre_test_enabled) {
-        auto exec_cleanup = [&](const string &stmt) {
-          dut_exec_result r = ensure_dut()->execute(stmt, true);
-          if (!r.ok)
-            throw runtime_error(r.message);
-        };
-        try {
-          live_pretest::cleanup(pretest_result, exec_cleanup);
-          post_cleanup_ok = true;
-        } catch (const std::exception &e) {
-          cerr << "post_test cleanup failed: " << e.what() << endl;
-          post_cleanup_ok = false;
-        }
+        bool cleanup_ok = false, schema_exists = false;
+        long residual_objects = 0;
+        string cleanup_error, ledger_path;
+        cleanup_pre_test(pretest_result, cleanup_ok, schema_exists,
+                         residual_objects, cleanup_error, ledger_path);
+        pretest_cleanup_guard.dismiss();
+        post_cleanup_ok = cleanup_ok;
+        if (!cleanup_ok)
+          cerr << "post_test cleanup check failed: " << cleanup_error << endl;
+      } else if (post_test_json.empty()) {
+        post_test_json = make_post_test_json(true, "", false, 0, "", "");
       }
-      post_test_json = "\"post_test\": {\"cleanup_ok\": " +
-                       string(post_cleanup_ok ? "true" : "false") +
-                       ", \"schema\": " +
-                       run_report::json_escape(pretest_result.test_schema) +
-                       "}";
 
       if (global_cerr_logger)
         global_cerr_logger->report();
 
       string extra = pre_test_summary_json(
-          pre_test_enabled ? &pretest_result : nullptr, pre_test_enabled);
+          pre_test_enabled ? &pretest_result : nullptr, pre_test_enabled,
+          pre_test_fixture_sql_path);
       extra += ",\n" + post_test_json;
       reporter.finish(extra);
       if (options.count("report") || options.count("evidence-dir")) {

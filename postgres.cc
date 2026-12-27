@@ -227,6 +227,150 @@ static void prune_skipped_routines(schema &sc)
   }), sc.package_procedures.end());
 }
 
+void schema_pqxx::load_type_value_metadata(pqxx::work &w)
+{
+  type_specs.clear();
+  map<OID, type_value::spec> by_oid;
+  map<OID, OID> domain_base;
+  map<OID, string> raw_base;
+
+  try {
+    pqxx::result r = w.exec(
+      "select oid, typname, typtype::text, typbasetype "
+      "from pg_catalog.pg_type");
+    for (auto row : r) {
+      OID oid = row[0].as<OID>();
+      auto type_it = oid2type.find(oid);
+      if (type_it == oid2type.end() || !type_it->second)
+        continue;
+      pg_type *t = type_it->second;
+      if (t->pseudo)
+        continue;
+      string base = schema::base_type_name(t->name);
+      raw_base[oid] = base;
+      char typtype = row[2].as<string>().empty() ? '\0'
+                                                  : row[2].as<string>()[0];
+      OID basetype = row[3].as<OID>();
+      if (typtype == 'd' && basetype != 0) {
+        domain_base[oid] = basetype;
+        continue;
+      }
+      type_value::spec sp;
+      if (type_value::builtin_spec(base, sp)) {
+        by_oid[oid] = sp;
+      }
+    }
+
+    // Resolve domains (including domains over domains) from their base type.
+    for (int pass = 0; pass < 8 && !domain_base.empty(); ++pass) {
+      bool progress = false;
+      for (auto it = domain_base.begin(); it != domain_base.end();) {
+        auto base_it = by_oid.find(it->second);
+        if (base_it == by_oid.end()) {
+          ++it;
+          continue;
+        }
+        type_value::spec sp = base_it->second;
+        sp.base = raw_base[it->first];
+        by_oid[it->first] = sp;
+        it = domain_base.erase(it);
+        progress = true;
+      }
+      if (!progress)
+        break;
+    }
+  } catch (const std::exception &) {
+    // Some reduced catalog views may not expose all pg_type columns; fall
+    // back to the expression-level builtin_spec lookup.
+  }
+
+  // Enum labels are part of the value domain: sampling must draw from the
+  // live label set instead of generating arbitrary strings.
+  map<OID, vector<string> > enum_labels;
+  try {
+    pqxx::result er = w.exec(
+      "select enumtypid, enumlabel from pg_catalog.pg_enum "
+      "order by enumtypid, enumsortorder");
+    for (auto row : er)
+      enum_labels[row[0].as<OID>()].push_back(row[1].as<string>());
+  } catch (const std::exception &) {
+  }
+
+  for (auto &entry : enum_labels) {
+    auto type_it = oid2type.find(entry.first);
+    if (type_it == oid2type.end() || !type_it->second)
+      continue;
+    string base = raw_base[entry.first];
+    if (base.empty())
+      base = schema::base_type_name(type_it->second->name);
+    type_value::spec sp;
+    sp.kind = type_value::family::enumeration;
+    sp.base = base;
+    sp.labels = entry.second;
+    by_oid[entry.first] = sp;
+  }
+
+  for (auto &entry : by_oid) {
+    auto raw_it = raw_base.find(entry.first);
+    string raw = raw_it != raw_base.end() ? raw_it->second : entry.second.base;
+    type_specs[entry.second.base] = entry.second;
+    type_specs[raw] = entry.second;
+    type_specs[type_value::canonical_name(raw)] = entry.second;
+  }
+}
+
+void schema_pqxx::load_cast_catalog(pqxx::work &w)
+{
+  catalog_casts.clear();
+  cast_catalog_loaded = false;
+  try {
+    pqxx::result r = w.exec(
+      "select castsource, casttarget from pg_catalog.pg_cast "
+      "where castsource <> casttarget");
+    for (auto row : r) {
+      auto from = oid2type.find(row[0].as<OID>());
+      auto to = oid2type.find(row[1].as<OID>());
+      if (from != oid2type.end() && to != oid2type.end() &&
+          from->second && to->second)
+        catalog_casts.insert(std::make_pair(from->second, to->second));
+    }
+    cast_catalog_loaded = true;
+  } catch (const std::exception &) {
+    // Backends without pg_cast keep the dialect family fallback.
+  }
+}
+
+void schema_pqxx::load_catalog_names(pqxx::work &w)
+{
+  auto load_list = [&](const string &query, vector<string> &out) {
+    out.clear();
+    try {
+      pqxx::result r = w.exec(query);
+      for (auto row : r) {
+        string name = row[0].as<string>();
+        if (!name.empty() &&
+            std::find(out.begin(), out.end(), name) == out.end())
+          out.push_back(name);
+      }
+    } catch (const std::exception &) {
+    }
+  };
+
+  load_list(
+    "select nspname from pg_catalog.pg_namespace "
+    "where nspname !~ '^pg_toast' and nspname !~ '^pg_temp_' "
+    "order by nspname", catalog_schemas);
+  load_list(
+    "select datname from pg_catalog.pg_database "
+    "where not datistemplate order by datname", catalog_databases);
+  load_list(
+    "select spcname from pg_catalog.pg_tablespace "
+    "where spcname !~ '^pg_temp' order by spcname", catalog_tablespaces);
+  load_list(
+    "select rolname from pg_catalog.pg_roles order by rolname",
+    catalog_roles);
+}
+
 schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
                          const std::string &generator_override) : c(conninfo)
 {
@@ -262,7 +406,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 
   cerr << "Loading types...";
 
-  r = w.exec(generator->type_load_query());
+  r = w.exec(generator->type_load_query() + " order by oid");
   
   for (auto row = r.begin(); row != r.end(); ++row) {
 #ifdef HAVE_LIBPQXX8
@@ -300,6 +444,10 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   internaltype = find_type("internal");
   arraytype = find_type("anyarray");
 
+  load_type_value_metadata(w);
+  load_cast_catalog(w);
+  load_catalog_names(w);
+
   cerr << "done." << endl;
 
   cerr << "Loading tables...";
@@ -308,7 +456,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	            "is_insertable_into, "
 	            "table_type "
 	     "from information_schema.tables "
-	     "where table_name <> 'pg_shmem_allocations_numa'");
+	     "where table_name <> 'pg_shmem_allocations_numa' "
+	     "order by table_schema, table_name");
 	     
   for (auto row = r.begin(); row != r.end(); ++row) {
 #ifdef HAVE_LIBPQXX8
@@ -343,7 +492,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   for (auto t = tables.begin(); t != tables.end(); ++t) {
     string q("select attname, "
 	     "atttypid, coalesce(attnotnull, false), "
-	     "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false) "
+	     "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false), "
+	     "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
 	     "from pg_attribute join pg_class c on( c.oid = attrelid ) "
 	     "join pg_namespace n on n.oid = relnamespace "
 	     "where not attisdropped "
@@ -358,6 +508,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "or ct.oid = (select t2.typelem from pg_type t2 where t2.oid = pg_attribute.atttypid))) ");
     q += " and relname = " + w.quote(t->name);
     q += " and nspname = " + w.quote(t->schema);
+    q += " order by attnum";
 
     r = w.exec(q);
     for (auto row : r) {
@@ -370,6 +521,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
       column c(row[0].as<string>(), coltype);
       c.not_null = row[2].as<bool>();
       c.has_default = row[3].as<bool>();
+      c.type_decl = row[4].as<string>();
       t->columns().push_back(c);
     }
 
@@ -381,7 +533,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
         "where con.contype = 'f' and con.conrelid = ("
         "select oid from pg_class where relname = " + w.quote(t->name) +
         " and relnamespace = (select oid from pg_namespace where nspname = " +
-        w.quote(t->schema) + "))";
+        w.quote(t->schema) + ")) order by a.attname";
     for (auto row : w.exec(q)) {
       string fkcol = row[0].as<string>();
       for (auto &c : t->columns())
@@ -393,7 +545,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
       "join pg_constraint c on (t.oid = c.conrelid) "
       "where contype in ('u', 'p') ";
     q += " and relnamespace = (select oid from pg_namespace where nspname = " + w.quote(t->schema) + ")";
-    q += " and relname = " + w.quote(t->name);
+    q += " and relname = " + w.quote(t->name) + " order by conname";
     for (auto row : w.exec(q)) {
       t->constraints.push_back(row[0].as<string>());
     }
@@ -420,7 +572,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   string fk_q = "select n.nspname, c.relname from pg_constraint con "
       "join pg_class c on c.oid = con.confrelid "
       "join pg_namespace n on n.oid = c.relnamespace "
-      "where con.contype = 'f'";
+      "where con.contype = 'f' order by 1, 2";
   for (auto row : w.exec(fk_q)) {
     string schema_name = row[0].as<string>();
     string table_name = row[1].as<string>();
@@ -437,7 +589,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   r = w.exec("select oprname, oprleft,"
 		    "oprright, oprresult "
 		    "from pg_catalog.pg_operator "
-                    "where 0 not in (oprresult, oprright, oprleft) ");
+                    "where 0 not in (oprresult, oprright, oprleft) "
+                    "order by oprname, oprleft, oprright, oprresult");
   for (auto row : r) {
     op o(row[0].as<string>(),
 	 oid2type[row[1].as<OID>()],
@@ -502,6 +655,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 		     "and proname !~ '^(to_char|to_date|to_timestamp|to_number|to_binary_float|to_binary_double)$' "
 		     "and not (proretset or " + procedure_is_aggregate + " or " + procedure_is_window + ") ";
   routines_q += generator->routine_filter_sql();
+  routines_q += " order by 2";
   r = w.exec(routines_q);
 
   for (auto row : r) {
@@ -551,7 +705,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "'rank', 'test_rank', 'percent_rank', 'percentile_disc', 'mode', 'test_percentile_disc') "
 	     "and proname !~ '^ri_fkey_' "
 	     "and not (proretset or " + procedure_is_window + ") "
-	     "and " + procedure_is_aggregate);
+	     "and " + procedure_is_aggregate + " order by 2");
 
   for (auto row : r) {
     routine proc(row[0].as<string>(),
@@ -595,7 +749,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
                "p.oid, p.prorettype, p.proname from pg_proc p "
                "where p.prorettype::regtype::text not in "
                "('event_trigger', 'trigger', 'opaque', 'internal') "
-               "and not p.proretset and " + procedure_is_window;
+               "and not p.proretset and " + procedure_is_window +
+               " order by p.oid";
     load_extra_routine_catalog(w, q, oid2type, window_functions);
     vector<routine> kept;
     for (auto &proc : window_functions)
@@ -616,7 +771,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
                "and p.proname in ('generate_series', 'json_object_keys', "
                "'jsonb_object_keys', 'string_to_table', 'regexp_split_to_table') "
                "and p.prorettype::regtype::text not in "
-               "('event_trigger', 'trigger', 'opaque', 'internal')";
+               "('event_trigger', 'trigger', 'opaque', 'internal') "
+               "order by p.oid";
     load_extra_routine_catalog(w, q, oid2type, set_routines);
     vector<routine> kept;
     for (auto &proc : set_routines)
@@ -681,7 +837,7 @@ void schema_pqxx::load_package_members(pqxx::work &w, const std::string &nsp)
     "select n.nspname, p.pkgname, p.pkgsrc "
     "from pg_catalog.pg_package p "
     "join pg_catalog.pg_namespace n on n.oid = p.pkgnamespace "
-    "where p.pkgsrc is not null" + where);
+    "where p.pkgsrc is not null" + where + " order by n.nspname, p.pkgname");
 
   for (auto row : r) {
     string nspname = row[0].as<string>();
@@ -928,7 +1084,8 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
         "select n.nspname, p.pkgname, p.pkgsrc "
         "from pg_catalog.pg_package p "
         "join pg_catalog.pg_namespace n on n.oid = p.pkgnamespace "
-        "where n.nspname = 'sys' and p.pkgsrc is not null");
+        "where n.nspname = 'sys' and p.pkgsrc is not null "
+        "order by n.nspname, p.pkgname");
     builtin.sys_packages_loaded = true;
     for (auto row : r) {
       string schema = lower(col_text(row[0]));
@@ -1056,7 +1213,8 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
   std::string procs_q =
       "select n.nspname, p.proname, p.oid::text "
       "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
-      "where p.prokind = 'p' and n.nspname in ('sys', 'pg_catalog')";
+      "where p.prokind = 'p' and n.nspname in ('sys', 'pg_catalog') "
+      "order by p.oid";
   try {
     pqxx::result pr = w.exec(procs_q);
     for (auto row : pr) {
@@ -1082,7 +1240,7 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
   pqxx::result r = w.exec(
     "select table_name, is_insertable_into, table_type "
     "from information_schema.tables where table_schema = " +
-    w.quote(nsp));
+    w.quote(nsp) + " order by table_name");
 
   size_t first_new = tables.size();
   for (auto row : r) {
@@ -1104,7 +1262,8 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
   for (size_t ti = first_new; ti < tables.size(); ++ti) {
     table &t = tables[ti];
     string q = "select attname, atttypid, coalesce(attnotnull, false), "
-               "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false) "
+               "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false), "
+               "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
                "from pg_attribute join pg_class c on (c.oid = attrelid) "
                "join pg_namespace n on n.oid = relnamespace "
                "where not attisdropped "
@@ -1115,7 +1274,7 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
                "where cat.typtype = 'p' and (ct.oid = pg_attribute.atttypid "
                "or ct.oid = (select t2.typelem from pg_type t2 where t2.oid = pg_attribute.atttypid))) "
                "and relname = " + w.quote(t.name) +
-               " and nspname = " + w.quote(nsp);
+               " and nspname = " + w.quote(nsp) + " order by attnum";
     for (auto row : w.exec(q)) {
       sqltype *coltype = oid2type[row[1].as<OID>()];
       if (!coltype || coltype->pseudo)
@@ -1123,6 +1282,7 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
       column c(row[0].as<string>(), coltype);
       c.not_null = row[2].as<bool>();
       c.has_default = row[3].as<bool>();
+      c.type_decl = row[4].as<string>();
       t.columns().push_back(c);
     }
 
@@ -1132,7 +1292,7 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
         "where con.contype = 'f' and con.conrelid = ("
         "select oid from pg_class where relname = " + w.quote(t.name) +
         " and relnamespace = (select oid from pg_namespace where nspname = " +
-        w.quote(nsp) + "))";
+        w.quote(nsp) + ")) order by a.attname";
     for (auto row : w.exec(q)) {
       string fkcol = row[0].as<string>();
       for (auto &c : t.columns())
@@ -1159,17 +1319,88 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
   }
 }
 
+void schema_pqxx::load_test_types(pqxx::work &w, const std::string &nsp)
+{
+  if (nsp.empty())
+    return;
+  pqxx::result r = w.exec(
+    generator->type_load_query() +
+    "where typnamespace = (select oid from pg_namespace where nspname = " +
+    w.quote(nsp) + ") order by oid");
+  for (auto row : r) {
+    string name = row[0].as<string>();
+    OID oid = row[1].as<OID>();
+    if (oid2type.count(oid))
+      continue;
+    string typdelim = row[2].as<string>();
+    OID typrelid = row[3].as<OID>();
+    OID typelem = row[4].as<OID>();
+    OID typarray = row[5].as<OID>();
+    string typtype = row[6].as<string>();
+    pg_type *t = new pg_type(name, oid,
+                             typdelim.empty() ? ';' : typdelim[0],
+                             typrelid, typelem, typarray,
+                             typtype.empty() ? 'b' : typtype[0]);
+    oid2type[oid] = t;
+    name2type[name] = t;
+    types.push_back(t);
+  }
+  load_type_value_metadata(w);
+}
+
+void schema_pqxx::load_standalone_procedures(pqxx::work &w,
+                                             const std::string &nsp)
+{
+  // Refresh only the requested namespace so built-in procedures are not
+  // duplicated across reloads.
+  standalone_procedures.erase(
+    std::remove_if(standalone_procedures.begin(),
+                   standalone_procedures.end(),
+                   [&](const package_proc &pp) { return pp.schema == nsp; }),
+    standalone_procedures.end());
+  if (nsp.empty())
+    return;
+
+  pqxx::result r = w.exec(
+    "select n.nspname, p.oid::text, p.proname "
+    "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
+    "where n.nspname = " + w.quote(nsp) + " and p.prokind = 'p' "
+    "order by p.oid");
+  for (auto row : r) {
+    package_proc pp;
+    pp.schema = row[0].as<string>();
+    pp.name = row[2].as<string>();
+    pqxx::result args = w.exec(
+      "select unnest(proargtypes) from pg_proc where oid = " +
+      w.quote(row[1].as<string>()));
+    bool usable = true;
+    for (auto arow : args) {
+      auto it = oid2type.find(arow[0].as<OID>());
+      if (it == oid2type.end() || !it->second || it->second->pseudo) {
+        usable = false;
+        break;
+      }
+      pp.argtypes.push_back(it->second);
+    }
+    if (usable)
+      standalone_procedures.push_back(pp);
+  }
+}
+
 void schema_pqxx::reload_test_schema(const std::string &nsp)
 {
   if (nsp.empty())
     return;
   pqxx::work w(c);
 
+  load_test_types(w, nsp);
+
   pqxx::result r = w.exec(
     "select n.nspname, p.proname, p.prorettype, p.oid "
     "from pg_proc p "
     "join pg_namespace n on n.oid = p.pronamespace "
-    "where n.nspname = " + w.quote(nsp) + " and p.prokind = 'f'");
+    "where n.nspname = " + w.quote(nsp) + " and p.prokind = 'f' "
+    "order by p.oid");
   for (auto row : r) {
     OID oid = row[3].as<OID>();
     sqltype *rt = oid2type[row[2].as<OID>()];
@@ -1188,8 +1419,13 @@ void schema_pqxx::reload_test_schema(const std::string &nsp)
     register_routine(proc);
   }
 
+  load_standalone_procedures(w, nsp);
   load_package_members(w, nsp);
   load_test_tables(w, nsp);
+  load_cast_catalog(w);
+  if (std::find(catalog_schemas.begin(), catalog_schemas.end(), nsp) ==
+      catalog_schemas.end())
+    catalog_schemas.push_back(nsp);
 
   // register_routine()/tables growth invalidates pointers stored in the
   // catalog indexes.  Rebuild all indexes after a pre_test refresh.

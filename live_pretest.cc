@@ -11,14 +11,23 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace live_pretest {
 
 namespace {
+
+using std::map;
+using std::set;
+using std::sort;
+using std::string;
+using std::vector;
 
 struct planned_member {
   std::string name;
@@ -159,10 +168,467 @@ void add_schema_and_table(plan &p, bool oracle, const std::string &h)
   p.objects.push_back(idx_obj);
 }
 
+struct fixture_type_names {
+  bool oracle;
+  std::string i4() const { return oracle ? "number(10)" : "integer"; }
+  std::string i8() const { return oracle ? "number(19)" : "bigint"; }
+  std::string num(int p, int s) const
+  {
+    return std::string(oracle ? "number(" : "numeric(") +
+           std::to_string(p) + "," + std::to_string(s) + ")";
+  }
+  std::string vc(int n) const
+  {
+    return std::string(oracle ? "varchar2(" : "varchar(") +
+           std::to_string(n) + ")";
+  }
+  std::string ch(int n) const
+  {
+    return "char(" + std::to_string(n) + ")";
+  }
+};
+
+void add_table_fixture(plan &p, const std::string &table_name,
+                       const std::string &ddl,
+                       const std::string &rows_ddl)
+{
+  created_object table_obj;
+  table_obj.kind = "table";
+  table_obj.ident = p.test_schema + "." + table_name;
+  table_obj.ddl = ddl;
+  table_obj.drop_sql = "drop table if exists " + table_obj.ident + " cascade";
+  p.objects.push_back(table_obj);
+
+  if (!rows_ddl.empty()) {
+    created_object rows;
+    rows.kind = "fixture_dml";
+    rows.ident = table_obj.ident;
+    rows.ddl = rows_ddl;
+    p.objects.push_back(rows);
+  }
+}
+
+/// Add a small TPC-C style schema (warehouse/district/customer/item/stock/
+/// orders/new_order/order_line/history) with PK/FK constraints and deterministic
+/// seed rows.  The fixture is intentionally small but relational enough for
+/// joins, aggregates, set operations and modifying statements.
+void add_tpcc_fixtures(plan &p, bool oracle, const std::string &h)
+{
+  fixture_type_names tn{oracle};
+  const std::string s = p.test_schema + ".";
+  const std::string base = "pt" + h + "_";
+
+  const std::string warehouse = s + base + "warehouse";
+  add_table_fixture(p, base + "warehouse",
+    "create table " + warehouse + " ("
+    "w_id " + tn.i4() + " primary key check (w_id > 0), "
+    "w_ytd " + tn.num(12, 2) + " not null default 0 check (w_ytd >= 0), "
+    "w_tax " + tn.num(4, 4) + " not null default 0 check (w_tax >= 0), "
+    "w_name " + tn.vc(20) + " not null)",
+    "insert into " + warehouse + " (w_id, w_ytd, w_tax, w_name) values "
+    "(1, 300000.00, 0.0500, 'warehouse one'), "
+    "(2, 100000.00, 0.0400, 'warehouse two')");
+
+  const std::string district = s + base + "district";
+  add_table_fixture(p, base + "district",
+    "create table " + district + " ("
+    "d_id " + tn.i4() + " not null check (d_id > 0), "
+    "d_w_id " + tn.i4() + " not null check (d_w_id > 0), "
+    "d_ytd " + tn.num(12, 2) + " not null default 0 check (d_ytd >= 0), "
+    "d_tax " + tn.num(4, 4) + " not null default 0 check (d_tax >= 0), "
+    "d_name " + tn.vc(20) + " not null, "
+    "primary key (d_w_id, d_id), "
+    "foreign key (d_w_id) references " + warehouse + " (w_id))",
+    "insert into " + district +
+    " (d_id, d_w_id, d_ytd, d_tax, d_name) values "
+    "(1, 1, 30000.00, 0.0100, 'district one'), "
+    "(2, 1, 25000.00, 0.0100, 'district two'), "
+    "(1, 2, 15000.00, 0.0200, 'district three'), "
+    "(2, 2, 12000.00, 0.0200, 'district four')");
+
+  const std::string customer = s + base + "customer";
+  add_table_fixture(p, base + "customer",
+    "create table " + customer + " ("
+    "c_id " + tn.i4() + " not null check (c_id > 0), "
+    "c_d_id " + tn.i4() + " not null check (c_d_id > 0), "
+    "c_w_id " + tn.i4() + " not null check (c_w_id > 0), "
+    "c_first " + tn.vc(16) + " not null, "
+    "c_last " + tn.vc(16) + " not null, "
+    "c_credit " + tn.ch(2) + " not null, "
+    "c_balance " + tn.num(12, 2) + " not null default 0, "
+    "primary key (c_w_id, c_d_id, c_id), "
+    "foreign key (c_w_id, c_d_id) references " + district +
+    " (d_w_id, d_id))",
+    "insert into " + customer +
+    " (c_id, c_d_id, c_w_id, c_first, c_last, c_credit, c_balance) values "
+    "(1, 1, 1, 'John', 'Smith', 'GC', 100.00), "
+    "(2, 1, 1, 'Jane', 'Doe', 'BC', 50.00), "
+    "(1, 2, 1, 'Alice', 'Lee', 'GC', 75.00), "
+    "(2, 2, 1, 'Bob', 'Ray', 'GC', 0.00), "
+    "(1, 1, 2, 'Carol', 'Kim', 'GC', 25.00), "
+    "(2, 2, 2, 'Dave', 'Ng', 'BC', 10.00)");
+
+  const std::string item = s + base + "item";
+  add_table_fixture(p, base + "item",
+    "create table " + item + " ("
+    "i_id " + tn.i4() + " primary key check (i_id > 0), "
+    "i_name " + tn.vc(24) + " not null, "
+    "i_price " + tn.num(5, 2) + " not null check (i_price >= 0), "
+    "i_data " + tn.vc(50) + ")",
+    "insert into " + item + " (i_id, i_name, i_price, i_data) values "
+    "(1, 'item one', 12.50, 'data one'), "
+    "(2, 'item two', 8.75, 'data two'), "
+    "(3, 'item three', 3.25, 'data three'), "
+    "(4, 'item four', 22.00, 'data four')");
+
+  const std::string stock = s + base + "stock";
+  add_table_fixture(p, base + "stock",
+    "create table " + stock + " ("
+    "s_i_id " + tn.i4() + " not null check (s_i_id > 0), "
+    "s_w_id " + tn.i4() + " not null check (s_w_id > 0), "
+    "s_quantity " + tn.i4() + " not null check (s_quantity >= 0), "
+    "s_dist_01 " + tn.ch(24) + " not null, "
+    "s_data " + tn.vc(50) + ", "
+    "primary key (s_w_id, s_i_id), "
+    "foreign key (s_i_id) references " + item + " (i_id), "
+    "foreign key (s_w_id) references " + warehouse + " (w_id))",
+    "insert into " + stock +
+    " (s_i_id, s_w_id, s_quantity, s_dist_01, s_data) values "
+    "(1, 1, 50, 'dist one', 'stock one'), "
+    "(2, 1, 30, 'dist two', 'stock two'), "
+    "(3, 1, 15, 'dist three', 'stock three'), "
+    "(1, 2, 20, 'dist four', 'stock four'), "
+    "(4, 2, 5, 'dist five', 'stock five')");
+
+  const std::string orders = s + base + "orders";
+  add_table_fixture(p, base + "orders",
+    "create table " + orders + " ("
+    "o_id " + tn.i4() + " not null check (o_id > 0), "
+    "o_d_id " + tn.i4() + " not null check (o_d_id > 0), "
+    "o_w_id " + tn.i4() + " not null check (o_w_id > 0), "
+    "o_c_id " + tn.i4() + " not null check (o_c_id > 0), "
+    "o_entry_d date not null, "
+    "o_ol_cnt " + tn.i4() + " not null check (o_ol_cnt >= 0), "
+    "primary key (o_w_id, o_d_id, o_id), "
+    "foreign key (o_w_id, o_d_id, o_c_id) references " + customer +
+    " (c_w_id, c_d_id, c_id))",
+    "insert into " + orders +
+    " (o_id, o_d_id, o_w_id, o_c_id, o_entry_d, o_ol_cnt) values "
+    "(1, 1, 1, 1, date '2024-01-15', 2), "
+    "(2, 1, 1, 2, date '2024-01-16', 1), "
+    "(1, 2, 1, 1, date '2024-01-17', 3), "
+    "(2, 2, 2, 2, date '2024-01-18', 1)");
+
+  const std::string new_order = s + base + "new_order";
+  add_table_fixture(p, base + "new_order",
+    "create table " + new_order + " ("
+    "no_o_id " + tn.i4() + " not null check (no_o_id > 0), "
+    "no_d_id " + tn.i4() + " not null check (no_d_id > 0), "
+    "no_w_id " + tn.i4() + " not null check (no_w_id > 0), "
+    "primary key (no_w_id, no_d_id, no_o_id), "
+    "foreign key (no_w_id, no_d_id, no_o_id) references " + orders +
+    " (o_w_id, o_d_id, o_id))",
+    "insert into " + new_order + " (no_o_id, no_d_id, no_w_id) values "
+    "(1, 1, 1), (2, 1, 1),(1, 2, 1)");
+
+  const std::string order_line = s + base + "order_line";
+  add_table_fixture(p, base + "order_line",
+    "create table " + order_line + " ("
+    "ol_o_id " + tn.i4() + " not null check (ol_o_id > 0), "
+    "ol_d_id " + tn.i4() + " not null check (ol_d_id > 0), "
+    "ol_w_id " + tn.i4() + " not null check (ol_w_id > 0), "
+    "ol_number " + tn.i4() + " not null check (ol_number > 0), "
+    "ol_i_id " + tn.i4() + " not null check (ol_i_id > 0), "
+    "ol_quantity " + tn.i4() + " not null check (ol_quantity > 0), "
+    "ol_amount " + tn.num(6, 2) + " not null check (ol_amount >= 0), "
+    "primary key (ol_w_id, ol_d_id, ol_o_id, ol_number), "
+    "foreign key (ol_w_id, ol_d_id, ol_o_id) references " + orders +
+    " (o_w_id, o_d_id, o_id), "
+    "foreign key (ol_i_id) references " + item + " (i_id))",
+    "insert into " + order_line +
+    " (ol_o_id, ol_d_id, ol_w_id, ol_number, ol_i_id, ol_quantity, ol_amount) values "
+    "(1, 1, 1, 1, 1, 5, 62.50), "
+    "(1, 1, 1, 2, 2, 2, 17.50), "
+    "(2, 1, 1, 1, 3, 4, 13.00), "
+    "(1, 2, 1, 1, 1, 1, 12.50)");
+
+  const std::string history = s + base + "history";
+  add_table_fixture(p, base + "history",
+    "create table " + history + " ("
+    "h_c_id " + tn.i4() + " not null check (h_c_id > 0), "
+    "h_c_d_id " + tn.i4() + " not null check (h_c_d_id > 0), "
+    "h_c_w_id " + tn.i4() + " not null check (h_c_w_id > 0), "
+    "h_d_id " + tn.i4() + " not null check (h_d_id > 0), "
+    "h_w_id " + tn.i4() + " not null check (h_w_id > 0), "
+    "h_date date not null, "
+    "h_amount " + tn.num(6, 2) + " not null check (h_amount >= 0), "
+    "h_data " + tn.vc(24) + ", "
+    "primary key (h_c_id, h_c_d_id, h_c_w_id, h_date))",
+    "insert into " + history +
+    " (h_c_id, h_c_d_id, h_c_w_id, h_d_id, h_w_id, h_date, h_amount, h_data) values "
+    "(1, 1, 1, 1, 1, date '2024-01-15', 12.50, 'payment'), "
+    "(2, 1, 1, 1, 1, date '2024-01-16', 8.75, 'payment')");
+}
+
+bool fixture_type_allowed(const std::string &base, bool oracle)
+{
+  static const std::set<std::string> common = {
+    "int2", "int4", "int8", "numeric", "float4", "float8",
+    "varchar", "bpchar", "text", "date", "timestamp", "time"
+  };
+  if (common.count(base))
+    return true;
+  if (oracle)
+    return false;
+  // PostgreSQL-specific scalar types with well-defined value domains.
+  static const std::set<std::string> pg_only = {
+    "bool", "timetz", "interval", "uuid", "json", "bytea"
+  };
+  return pg_only.count(base) != 0;
+}
+
+struct random_col {
+  std::string name;
+  std::string decl;
+  type_value::spec spec;
+  bool nullable = true;
+};
+
+std::string fixture_decl_for_type(const std::string &base, bool oracle,
+                                  std::mt19937_64 &rng,
+                                  type_value::spec &spec)
+{
+  type_value::builtin_spec(base, spec);
+  auto pick = [&](int lo, int hi) -> int {
+    std::uniform_int_distribution<int> d(lo, hi);
+    return d(rng);
+  };
+  if (base == "int2")
+    return oracle ? "number(5)" : "smallint";
+  if (base == "int4")
+    return oracle ? "number(10)" : "integer";
+  if (base == "int8")
+    return oracle ? "number(19)" : "bigint";
+  if (base == "numeric") {
+    int p = pick(5, 12);
+    int s = pick(0, std::min(4, p - 2));
+    spec.precision = p;
+    spec.scale = s;
+    return std::string(oracle ? "number(" : "numeric(") +
+           std::to_string(p) + "," + std::to_string(s) + ")";
+  }
+  if (base == "float4")
+    return oracle ? "binary_float" : "real";
+  if (base == "float8")
+    return oracle ? "binary_double" : "double precision";
+  if (base == "varchar") {
+    int len = pick(8, 64);
+    spec.length = len;
+    return std::string(oracle ? "varchar2(" : "varchar(") +
+           std::to_string(len) + ")";
+  }
+  if (base == "bpchar") {
+    int len = pick(2, 16);
+    spec.length = len;
+    return "char(" + std::to_string(len) + ")";
+  }
+  if (base == "text")
+    return oracle ? "clob" : "text";
+  if (base == "date")
+    return "date";
+  if (base == "timestamp")
+    return "timestamp";
+  if (base == "time")
+    return "time";
+  if (base == "timetz")
+    return "timetz";
+  if (base == "bool")
+    return "boolean";
+  if (base == "interval")
+    return "interval";
+  if (base == "uuid")
+    return "uuid";
+  if (base == "json")
+    return "json";
+  if (base == "bytea")
+    return "bytea";
+  spec.kind = type_value::family::unknown;
+  return "text";
+}
+
+void add_random_table_fixtures(plan &p, bool oracle,
+                               const catalog_snapshot *catalog,
+                               const std::string &h,
+                               std::mt19937_64 &rng)
+{
+  vector<catalog_type> candidates;
+  set<string> seen;
+  if (catalog) {
+    for (const auto &ct : catalog->types) {
+      string base = ct.base.empty()
+          ? type_value::canonical_name(ct.ddl_name) : ct.base;
+      if (!fixture_type_allowed(base, oracle) || seen.count(base))
+        continue;
+      seen.insert(base);
+      catalog_type copy = ct;
+      copy.base = base;
+      if (copy.spec.kind == type_value::family::unknown) {
+        type_value::spec built;
+        if (!type_value::builtin_spec(base, built))
+          continue;
+        copy.spec = built;
+      }
+      candidates.push_back(copy);
+    }
+  }
+  if (candidates.empty()) {
+    static const char *fallback[] = {
+      "int4", "int8", "numeric", "varchar", "bpchar", "date", "timestamp"
+    };
+    for (const char *b : fallback) {
+      if (!fixture_type_allowed(b, oracle))
+        continue;
+      catalog_type ct;
+      ct.ddl_name = b;
+      ct.base = b;
+      type_value::builtin_spec(b, ct.spec);
+      candidates.push_back(ct);
+    }
+  }
+  if (candidates.empty())
+    return;
+  sort(candidates.begin(), candidates.end(),
+       [](const catalog_type &a, const catalog_type &b) {
+         return a.base < b.base;
+       });
+
+  auto pick = [&](int lo, int hi) -> int {
+    std::uniform_int_distribution<int> d(lo, hi);
+    return d(rng);
+  };
+
+  int table_count = 2 + pick(0, 1);
+  vector<string> table_names;
+  int parent_rows = 0;
+  string s = p.test_schema + ".";
+  string base_prefix = "pt" + h + "_rt";
+
+  for (int ti = 0; ti < table_count; ++ti) {
+    string table_name = base_prefix + std::to_string(ti + 1);
+    string ident = s + table_name;
+
+    vector<random_col> cols;
+    random_col id_col;
+    id_col.name = "id";
+    id_col.decl = oracle ? "number(10)" : "integer";
+    type_value::builtin_spec("int4", id_col.spec);
+    id_col.nullable = false;
+    cols.push_back(id_col);
+
+    int ncols = pick(3, 5);
+    for (int ci = 0; ci < ncols; ++ci) {
+      const catalog_type &ct = candidates[static_cast<size_t>(pick(
+          0, static_cast<int>(candidates.size()) - 1))];
+      random_col col;
+      col.name = "c" + std::to_string(ci + 1);
+      col.decl = fixture_decl_for_type(ct.base, oracle, rng, col.spec);
+      if (col.spec.kind == type_value::family::unknown &&
+          col.spec.labels.empty())
+        continue;
+      col.nullable = pick(0, 3) != 0;
+      cols.push_back(col);
+    }
+
+    vector<string> col_ddls;
+    vector<string> col_names;
+    for (const auto &c : cols) {
+      col_ddls.push_back(c.name + " " + c.decl +
+                         (c.nullable ? "" : " not null"));
+      col_names.push_back(c.name);
+    }
+    string child_fk_ddl;
+    string child_fk_col;
+    if (ti > 0 && !table_names.empty()) {
+      child_fk_col = "parent_id";
+      string parent_ident = s + table_names.front();
+      child_fk_ddl = ", " + child_fk_col + " " +
+          (oracle ? "number(10)" : "integer") +
+          " check (" + child_fk_col + " > 0), foreign key (" +
+          child_fk_col + ") references " + parent_ident + " (id)";
+      col_names.push_back(child_fk_col);
+    }
+
+    std::ostringstream ddl;
+    ddl << "create table " << ident << " (";
+    for (size_t i = 0; i < col_ddls.size(); ++i) {
+      if (i)
+        ddl << ", ";
+      ddl << col_ddls[i];
+    }
+    ddl << ", primary key (id), check (id > 0)" << child_fk_ddl << ")";
+
+    int rows = pick(5, 8);
+    if (ti == 0)
+      parent_rows = rows;
+    std::ostringstream dml;
+    dml << "insert into " << ident << " (";
+    for (size_t i = 0; i < col_names.size(); ++i) {
+      if (i)
+        dml << ", ";
+      dml << col_names[i];
+    }
+    dml << ") values ";
+    for (int ri = 1; ri <= rows; ++ri) {
+      if (ri > 1)
+        dml << ", ";
+      dml << "(" << ri;
+      for (size_t ci = 1; ci < cols.size(); ++ci) {
+        const random_col &c = cols[ci];
+        if (c.nullable && pick(0, 3) == 0) {
+          dml << ", null";
+          continue;
+        }
+        type_value::mode m = pick(0, 2) == 0
+            ? type_value::mode::boundary : type_value::mode::normal;
+        string lit = type_value::literal(c.spec, rng, m);
+        if (lit.empty()) {
+          dml << ", null";
+          continue;
+        }
+        // Oracle treats '' as NULL, which violates NOT NULL columns; use a
+        // non-empty boundary value there instead.
+        if (oracle && !c.nullable && lit == "''")
+          lit = "'x'";
+        string base = type_value::canonical_name(c.decl);
+        bool needs_cast = (base == "date" || base == "timestamp" ||
+                           base == "timestamptz" || base == "time" ||
+                           base == "timetz" || base == "interval");
+        if (needs_cast)
+          dml << ", cast(" << lit << " as " << c.decl << ")";
+        else
+          dml << ", " << lit;
+      }
+      if (!child_fk_col.empty()) {
+        int limit = std::max(1, parent_rows);
+        int fk = pick(1, limit);
+        if (pick(0, 4) == 0)
+          dml << ", null";
+        else
+          dml << ", " << fk;
+      }
+      dml << ")";
+    }
+
+    add_table_fixture(p, table_name, ddl.str(), dml.str());
+    table_names.push_back(table_name);
+  }
+}
+
 } // namespace
 
 plan build_plan(std::uint64_t seed, bool oracle_mode,
-                const std::string &test_schema)
+                const std::string &test_schema,
+                const catalog_snapshot *catalog)
 {
   plan p;
   p.oracle_mode = oracle_mode;
@@ -265,6 +731,13 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
     p.objects.push_back(trg);
   }
 
+  // Design phase pre_test: relational base fixtures (TPC-C style) and
+  // catalog-driven random CREATE/INSERT tables.  These are appended after the
+  // fixed contract objects above so existing scenario identifiers stay stable.
+  add_tpcc_fixtures(p, oracle_mode, h);
+  std::mt19937_64 fixture_rng(seed ^ 0x9e3779b97f4a7c15ULL);
+  add_random_table_fixtures(p, oracle_mode, catalog, h, fixture_rng);
+
   return p;
 }
 
@@ -301,11 +774,12 @@ std::string option_value(int argc, char *argv[])
 result run(std::uint64_t seed, bool oracle_mode,
            const std::string &test_schema,
            const std::function<void(const std::string &stmt)> &execute,
-           const std::function<void(const std::string &nsp)> &refresh)
+           const std::function<void(const std::string &nsp)> &refresh,
+           const catalog_snapshot *catalog)
 {
   result res;
   res.seed = seed;
-  plan p = build_plan(seed, oracle_mode, test_schema);
+  plan p = build_plan(seed, oracle_mode, test_schema, catalog);
   res.test_schema = p.test_schema;
 
   try {
@@ -337,16 +811,28 @@ result run(std::uint64_t seed, bool oracle_mode,
   return res;
 }
 
+cleanup_report cleanup_checked(
+    const result &r,
+    const std::function<void(const std::string &stmt)> &execute)
+{
+  cleanup_report report;
+  if (!r.active)
+    return report;
+  report.attempted = true;
+  try {
+    execute("drop schema if exists " + r.test_schema + " cascade");
+  } catch (const std::exception &e) {
+    report.drop_ok = false;
+    report.error = e.what();
+    /* cleanup is best-effort; the disposable test DB owns leftovers. */
+  }
+  return report;
+}
+
 void cleanup(const result &r,
              const std::function<void(const std::string &stmt)> &execute)
 {
-  if (!r.active)
-    return;
-  try {
-    execute("drop schema if exists " + r.test_schema + " cascade");
-  } catch (const std::exception &) {
-    /* cleanup is best-effort; the disposable test DB owns leftovers. */
-  }
+  (void)cleanup_checked(r, execute);
 }
 
 } // namespace live_pretest

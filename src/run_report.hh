@@ -50,6 +50,12 @@ struct query_record {
   bool result_checked = false;
   std::string result_digest;
   std::string result_preview;
+  // Generic repeatability is not an independent result oracle. Keep its
+  // optional second execution and tri-state outcome separate.
+  std::string repeatability_outcome = "not_checked";
+  std::string repeatability_detail;
+  std::string repeatability_second_digest;
+  std::string repeatability_second_sqlstate;
   /// Built-in catalog target ids covered by this execution (if any).
   std::vector<std::string> target_ids;
   std::vector<std::string> syntax_selected;

@@ -36,7 +36,8 @@ P0 回归：C++ fake DUT 检查碰撞、超长标识符、部分创建、重连/
 文件：`prod.hh`、`result_verify.*`、`dut.hh`、`postgres.cc`、`scenario_prods.*`、`sqlsmith.cc`。语义合同随 AST 节点生成，再由 host 检查实际值。
 
 - [x] 第一小步：`select_norec_count_pair`（WHERE COUNT vs CASE SUM）及 `select_tlp_count_pair`（总数 vs TRUE/FALSE/UNKNOWN 分区计数），只从本轮普通整型夹具挑选确定性谓词，同一语句单快照返回两列真实值，由 C++ 主机严格比对。注入错误计数、NULL、分数和形状异常全部失败。计数关系不是全量 TLP，也没有真库验收。
-- [ ] 结果捕获增加按列类型、NULL 标志、长度边界及值编码；限定最大行数和字节数，超限标 INCONCLUSIVE。无序结果按多重集比较，保留重复项；有序比较仅在完整确定顺序时适用。禁止把稳定错误和普通重复性称为正确性。
+- [x] 同一服务器通用重复性：结果按列类型 OID、NULL 标志、长度和值字节编码，限定一万行、8 MiB（额外 bag 捕获）；超限/缺失或第二次运行错误标 INCONCLUSIVE，后一种另按实际 SQLSTATE 分类。无序结果精确多重集比较（含重复行），保留 ordered digest 供诊断。已通过 CPU 夹具重排、类型/NULL/重复/字节边界与人为碰撞负例；真库尚未复验。
+- [ ] 真正的 ORDER BY 顺序 oracle、基于 catalog 的易变函数/同一快照证明、跨引擎类型归一化和完整独立行集合语义 oracle；禁止把稳定错误和普通重复性称为正确性。
 - [ ] 在 `query_spec` AST 上构造同一快照多查询 group：TLP WHERE 的全结果行袋等于 TRUE/FALSE/UNKNOWN 三个分支的 UNION ALL 行袋；NoREC 优化 WHERE 计数 vs 不含 WHERE 的显式 CASE 扫描计数。只允许 total deterministic predicate；防止 volatility、LIMIT/FETCH/OFFSET、DISTINCT ON、unordered window/aggregate 等造成假阳。
 - [ ] DQP（实际不同执行计划）在同一隔离快照下切换合法优化策略/索引；执行前后记录 EXPLAIN，计划未变化只能算 INCONCLUSIVE。无序 query 排序变动不视为错误。
 - [ ] 聚合、DISTINCT、GROUP BY/HAVING、OUTER JOIN 各有专门前提和 oracle；例如全局 COUNT/SUM 可按分区合并，NULL/重复/空集行为显式建模。不把浮点累计舍入、未指定排序、不同 collation/session 设置的合法差异当数据库 bug。

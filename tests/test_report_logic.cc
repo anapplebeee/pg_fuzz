@@ -155,6 +155,9 @@ try {
   ok.elapsed_ms = 0.5;
   ok.syntax_candidates = {"where/omitted", "where/included", "limit/included"};
   ok.syntax_selected = {"where/included"};
+  ok.repeatability_outcome = "inconclusive";
+  ok.repeatability_detail = "exact row bag exceeds capture budget";
+  ok.repeatability_second_digest = "second-diagnostic-digest";
   rep.query(ok);
   for (int i = 0; i < 2; ++i) {
     query_record bad;
@@ -272,6 +275,10 @@ try {
           "result digest serialized in queries.jsonl");
   require(contains(qlines, "\"result_preview\": \"0\""),
           "result preview serialized in queries.jsonl");
+  require(contains(qlines, "\"repeatability_outcome\": \"inconclusive\"") &&
+          contains(qlines, "\"repeatability_detail\": \"exact row bag exceeds capture budget\"") &&
+          contains(qlines, "\"repeatability_second_digest\": \"second-diagnostic-digest\""),
+          "repeatability evidence preserved independently of result_checked");
   require(contains(qlines, "\"rng_state_before\": \"state-0\""),
           "rng state before serialized for unexpected errors");
   require(std::filesystem::exists(rep.run_dir() + "/rng_state.initial"),

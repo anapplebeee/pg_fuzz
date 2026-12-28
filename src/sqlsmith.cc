@@ -418,7 +418,7 @@ int main(int argc, char *argv[])
       "    --max-srf-rows=N     bound generate_series rows per SRF call (default 200)" << endl <<
       "    --max-family-shape=N cap identical normalized shapes per family (default 8; 0 disables)" << endl <<
       "    --weight-cap=N       cap effective family weight in fair scheduling (default 4)" << endl <<
-      "    --result-check=MODE  off | repeatability (default; re-execute rollback SELECT/DML to compare results)" << endl <<
+      "    --result-check=MODE  off | repeatability (default; rollback SELECT/DML exact row-bag or affected-count check)" << endl <<
       "    --metadata-refresh-every=N reload test schema metadata every N scheduled statements (default 1000; 0 disables)" << endl <<
       "    --fixture-reset-every=N replay fixture inserts every N scheduled statements (experimental; default 0)" << endl <<
       "    --concurrent-sessions=N run N additional PostgreSQL connections concurrently every K scheduled queries (default 0)" << endl <<
@@ -1318,8 +1318,10 @@ int main(int argc, char *argv[])
       long queries_generated = 0;
       long scheduled_queries = 0;
       long generation_failures = 0;
-      long repeat_checked = 0;
+      long repeat_attempted = 0;
+      long repeat_matched = 0;
       long repeat_mismatches = 0;
+      long repeat_inconclusive = 0;
       long metadata_refreshes = 0;
       long metadata_refresh_failures = 0;
       long fixture_resets = 0;
@@ -1410,27 +1412,64 @@ int main(int argc, char *argv[])
             rec.status = "ok";
             result_verify::statement_kind stmt_kind =
                 result_verify::statement_kind::other;
+            std::string repeatability_skip_reason;
             if (result_verify::repeatability_eligible(
                     family, sql_text, autocommit, rec.result_checked,
-                    result_check_mode, &stmt_kind)) {
+                    result_check_mode, &stmt_kind, &repeatability_skip_reason)) {
               dut_exec_result second =
                   ensure_dut()->execute(sql_text, autocommit);
               restore_search_path_if_needed(sql_text);
-              ++repeat_checked;
+              ++repeat_attempted;
               std::string detail;
-              if (!result_verify::results_match(result, second, detail)) {
+              const auto comparison = result_verify::compare_repeatability(
+                  result, second, detail);
+              rec.repeatability_outcome = result_verify::comparison_name(comparison);
+              rec.repeatability_detail = detail;
+              rec.repeatability_second_digest = second.digest;
+              rec.repeatability_second_sqlstate = second.sqlstate;
+              rec.check_kind = result_verify::check_kind_for(stmt_kind);
+              if (comparison == result_verify::comparison::matched) {
+                ++repeat_matched;
+              } else if (comparison == result_verify::comparison::mismatched) {
                 rec.status = "result_mismatch";
                 rec.message = detail;
-                rec.check_kind = result_verify::check_kind_for(stmt_kind);
-                rec.result_digest = second.digest;
-                rec.result_preview = second.first_row;
                 ++repeat_mismatches;
+              } else {
+                ++repeat_inconclusive;
+                // An oversized/missing result is not a semantic finding.
+                // A failed re-execution remains a real SQL error, classified
+                // by its own SQLSTATE rather than hidden or called a mismatch.
+                if (!second.ok) {
+                  if (second.broken)
+                    reporter.note_broken_connection();
+                  rec.sqlstate = second.sqlstate;
+                  rec.message = detail;
+                  if (second.timeout)
+                    rec.status = "timeout";
+                  else {
+                    const auto cls = run_report::classify_error(
+                        second.sqlstate, second.message, family.rfind("oracle_", 0) == 0);
+                    switch (cls) {
+                    case run_report::error_class::expected:
+                      rec.status = "expected_error"; break;
+                    case run_report::error_class::timeout:
+                      rec.status = "timeout"; break;
+                    case run_report::error_class::environmental:
+                      rec.status = "environmental_error"; break;
+                    default:
+                      rec.status = "unexpected_error"; break;
+                    }
+                  }
+                }
+              }
+              if (rec.status != "ok") {
                 if (getenv("SQLSMITH_PRINT_ERROR_QUERY") ||
                     options.count("verbose")) {
-                  cerr << "\n--- RESULT MISMATCH ---\n" << sql_text
-                       << "\n--- " << rec.message << "\n";
+                  cerr << "\n--- REPEATABILITY " << rec.repeatability_outcome << " ---\n"
+                       << sql_text << "\n--- " << rec.message << "\n";
                 }
-                dut::failure failure_to_log(rec.message, "RESULT_MISMATCH");
+                dut::failure failure_to_log(rec.message,
+                    rec.status == "result_mismatch" ? "RESULT_MISMATCH" : rec.sqlstate);
                 for (auto l : loggers)
                   try {
                     l->error(*gen, failure_to_log);
@@ -1439,6 +1478,8 @@ int main(int argc, char *argv[])
                          << e.what() << endl;
                   }
               }
+            } else {
+              rec.repeatability_detail = repeatability_skip_reason;
             }
             if (rec.status == "ok")
               for (auto l : loggers)
@@ -1864,7 +1905,11 @@ int main(int argc, char *argv[])
         ostringstream st;
         st << "{\"mode\": \""
            << result_verify::check_mode_token(result_check_mode)
-           << "\", \"repeatability_checked\": " << repeat_checked
+           << "\", \"comparison\": \"bounded_exact_row_multiset_or_affected_count\""
+           << ", \"repeatability_attempted\": " << repeat_attempted
+           << ", \"repeatability_checked\": " << repeat_matched + repeat_mismatches
+           << ", \"repeatability_matched\": " << repeat_matched
+           << ", \"repeatability_inconclusive\": " << repeat_inconclusive
            << ", \"result_mismatches\": " << repeat_mismatches << "}";
         extra += ",\n\"result_verification\": " + st.str();
       }

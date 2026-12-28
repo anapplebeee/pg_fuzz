@@ -4,6 +4,7 @@
 #ifndef DUT_HH
 #define DUT_HH
 #include <chrono>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -68,9 +69,10 @@ struct dut_exec_result {
   long rows = -1;
   double elapsed_ms = 0;
   /// Result-value capture for value verification (libpq driver).  digest is
-  /// an order- and boundary-sensitive 64-bit hash of every returned cell;
-  /// scalar_value/first_row keep enough text to diagnose self-check mismatches
-  /// and differential comparison without retaining unbounded result sets.
+  /// an order- and boundary-sensitive 64-bit diagnostic hash of returned
+  /// cells, not a semantic equality oracle. The bounded exact row bag below
+  /// is used for same-server result repeatability; incomplete capture is
+  /// explicitly inconclusive.
   bool has_result_set = false;
   long columns = -1;
   bool scalar_is_null = true;
@@ -79,7 +81,14 @@ struct dut_exec_result {
   // First two typed-null-aware cells of the first result row. Sufficient for
   // the small host-side count contracts; never infer equality from delimiters.
   std::vector<dut_result_cell> first_cells;
+  bool scalar_complete = true;
+  bool first_cells_complete = true;
   std::string digest;
+  // A sorted vector of unambiguously encoded rows, preserving duplicates
+  // and NULL versus empty text. OIDs are comparable within the same server.
+  std::vector<std::uint32_t> column_type_oids;
+  std::vector<std::string> exact_row_bag;
+  bool exact_row_bag_complete = false;
 };
 
 struct dut_base {

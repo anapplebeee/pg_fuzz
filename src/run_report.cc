@@ -416,6 +416,10 @@ void reporter::query(const query_record &record)
                  << json_escape(record.result_digest)
                  << ", \"result_preview\": "
                  << json_escape(record.result_preview)
+                 << ", \"repeatability_outcome\": " << json_escape(record.repeatability_outcome)
+                 << ", \"repeatability_detail\": " << json_escape(record.repeatability_detail)
+                 << ", \"repeatability_second_digest\": " << json_escape(record.repeatability_second_digest)
+                 << ", \"repeatability_second_sqlstate\": " << json_escape(record.repeatability_second_sqlstate)
                  << ", \"target_ids\": [";
     for (size_t ti = 0; ti < record.target_ids.size(); ++ti) {
       if (ti)

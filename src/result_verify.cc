@@ -3,7 +3,10 @@
 
 #include "result_verify.hh"
 
+#include <algorithm>
 #include <cctype>
+#include <iomanip>
+#include <stdexcept>
 #include <cstring>
 #include <sstream>
 #include <unordered_set>
@@ -217,18 +220,6 @@ bool volatile_token_prefix(const std::string &word)
   return false;
 }
 
-bool is_explain_without_runtime_counters(const std::vector<token> &tokens)
-{
-  if (tokens.empty() || tokens[0].text != "explain")
-    return false;
-  for (const auto &t : tokens) {
-    if (!t.word)
-      continue;
-    if (t.text == "analyze" || t.text == "buffers" || t.text == "timing")
-      return false;
-  }
-  return true;
-}
 
 } // namespace
 
@@ -414,34 +405,65 @@ bool contains_volatile_construct(const std::string &sql)
 
 bool repeatability_eligible(const std::string &family, const std::string &sql,
                             bool autocommit, bool already_result_checked,
-                            check_mode mode, statement_kind *kind_out)
+                            check_mode mode, statement_kind *kind_out,
+                            std::string *reason_out)
 {
+  if (reason_out)
+    reason_out->clear();
+  auto skip = [&](const char *why) {
+    if (reason_out)
+      *reason_out = why;
+    return false;
+  };
   if (kind_out)
     *kind_out = statement_kind::other;
   if (mode != check_mode::repeatability)
-    return false;
-  if (autocommit || already_result_checked)
-    return false;
+    return skip("disabled");
+  if (autocommit)
+    return skip("autocommit");
+  if (already_result_checked)
+    return skip("independent_contract");
   if (family == "transaction_dml_lifecycle")
-    return false;
+    return skip("stateful_lifecycle");
   std::string trimmed = trim(sql);
   if (trimmed.empty())
-    return false;
+    return skip("empty_sql");
   std::vector<token> tokens = lex_sql(trimmed);
   if (tokens.empty())
-    return false;
+    return skip("empty_sql");
   if (!is_single_statement_tokens(tokens))
-    return false;
-  if (tokens[0].text == "explain" &&
-      !is_explain_without_runtime_counters(tokens))
-    return false;
+    return skip("multiple_statements");
+  // No proof of a total order or deterministic tied-row selection is
+  // available for generic arbitrary SQL. These forms may legally return a
+  // different bag even over unchanged data. Keep generating/executing them;
+  // only the generic repeatability assertion is skipped.
+  if (tokens[0].text == "explain")
+    return skip("plan_text_not_data_result");
+  static const std::unordered_set<std::string> order_dependent = {
+      "limit", "offset", "fetch", "rownum", "over", "array_agg",
+      "string_agg", "json_agg", "jsonb_agg", "json_object_agg",
+      "jsonb_object_agg", "json_arrayagg", "json_objectagg", "xmlagg",
+      "listagg", "group_concat", "array_collect"
+  };
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (!tokens[i].word)
+      continue;
+    if (order_dependent.count(tokens[i].text))
+      return skip("order_dependent_membership_or_value");
+    if ((tokens[i].text == "first" || tokens[i].text == "last") &&
+        i+1 < tokens.size() && tokens[i+1].text == "(")
+      return skip("order_dependent_membership_or_value");
+    if (tokens[i].text == "distinct" && i+1 < tokens.size() &&
+        tokens[i+1].word && tokens[i+1].text == "on")
+      return skip("order_dependent_membership_or_value");
+  }
   statement_kind kind = classify_tokens(tokens);
   if (kind != statement_kind::query && kind != statement_kind::dml)
-    return false;
+    return skip("not_query_or_dml");
   // DDL can hide in writable CTEs; classification already rejects non-DML
   // heads, and any top-level statement with multiple statements was rejected.
   if (contains_volatile_tokens(trimmed, tokens))
-    return false;
+    return skip("volatile_or_stateful");
   if (kind_out)
     *kind_out = kind;
   return true;
@@ -514,13 +536,14 @@ bool check_result_contract(const dut_exec_result &result,
     return false;
   }
   if (contract == result_contract_kind::scalar_one) {
-    if (result.columns == 1 && !result.scalar_is_null &&
+    if (result.columns == 1 && result.scalar_complete && !result.scalar_is_null &&
         result.scalar_value == "1")
       return true;
     detail = "assertion requires exactly one non-null cell equal to 1";
     return false;
   }
-  if (result.columns != 2 || result.first_cells.size() != 2) {
+  if (result.columns != 2 || !result.first_cells_complete ||
+      result.first_cells.size() != 2) {
     detail = "count oracle requires exactly two cells";
     return false;
   }
@@ -537,12 +560,141 @@ bool check_result_contract(const dut_exec_result &result,
   return true;
 }
 
-bool results_match(const dut_exec_result &first,
-                   const dut_exec_result &second,
-                   std::string &detail)
+result_set_capture::result_set_capture(dut_exec_result &out, long rows,
+                                         const std::vector<std::uint32_t> &types,
+                                         std::size_t max_rows,
+                                         std::size_t max_bytes)
+    : out_(out), max_bytes_(max_bytes)
+{
+  if (rows < 0)
+    throw std::invalid_argument("negative result row count");
+  out_.has_result_set = true;
+  out_.rows = rows;
+  out_.columns = static_cast<long>(types.size());
+  out_.column_type_oids = types;
+  out_.scalar_is_null = true;
+  out_.scalar_value.clear();
+  out_.scalar_complete = true;
+  out_.first_cells.clear();
+  out_.first_cells_complete = true;
+  out_.first_row.clear();
+  out_.exact_row_bag.clear();
+  out_.exact_row_bag_complete = static_cast<std::size_t>(rows) <= max_rows;
+  hash("R" + std::to_string(rows) + "C" +
+       std::to_string(out_.columns) + ";");
+}
+
+void result_set_capture::hash(std::string_view bytes)
+{
+  for (unsigned char c : bytes) {
+    digest_ ^= c;
+    digest_ *= 1099511628211ULL;
+  }
+}
+
+void result_set_capture::disable_bag()
+{
+  out_.exact_row_bag_complete = false;
+  out_.exact_row_bag.clear();
+  row_data_.clear();
+}
+
+void result_set_capture::add_bag(std::string_view bytes)
+{
+  if (!out_.exact_row_bag_complete)
+    return;
+  // Avoid unsigned overflow and any extra unbounded concatenated copy.
+  if (bytes.size() > max_bytes_ - bag_bytes_) {
+    disable_bag();
+    return;
+  }
+  row_data_.append(bytes);
+  bag_bytes_ += bytes.size();
+}
+
+void result_set_capture::cell(bool is_null, std::string_view bytes)
+{
+  if (row_ >= out_.rows || col_ >= out_.columns)
+    throw std::logic_error("result capture shape mismatch");
+  if (is_null)
+    bytes = {};
+  const std::string prefix = is_null ? "N;" :
+      "V" + std::to_string(bytes.size()) + ":";
+  hash(prefix);
+  add_bag(prefix);
+  if (!is_null) {
+    hash(bytes);
+    hash(";");
+    add_bag(bytes);
+    add_bag(";");
+  }
+  if (row_ == 0) {
+    // Preserve exact scalar contracts when small. A large/truncated cell
+    // can never become a successful scalar/count assertion.
+    if (col_ < 2) {
+      const std::size_t diagnostic_limit = std::min<std::size_t>(max_bytes_, 65536);
+      const bool complete = bytes.size() <= diagnostic_limit;
+      const std::string value(bytes.substr(0, diagnostic_limit));
+      out_.first_cells.push_back({is_null, value});
+      out_.first_cells_complete &= complete;
+      if (col_ == 0) {
+        out_.scalar_is_null = is_null;
+        out_.scalar_value = value;
+        out_.scalar_complete = complete;
+      }
+    }
+    auto append_preview = [&](std::string_view part) {
+      const std::size_t room = 512 - out_.first_row.size();
+      out_.first_row.append(part.substr(0, room));
+      if (part.size() > room)
+        preview_truncated_ = true;
+    };
+    if (col_)
+      append_preview("|");
+    append_preview(is_null ? std::string_view("NULL") : bytes);
+  }
+  ++col_;
+}
+
+void result_set_capture::end_row()
+{
+  if (row_ >= out_.rows || col_ != out_.columns)
+    throw std::logic_error("result capture row shape mismatch");
+  if (out_.exact_row_bag_complete)
+    out_.exact_row_bag.push_back(std::move(row_data_));
+  row_data_.clear();
+  ++row_;
+  col_ = 0;
+}
+
+void result_set_capture::finish()
+{
+  if (row_ != out_.rows || col_ != 0)
+    throw std::logic_error("incomplete result capture");
+  if (out_.exact_row_bag_complete)
+    std::sort(out_.exact_row_bag.begin(), out_.exact_row_bag.end());
+  if (preview_truncated_)
+    out_.first_row += "...";
+  std::ostringstream out;
+  out << std::hex << std::setfill('0') << std::setw(16) << digest_;
+  out_.digest = out.str();
+}
+
+const char *comparison_name(comparison value)
+{
+  switch (value) {
+    case comparison::matched: return "matched";
+    case comparison::mismatched: return "mismatched";
+    default: return "inconclusive";
+  }
+}
+
+comparison compare_repeatability(const dut_exec_result &first,
+                                 const dut_exec_result &second,
+                                 std::string &detail)
 {
   detail.clear();
-  if (!second.ok) {
+  if (!first.ok || !second.ok) {
     std::ostringstream msg;
     msg << "repeatability re-execution failed";
     if (!second.sqlstate.empty())
@@ -550,33 +702,50 @@ bool results_match(const dut_exec_result &first,
     if (!second.message.empty())
       msg << ": " << second.message;
     detail = msg.str();
-    return false;
+    return comparison::inconclusive;
+  }
+  if (first.rows < 0 || second.rows < 0) {
+    detail = "repeatability affected/result row count unavailable";
+    return comparison::inconclusive;
   }
   if (first.rows != second.rows) {
-    std::ostringstream msg;
-    msg << "repeatability row count changed: first=" << first.rows
-        << " second=" << second.rows;
-    detail = msg.str();
-    return false;
+    detail = "repeatability row count changed: first=" + std::to_string(first.rows) +
+             " second=" + std::to_string(second.rows);
+    return comparison::mismatched;
   }
   if (first.has_result_set != second.has_result_set ||
       first.columns != second.columns) {
-    std::ostringstream msg;
-    msg << "repeatability result shape changed: first=" << first.columns
-        << " second=" << second.columns;
-    detail = msg.str();
-    return false;
+    detail = "repeatability result shape changed";
+    return comparison::mismatched;
   }
-  if (first.digest != second.digest) {
-    std::ostringstream msg;
-    msg << "repeatability result digest changed";
-    if (!first.first_row.empty() || !second.first_row.empty())
-      msg << " (first row '" << first.first_row << "' vs '" << second.first_row
-          << "')";
-    detail = msg.str();
-    return false;
+  // No RETURNING/result set: this is an affected-row count check only.
+  if (!first.has_result_set)
+    return comparison::matched;
+  if (first.columns < 0 || first.column_type_oids.size() !=
+      static_cast<size_t>(first.columns) || second.column_type_oids.size() !=
+      static_cast<size_t>(second.columns) ||
+      std::find(first.column_type_oids.begin(), first.column_type_oids.end(), 0) !=
+          first.column_type_oids.end() ||
+      std::find(second.column_type_oids.begin(), second.column_type_oids.end(), 0) !=
+          second.column_type_oids.end()) {
+    detail = "repeatability result column types unavailable";
+    return comparison::inconclusive;
   }
-  return true;
+  if (first.column_type_oids != second.column_type_oids) {
+    detail = "repeatability result column types changed";
+    return comparison::mismatched;
+  }
+  if (!first.exact_row_bag_complete || !second.exact_row_bag_complete ||
+      first.exact_row_bag.size() != static_cast<size_t>(first.rows) ||
+      second.exact_row_bag.size() != static_cast<size_t>(second.rows)) {
+    detail = "repeatability exact row bag unavailable or exceeds capture budget";
+    return comparison::inconclusive;
+  }
+  if (first.exact_row_bag != second.exact_row_bag) {
+    detail = "repeatability exact row multiset changed";
+    return comparison::mismatched;
+  }
+  return comparison::matched;
 }
 
 } // namespace result_verify

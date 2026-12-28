@@ -3,6 +3,7 @@
 #include "package_meta.hh"
 #include "server_version.hh"
 #include "skip_filter.hh"
+#include "result_verify.hh"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -27,67 +28,24 @@ static regex e_syntax("ERROR:  syntax error at or near(\n|.)*");
 
 namespace {
 
-std::string fnv_hex(const std::string &bytes)
-{
-  std::uint64_t h = 1469598103934665603ULL;
-  for (unsigned char c : bytes) {
-    h ^= c;
-    h *= 1099511628211ULL;
-  }
-  std::ostringstream out;
-  out << std::hex << std::setfill('0') << std::setw(16) << h;
-  return out.str();
-}
-
-std::string truncate_text(const std::string &text, size_t limit = 512)
-{
-  if (text.size() <= limit)
-    return text;
-  return text.substr(0, limit) + "...";
-}
-
-/// Capture a deterministic, boundary-sensitive digest of all returned cells
-/// plus the first row/scalar for diagnostics.  The digest encodes nulls and
-/// length-prefixes each value so "a|b" and "a","b" cannot collide.
+/// Preserve the legacy ordered digest for diagnostics, but compare the
+/// bounded exact row bag, not a hash or the DB's incidental row order.
 void capture_result(PGresult *res, dut_exec_result &out)
 {
-  int nrows = PQntuples(res);
-  int ncols = PQnfields(res);
-  out.has_result_set = true;
-  out.columns = ncols;
-  out.rows = nrows;
-  std::ostringstream canonical;
-  canonical << "R" << nrows << "C" << ncols << ";";
-  std::ostringstream first;
-  for (int r = 0; r < nrows; ++r) {
-    for (int c = 0; c < ncols; ++c) {
-      bool is_null = PQgetisnull(res, r, c) != 0;
-      std::string value = is_null ? "" : std::string(PQgetvalue(res, r, c),
-                                                      PQgetlength(res, r, c));
-      if (is_null) {
-        canonical << "N;";
-      } else {
-        canonical << "V" << value.size() << ":" << value << ";";
-      }
-      if (r == 0) {
-        if (c < 2)
-          out.first_cells.push_back({is_null, value});
-        if (c)
-          first << "|";
-        first << (is_null ? "NULL" : value);
-      }
-      if (r == 0 && c == 0) {
-        out.scalar_is_null = is_null;
-        out.scalar_value = is_null ? "" : value;
-      }
+  const int rows = PQntuples(res), cols = PQnfields(res);
+  std::vector<std::uint32_t> types;
+  for (int c = 0; c < cols; ++c)
+    types.push_back(PQftype(res, c));
+  result_verify::result_set_capture capture(out, rows, types);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const bool is_null = PQgetisnull(res, r, c) != 0;
+      capture.cell(is_null, is_null ? std::string_view{} :
+          std::string_view(PQgetvalue(res, r, c), PQgetlength(res, r, c)));
     }
+    capture.end_row();
   }
-  if (nrows == 0 || ncols == 0) {
-    out.scalar_is_null = true;
-    out.scalar_value.clear();
-  }
-  out.first_row = truncate_text(first.str());
-  out.digest = fnv_hex(canonical.str());
+  capture.finish();
 }
 
 // Parse PostgreSQL array output such as "{1,2}" into integers.  Used by

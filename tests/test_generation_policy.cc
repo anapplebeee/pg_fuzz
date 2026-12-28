@@ -3,10 +3,17 @@
 /// SQL shape normalization/limiting, fair family scheduling, target rotation
 /// and generic result repeatability checks.
 
+// This test suite intentionally uses assert as its failure mechanism;
+// keep the checks active in Release/RelWithDebInfo CMake builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <random>
 #include <string>
 
@@ -275,6 +282,22 @@ void test_result_verify()
   assert(!eligible("transaction_dml_lifecycle", "select 1"));
   assert(!eligible("select_simple", "create table t(a int)"));
 
+  assert(eligible("select_query", "select a from t order by a"));
+  assert(eligible("select_query", "select 'limit', \"offset\" from t /* fetch */"));
+  assert(!eligible("select_query", "select a from t order by a limit 5"));
+  assert(!eligible("select_query", "select * from (select a from t offset 1) q"));
+  assert(!eligible("select_query", "select a from t fetch first 5 rows only"));
+  assert(!eligible("select_query", "select distinct on (a) a,b from t"));
+  assert(!eligible("select_query", "select rownum from t"));
+  assert(!eligible("select_query", "select row_number() over (order by a) from t"));
+  assert(!eligible("select_query", "select array_agg(a) from t"));
+  assert(!eligible("select_query", "select string_agg(a, ',') from t"));
+  assert(!eligible("explain", "explain select * from t"));
+  std::string skip_reason;
+  assert(!result_verify::repeatability_eligible("select_query", "select * from t limit 1",
+       false, false, result_verify::check_mode::repeatability, nullptr, &skip_reason));
+  assert(skip_reason == "order_dependent_membership_or_value");
+
   // Independent count-pair contract: compare the two returned cells in C++,
   // reject altered answer, shape, NULL, and fractional values.
   const std::string norec = result_verify::count_oracle_sql(
@@ -309,30 +332,90 @@ void test_result_verify()
   assert(result_verify::contains_volatile_construct(
       "select pg_catalog.gs_password_deadline()"));
 
-  dut_exec_result r1;
-  r1.ok = true;
-  r1.rows = 2;
-  r1.columns = 1;
-  r1.has_result_set = true;
-  r1.digest = "abc";
-  r1.first_row = "1";
-  dut_exec_result r2 = r1;
+  using comparison = result_verify::comparison;
+  auto capture = [](const std::vector<std::vector<dut_result_cell>> &rows,
+                    const std::vector<std::uint32_t> &types,
+                    size_t max_rows = 10000, size_t max_bytes = 8*1024*1024) {
+    dut_exec_result result;
+    result_verify::result_set_capture builder(result, static_cast<long>(rows.size()),
+                                               types, max_rows, max_bytes);
+    for (const auto &row : rows) {
+      for (const auto &cell : row)
+        builder.cell(cell.is_null, cell.value);
+      builder.end_row();
+    }
+    builder.finish();
+    return result;
+  };
+  const std::vector<dut_result_cell> a = {{false, "a|b"}, {true, ""}};
+  const std::vector<dut_result_cell> b = {{false, std::string("x\0y", 3)}, {false, ""}};
+  auto r1 = capture({a, b, a}, {25, 25});
+  auto r2 = capture({b, a, a}, {25, 25});
   std::string detail;
-  assert(result_verify::results_match(r1, r2, detail));
+  assert(r1.digest != r2.digest); // incidental row order changes diagnostic hash
+  assert(r1.first_row != r2.first_row);
+  assert(result_verify::compare_repeatability(r1, r2, detail) == comparison::matched);
   assert(detail.empty());
-  r2.digest = "def";
-  assert(!result_verify::results_match(r1, r2, detail));
-  assert(detail.find("digest") != std::string::npos);
+  r2 = capture({b, a, b}, {25, 25});
+  assert(result_verify::compare_repeatability(r1, r2, detail) == comparison::mismatched);
+  assert(detail.find("multiset") != std::string::npos); // duplicate multiplicity
+  r2.digest = r1.digest; // forced digest equality must not mask changed bag
+  assert(result_verify::compare_repeatability(r1, r2, detail) == comparison::mismatched);
+
+  // Same flattened first-row preview ("a|b|c"), different cell boundaries.
+  auto left = capture({{{false,"a|b"}, {false,"c"}}}, {25,25});
+  auto right = capture({{{false,"a"}, {false,"b|c"}}}, {25,25});
+  assert(left.first_row == right.first_row);
+  assert(result_verify::compare_repeatability(left, right, detail) == comparison::mismatched);
+  left = capture({{{true,""}}}, {25});
+  right = capture({{{false,"NULL"}}}, {25});
+  assert(left.first_row == right.first_row);
+  assert(result_verify::compare_repeatability(left, right, detail) == comparison::mismatched);
+  right = capture({{{false,""}}}, {25});
+  assert(result_verify::compare_repeatability(left, right, detail) == comparison::mismatched);
+  left = capture({{{false,"1"}}}, {23});
+  right = capture({{{false,"1"}}}, {25});
+  assert(result_verify::compare_repeatability(left, right, detail) == comparison::mismatched);
+  assert(detail.find("types") != std::string::npos);
+  right = capture({{{false,"1"}}}, {0});
+  assert(result_verify::compare_repeatability(left, right, detail) == comparison::inconclusive);
+  assert(result_verify::check_result_contract(left, result_contract_kind::scalar_one, detail));
+
+  // Streaming ordered hash remains byte-compatible with its old encoding.
+  std::uint64_t hash = 1469598103934665603ULL;
+  for (unsigned char c : std::string("R1C1;V1:1;")) {
+    hash ^= c;
+    hash *= 1099511628211ULL;
+  }
+  std::ostringstream legacy;
+  legacy << std::hex << std::setfill('0') << std::setw(16) << hash;
+  assert(left.digest == legacy.str());
+
+  // A large value clipped to "1" must never accidentally satisfy an assertion.
+  auto incomplete = capture({{{false,"12345"}}}, {23}, 1, 1);
+  assert(!incomplete.exact_row_bag_complete && incomplete.exact_row_bag.empty());
+  assert(incomplete.scalar_value == "1" && !incomplete.scalar_complete);
+  assert(!result_verify::check_result_contract(incomplete, result_contract_kind::scalar_one, detail));
+  assert(result_verify::compare_repeatability(incomplete, incomplete, detail) == comparison::inconclusive);
+  incomplete = capture({a, b, a}, {25,25}, 2, 100);
+  assert(!incomplete.exact_row_bag_complete && incomplete.exact_row_bag.empty());
+  assert(result_verify::compare_repeatability(r1, incomplete, detail) == comparison::inconclusive);
   r2 = r1;
-  r2.rows = 3;
-  assert(!result_verify::results_match(r1, r2, detail));
+  r2.rows = 4;
+  assert(result_verify::compare_repeatability(r1, r2, detail) == comparison::mismatched);
   assert(detail.find("row count") != std::string::npos);
   r2 = r1;
   r2.ok = false;
   r2.sqlstate = "57014";
   r2.message = "canceling statement due to statement timeout";
-  assert(!result_verify::results_match(r1, r2, detail));
+  assert(result_verify::compare_repeatability(r1, r2, detail) == comparison::inconclusive);
   assert(detail.find("re-execution failed") != std::string::npos);
+  dut_exec_result dml1, dml2;
+  assert(result_verify::compare_repeatability(dml1, dml2, detail) == comparison::inconclusive);
+  dml1.rows = dml2.rows = 10;
+  assert(result_verify::compare_repeatability(dml1, dml2, detail) == comparison::matched);
+  dml2.rows = 9;
+  assert(result_verify::compare_repeatability(dml1, dml2, detail) == comparison::mismatched);
 }
 
 void test_server_version_selection()

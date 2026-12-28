@@ -46,7 +46,7 @@
 - `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
 - `--legacy-self-check`：重新启用 6 个旧版固定期望值自校验家族（默认关闭，避免固定 SQL 骨架限制随机形状；目录目标结果校验与通用重复执行校验仍默认开启）。
-- `--result-check=off|repeatability`（默认 `repeatability`）：在同一 DUT 上回滚重放单条 `SELECT`/DML 并比较列结构、结果摘要与首行；不一致记为 `result_mismatch`。
+- `--result-check=off|repeatability`（默认 `repeatability`）：在同一 DUT 回滚重放符合条件的单条 `SELECT`/DML，并比较精确行多重集或已知受影响行数；捕获不足标 inconclusive，摘要和首行仅用于诊断。
 - `--max-sql-bytes=N`（默认 32768，0 关闭）、`--max-relations=N`（8）、`--max-from-items=N`（4）、`--max-select-items=N`（8）、`--max-srf-rows=N`（200）：单条语句复杂度预算。
 - `--max-family-shape=N`（默认 8，0 关闭）、`--weight-cap=N`（默认 4）：SQL 归一化形状限频与加权公平调度上限（含 timeout 冷却）。
 - `--metadata-refresh-every=N`（默认 1000，0 关闭）：每 N 条调度语句重载测试 schema 元数据；`--fixture-reset-every=N`（实验性，默认 0）：每 N 条调度语句按依赖顺序回放夹具 DELETE/INSERT。
@@ -147,7 +147,7 @@ Redis 后端是独立的、无第三方依赖的 RESP2 实现，面向 standalon
 - `rng_state.initial` 与 `repro/error-<index>.sql` / `.rngstate`：失败语句及其生成前 RNG 状态，用于复现；
 - `pre_test_fixture.sql`、`pre_test_objects.json`、`post_test_cleanup.json`：夹具与清理台账证据。
 
-带返回值校验的家族会将 `result_checked` 置为 true；执行器要求结果恰好为单行标量且值为 `1`，否则将语句记为 `result_mismatch` 并累加 `result_mismatches`。默认 `--result-check=repeatability` 还会在同一驱动上回滚重放符合条件的单条 `SELECT`/DML，比较列布局、结果摘要与首行；时间/随机/序列/`pg_export_snapshot`/咨询锁/`tablesample`、`pg_stat_*`/`pg_ls_*`/`pg_current_*`/`v$*` 目录或会话视图、`ora_dbms_random`/`ora_dbms_output` 等有状态包函数、autocommit 语句、多语句块与旧版自校验家族会跳过；统计位于 `summary.json` 的 `result_verification`。
+带返回值校验的家族会将 `result_checked` 置为 true；执行器检查所声明的标量或主机端计数字段关系。默认 `--result-check=repeatability` 另外在同一驱动上回滚重放符合条件的单条 `SELECT`/DML，比较精确列类型和保留重复、NULL 的行多重集，或已知受影响行数；时间/随机/序列/`pg_export_snapshot`/咨询锁/`tablesample`、`pg_stat_*`/`pg_ls_*`/`pg_current_*`/`v$*` 目录或会话视图、`ora_dbms_random`/`ora_dbms_output` 等有状态包函数、autocommit 语句、多语句块与旧版自校验家族会跳过；LIMIT/OFFSET/FETCH、DISTINCT ON、ROWNUM、窗口函数及顺序相关聚合缺乏确定性的排序/选行前提时也跳过通用重复性断言（仍生成并执行 SQL）；EXPLAIN 文本另行验证。多重集捕获上限一万行、8 MiB 编码数据，超限或未知结果标 inconclusive。第二次执行错误据实际 SQLSTATE 分类，不冒充语义 mismatch。`repeatability_attempted` 是总尝试数，`repeatability_checked` 仅含有结论的比较；匹配、差异、未判定分列。统计位于 `summary.json` 的 `result_verification`，逐 SQL 证据保存在 `queries.jsonl`。重复性不是独立正确性或 ORDER BY 顺序验证。
 
 报告与证据写入前会脱敏 libpq 连接串中的 `password=...`（包括带引号值）。
 

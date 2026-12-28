@@ -42,7 +42,13 @@ target_sources(sqlsmith PRIVATE
         src/parser/base_parser.cc src/parser/base_parser.hh
         src/parser/pg_parser.cc src/parser/pg_parser.hh
         src/parser/ivory_oracle_parser.cc src/parser/ivory_oracle_parser.hh
-        src/parser/parser_abi.h)
+        src/parser/parser_abi.h
+        src/redis_protocol.cc src/redis_protocol.hh
+        src/redis_client.cc src/redis_client.hh
+        src/redis_catalog.cc src/redis_catalog.hh
+        src/redis_model.cc src/redis_model.hh
+        src/redis_generator.cc src/redis_generator.hh
+        src/redis_fuzz.cc src/redis_fuzz.hh)
 
 target_include_directories(sqlsmith PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -182,6 +188,13 @@ if (BUILD_TESTING)
     endif ()
     add_test(NAME parser_layer_unit COMMAND test_parser_layer)
 
+    sqlsmith_add_unit_test(test_redis_unit
+        tests/test_redis.cc
+        src/redis_protocol.cc src/redis_catalog.cc src/redis_model.cc
+        src/redis_generator.cc src/skip_filter.cc src/package_meta.cc
+        src/live_pretest.cc src/type_value.cc src/builtin_catalog.cc)
+    add_test(NAME redis_unit COMMAND test_redis_unit)
+
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
         add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"
@@ -198,6 +211,9 @@ if (BUILD_TESTING)
             "$<TARGET_FILE:sqlsmith>")
         add_test(NAME oracle_diff_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_oracle_diff.py")
+        add_test(NAME redis_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_redis_cli.py"
+            "$<TARGET_FILE:sqlsmith>")
         add_test(NAME coverage_report_unit COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_coverage_report.py")
     endif ()

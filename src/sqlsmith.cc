@@ -31,6 +31,7 @@ using boost::regex_match;
 #include "family_scheduler.hh"
 #include "result_verify.hh"
 #include "target_rotation.hh"
+#include "redis_fuzz.hh"
 #include "relmodel.hh"
 #include "schema.hh"
 #include "gitrev.h"
@@ -354,7 +355,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|redis-key-prefix)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -370,6 +371,8 @@ int main(int argc, char *argv[])
   if (options.count("help")) {
     cerr <<
       "    --target=connstr     postgres database to send queries to" << endl <<
+      "    --target=redis://host:port[/db] use the Redis backend (implies --generator=redis)" << endl <<
+      "    --redis-key-prefix=STR key prefix for Redis runs (default sqlsmith_redis_<seed>_<pid>)" << endl <<
 #ifdef HAVE_LIBSQLITE3
       "    --sqlite=URI         SQLite database to send queries to" << endl <<
 #endif
@@ -398,12 +401,12 @@ int main(int argc, char *argv[])
       "    --allow-database=NAME comma-separated exact database names for the gate" << endl <<
       "    --statement-timeout-ms=N override DUT statement_timeout (default 2000)" << endl <<
       "    --minimize=FILE      minimize a failing SQL file against --target and exit" << endl <<
-      "    --generator=NAME     select generator: pg | ivorysql_oracle | opengauss | oracle" << endl <<
+      "    --generator=NAME     select generator: pg | ivorysql_oracle | opengauss | oracle | redis" << endl <<
       "    --skip-ivory-unsupported with --generator=oracle, skip families IvorySQL does not support" << endl <<
       "    --include-ivory-unsupported with --generator=ivorysql_oracle, also emit known-unsupported families for probing" << endl <<
       "    --legacy-self-check  re-enable fixed-expectation self-check families (disabled by default)" << endl <<
       "    --target-rotate=0|1  rotate builtin catalog targets by least-use (default 1)" << endl <<
-      "    --skip-file=PATH     load skip rules (function/package_function/proc/feature, one per line)" << endl <<
+      "    --skip-file=PATH     load skip rules (function/package_function/proc/feature/command, one per line)" << endl <<
       "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (PostgreSQL and Oracle-compatible modes)" << endl <<
       "    --builtin-inventory=PATH write the live built-in catalog inventory JSON to PATH" << endl <<
       "    --max-sql-bytes=N    reject generated SQL longer than N bytes (default 32768; 0 disables budget)" << endl <<
@@ -433,6 +436,9 @@ int main(int argc, char *argv[])
     dump_grammar_coverage(cout);
     return 0;
   }
+
+  if (redis::is_redis_invocation(options))
+    return redis::run_redis_fuzz(options);
 
   if (options.count("skip-ivory-unsupported")) {
     if (!options.count("generator") || options["generator"] != "oracle") {

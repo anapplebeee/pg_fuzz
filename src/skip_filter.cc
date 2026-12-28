@@ -145,6 +145,11 @@ bool category_kind(const std::string &token, rule_kind &out)
     out = rule_kind::family;
     return true;
   }
+  if (token == "command" || token == "cmd" ||
+      token == "redis_command" || token == "redis-command") {
+    out = rule_kind::command;
+    return true;
+  }
   return false;
 }
 
@@ -224,6 +229,7 @@ bool kind_compatible(rule_kind rk, kind k)
   case rule_kind::any:
     return true;
   case rule_kind::family:
+  case rule_kind::command:
     return false;
   }
   return false;
@@ -525,6 +531,13 @@ void list::parse(std::istream &in, const std::string &source_name)
         if (r.pattern.find('.') != std::string::npos)
           fail(line_no, "feature/family name must not be qualified");
       }
+      if (ck == rule_kind::command) {
+        if (r.has_signature)
+          fail(line_no, "command rules do not take a signature");
+        if (r.pattern.find('.') != std::string::npos ||
+            split_segments(r.pattern).size() != 1)
+          fail(line_no, "command rule takes a single command name");
+      }
       if (ck == rule_kind::package &&
           split_segments(r.pattern).size() > 2)
         fail(line_no, "package rule accepts PACKAGE or SCHEMA.PACKAGE");
@@ -599,6 +612,22 @@ bool list::matches_family(const std::string &name) const
   return false;
 }
 
+bool list::skips_command(const std::string &name) const
+{
+  const std::string wanted = normalize_ident(name);
+  if (wanted.empty())
+    return false;
+  for (const auto &r : rules_) {
+    if (r.kind != rule_kind::command)
+      continue;
+    if (r.has_signature || !r.target_id.empty())
+      continue;
+    if (r.pattern == wanted)
+      return true;
+  }
+  return false;
+}
+
 bool list::skips_function(const std::string &schema,
                           const std::string &name,
                           const std::vector<std::string> &arg_types) const
@@ -635,7 +664,7 @@ bool list::sql_references_skipped(const std::string &sql) const
         std::tolower(static_cast<unsigned char>(c)));
   }
   for (const auto &r : rules_) {
-    if (r.kind == rule_kind::family)
+    if (r.kind == rule_kind::family || r.kind == rule_kind::command)
       continue;
     if (r.pattern.empty())
       continue;

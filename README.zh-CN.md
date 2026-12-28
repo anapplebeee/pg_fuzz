@@ -2,7 +2,7 @@
 
 [English](README.md) · [原始 SQLsmith 文档](README.org)
 
-`pg_fuzz` 是基于 [SQLsmith](https://github.com/anse1/sqlsmith) 的 C++ fork，面向 **PostgreSQL 16**、**IvorySQL 6.0**（PG 兼容模式和 Oracle 兼容模式）与 **openGauss**（基于 PostgreSQL 9.2 的目录和语法兼容）的确定性随机 SQL 功能测试工具。它使用 SQLsmith 原有类型化 AST 与数据库目录元数据生成 SQL，在真实一次性测试库上执行，并输出可分类、去重、复现的证据与报告。项目已移除离线/内存模拟执行架构和固定 SQL 回归语料。
+`pg_fuzz` 是基于 [SQLsmith](https://github.com/anse1/sqlsmith) 的 C++ fork，面向 **PostgreSQL 16**、**IvorySQL 6.0**（PG 兼容模式和 Oracle 兼容模式）与 **openGauss**（基于 PostgreSQL 9.2 的目录和语法兼容）的确定性随机 SQL 功能测试工具，并提供独立的 **Redis/Valkey RESP2** 后端。它使用 SQLsmith 原有类型化 AST 与数据库目录元数据生成 SQL，或基于实时服务端命令元数据生成 Redis 命令，在真实一次性测试库或测试 keyspace 上执行，并输出可分类、去重、复现的证据与报告。项目已移除离线/内存模拟执行架构和固定 SQL 回归语料。
 
 ## 架构
 
@@ -12,6 +12,7 @@
 | `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc`、`opengauss.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族、Oracle 官方语法专属家族，以及 openGauss 兼容性过滤与规则映射。 |
 | `meta_generator.*`、`dialect.*`、`server_version.*`、`ivory_oracle.*`、`oracle_official.*`、`opengauss.*` | 分层生成器策略：`meta_generator` 是方言无关基类。PostgreSQL 版本家族按高版本继承低版本组织（`pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator → meta_generator`；高版本支持低版本语法，仅覆盖版本差异），由解析后的 `select version()` 输出自动选择（`16.4` → `pg16`、`19.0` → `pg19`，更低或未知版本回退到 `pg16`/通用基类）。`ivory6_oracle_generator` 因 IvorySQL 6.0 基于 PostgreSQL 19 而继承 `pg19_generator`（`ivory6_oracle_generator → pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator → meta_generator`），并记录 IvorySQL 版本标签（如 `ivorysql_oracle_6.0`）；`opengauss_generator` 直接继承 `pg_generator`（`opengauss_generator → pg_generator → meta_generator`），仅覆盖 openGauss 9.2 基础策略差异；`oracle_official_generator` 直接继承 `meta_generator`。四个显式生成器：`pg`、`ivorysql_oracle`、`opengauss`、`oracle`（仅官方语法家族，不含 PG 基础家族）。`select version()` 带 openGauss 标记时自动选择 `opengauss`，缺少厂商标记时以 `opengauss_version()` 兜底。`test_doing` 的 DDL CREATE 语句使用随机生成的临时目标表/列，不再从系统表基表中选取。 |
 | `parser/*` | 可选的本地 SQL 语法校验层：抽象基类 `base_parser`、基于 PostgreSQL `gram.y/scan.l` 的 `pg_parser`、基于 IvorySQL `oracle_parser/ora_gram.y/ora_scan.l` 的 `ivory_oracle_parser`。两个独立的 Bison/Flex 共享库通过窄 C ABI 暴露单一入口，不连接数据库即可运行。`--parser` 仅支持 `pg` 和 `ivorysql_oracle`，`opengauss` 与 `oracle` 会被拒绝。 |
+| `redis_protocol.*`、`redis_client.*`、`redis_catalog.*`、`redis_model.*`、`redis_generator.*`、`redis_fuzz.*` | 独立的阶段一 Redis/Valkey RESP2 后端：二进制安全 RESP2 编解码、带超时/AUTH/SELECT 的 POSIX TCP 客户端、`INFO server` + `COMMAND INFO` 实时元数据、41 条安全命令的生成器与内存状态模型、确定性夹具、前缀清理以及不一致/超时后的状态重置。复用 `run_report`、`skip_filter`（`command <name>` 规则）和 CLI 证据/退出码管线；不复用 SQL parser 或 `meta_generator` 继承体系。详见 [`docs/redis-backend.md`](docs/redis-backend.md)。 |
 | `live_pretest.*`、`type_value.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 夹具（契约对象、TPC-C 风格表、目录驱动的随机 CREATE/INSERT 表）、按类型值域生成随机字面量、`pg_package.pkgsrc` 成员解析，以及将新表/类型/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
 | `run_report.*`、`sql_minimizer.*` | JSON 报告/证据、错误分类与指纹去重、连接串脱敏、delta-debugging SQL 最小化。 |
@@ -37,10 +38,10 @@
 - `--fail-on-unexpected`：存在 unexpected 错误或核验失败时非零退出。
 - `--safe-only`：按家族元数据排除管理/DCL/批量/维护等高风险家族。
 - `--require-test-db` + `--allow-database=NAME[,NAME]`：目标库名不像一次性测试库（不含 `fuzz`/`sqlsmith`/`test` 且不以 `pg_fuzz` 开头）且未显式允许时拒绝运行。
-- `--statement-timeout-ms=N`：语句超时（默认 2000ms），超时归类为 `timeout`。
+- `--statement-timeout-ms=N`：语句超时（默认 2000ms），超时归类为 `timeout`；Redis 后端中同时作为 socket 连接/读写与单条命令超时。
 - `--subquery-depth=N`：最大子查询/子链接/派生表/CTE 嵌套深度（默认 3，硬上限 64）。
 - `--grammar-coverage`：以 JSON 输出注册家族、按生成器分列的**静态注册表元数据**（`pg`、`opengauss`、`ivorysql_oracle`、`oracle`）、feature/risk/autocommit/safe-only 元数据、feature matrix 与关键字清单；其中 `coverage_semantics.runtime_measured=false`，这些计数不代表执行覆盖率。
-- `--generator=pg|ivorysql_oracle|opengauss|oracle`：显式选择生成器。不指定时，服务端报告 `ivorysql.compatible_mode=oracle` 则选择 `ivorysql_oracle`；`select version()` 报告 openGauss 则选择 `opengauss`（以 `opengauss_version()` 兜底）；否则选择 `pg`。`pg` 会根据 `select version()` 解析结果选择版本化生成器（PostgreSQL 16.4 → `pg16`、19.0 → `pg19`；高版本生成器继承低版本，在低版本策略上只覆盖版本差异）；`ivorysql_oracle` 同时记录 IvorySQL 版本标签；`opengauss` 在版本已知时记录 `opengauss_<major>.<minor>`。`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。选中的 `generator_version` 写入 `summary.json`（`database.generator_version`）与 `manifest.json`。
+- `--generator=pg|ivorysql_oracle|opengauss|oracle|redis`：显式选择生成器。不指定时，`redis://` 目标选择 `redis`；否则服务端报告 `ivorysql.compatible_mode=oracle` 选择 `ivorysql_oracle`，`select version()` 报告 openGauss 选择 `opengauss`（以 `opengauss_version()` 兜底），其余选择 `pg`。`pg` 根据 `select version()` 解析结果选择版本化生成器（PostgreSQL 16.4 → `pg16`、19.0 → `pg19`；高版本继承低版本，在低版本策略上只覆盖版本差异）；`ivorysql_oracle` 同时记录 IvorySQL 版本标签；`opengauss` 在版本已知时记录 `opengauss_<major>.<minor>`。`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。Redis 生成器通过 `--generator=redis` + `--target=redis://...` 选择（见 Redis 后端章节）。选中的 `generator_version` 写入 `summary.json`（`database.generator_version`）与 `manifest.json`。
 - `--include-ivory-unsupported`：配合 `ivorysql_oracle` 时显式生成支持矩阵中的已知不支持家族（默认过滤，避免刷屏和淹没真实缺陷）。
 - `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
@@ -52,7 +53,7 @@
 - `--concurrent-sessions=N`（默认 0，最多 32）与 `--concurrent-every=K`（默认 20）：每 K 条调度查询在 N 个额外连接上并行执行随机回滚语句；探针统计在 `adaptive_runtime` 中。
 - `--target-rotate=0|1`（默认 1）：按最少使用轮转可目标化 builtin 目录函数/package 成员，避免长跑集中在少量热点目标（已同时接入 PostgreSQL `pg_builtin_function` 家族与 Oracle 兼容 builtin 目标选择器；统计写入 `summary.json`）。
 - `--builtin-sweep`：随机阶段前对每个可目标化 builtin 目标执行一次（受 `--max-seconds` 限制），同时支持 PostgreSQL `pg_catalog` 内置函数和 Oracle 兼容内置 package/函数。
-- `--skip-file=FILE`：解析包含 `target`/`package.member`/`function`/`proc`/`feature` 条目的跳过清单，同时从随机生成与 builtin sweep 中过滤命中目标/家族。`docs/skip-known-coredump.list` 是基线 coredump 防护；`docs/skip-known-issues.list` 额外标注已记录的真实 IvorySQL Oracle 缺陷，用于收集干净基线（希望继续观察这些 bug 时不要传入）。
+- `--skip-file=FILE`：解析包含 `target`/`package.member`/`function`/`proc`/`feature` 条目的跳过清单，同时从随机生成与 builtin sweep 中过滤命中目标/家族。Redis 后端支持 `command <name>`（也可写 `cmd` / `redis_command`）跳过指定命令，其余规则类型在 Redis 后端忽略。`docs/skip-known-coredump.list` 是基线 coredump 防护；`docs/skip-known-issues.list` 额外标注已记录的真实 IvorySQL Oracle 缺陷，用于收集干净基线（希望继续观察这些 bug 时不要传入）。
 - `--parser=off|check|only`（默认 `off`）：启用对应生成器的本地 Bison/Flex 语法解析器（`pg` 用 PostgreSQL 解析器，`ivorysql_oracle` 用 IvorySQL Oracle 解析器）。`check` 在发送数据库前本地校验每条生成 SQL，非法 SQL 记为 `parser_error` 且不执行；`only` 为纯本地快速校验模式，不创建 DUT、不运行 `pre_test`/`--verify`/并发探针、不向数据库发送待测 SQL（仍需 `--target` 只读加载目录元数据）。非法 SQL 会输出 `--- PARSER ERROR ---`（含 SQLSTATE/位置/消息），写入 `queries.jsonl`/`errors.jsonl`/repro 文件并按 unexpected 统计（`--fail-on-unexpected` 非零退出），`summary.json` 的 `parser` 字段汇总 `mode/dialect/available/checked/invalid`。`--generator=oracle`、`--generator=opengauss` 与 SQLite/MonetDB 后端不支持 `--parser`，会在连接目标库前直接拒绝。
 
 ### 本地 SQL 语法解析层（Bison/Flex）
@@ -92,6 +93,24 @@ cmake --build build -j4
 ```
 
 `only` 模式将合法语句记为 `parser_ok`、非法语句记为 `parser_error`（`executed=false`）；`check` 模式走正常真库生命周期，只在 DUT 调用前拦截非法语句。语法校验只覆盖语法/词法层，不做语义或目录校验；`only` 仍需 `--target` 只读加载生成器使用的 schema 元数据。
+
+### Redis 后端（阶段一）
+
+Redis 后端是独立的、无第三方依赖的 RESP2 实现，面向 standalone Redis/Valkey 目标。完整设计、命令表、报告字段、安全规则与阶段二方向见 [`docs/redis-backend.md`](docs/redis-backend.md)。
+
+```sh
+./build/sqlsmith \
+  --generator=redis --target=redis://127.0.0.1:6379/0 \
+  --max-queries=5000 --seed=12345 \
+  --redis-key-prefix=pgfuzz_demo \
+  --evidence-dir=/tmp/pgfuzz-redis-evidence --report=/tmp/pgfuzz-redis-report.json
+```
+
+- **范围**：基于 TCP 的纯 RESP2，仅 standalone 模式（`rediss://`、Cluster/Sentinel 会被拒绝）；URI 可选 `AUTH` 与 `SELECT`。不生成 TLS、事务/Lua、阻塞命令、pub/sub、streams、TTL、`DUMP`/`RESTORE` 及管理命令。SQL 专属选项（`--parser`、`--dry-run`、`--result-check`、`--concurrent-sessions`、`--rng-state`、`--grammar-coverage`）会被拒绝。
+- **选项**：`--target=redis://[user:password@]host:port[/db]`（报告/证据中密码脱敏）、`--generator=redis`、`--redis-key-prefix=STR`（默认 `sqlsmith_redis_<seed>_<pid>`；必须使用专用临时命名空间，因为清理会删除 `<prefix>:*`）、`--pre-test=0` 跳过 5 个夹具 key、`--statement-timeout-ms` 作为 socket/命令超时；复用 `--seed`、`--max-queries`、`--max-seconds`、`--evidence-dir`、`--report`、`--fail-on-unexpected`、`--skip-file`（`command <name>`）、`--verbose`、`--dump-all-queries`、`--safe-only`（阶段一命令集本身已只包含安全命令）。
+- **命令（41 条，7 个家族）**：`redis.protocol`（`PING`、`ECHO`）、`redis.key`（`DEL`、`EXISTS`、`TYPE`、`RENAME`、`RENAMENX`）、`redis.string`（`SET`、`GET`、`STRLEN`、`APPEND`、`INCR`、`DECR`、`INCRBY`、`DECRBY`）、`redis.list`（`LPUSH`、`RPUSH`、`LPOP`、`RPOP`、`LLEN`、`LINDEX`、`LRANGE`、`LSET`、`LREM`）、`redis.hash`（`HSET`、`HGET`、`HDEL`、`HEXISTS`、`HLEN`、`HSTRLEN`）、`redis.set`（`SADD`、`SREM`、`SISMEMBER`、`SCARD`）、`redis.zset`（`ZADD`、`ZREM`、`ZCARD`、`ZSCORE`、`ZRANK`、`ZREVRANK`、`ZRANGE`）。实时 `INFO server` 与 `COMMAND INFO` 元数据在每条命令发送前校验可用性、arity 与 key 位置。
+- **模型与证据**：确定性 25-key 池（`<prefix>:f:{string,list,hash,set,zset}` 夹具 + `<prefix>:k:0..19`）驱动二进制安全值、int64 边界、更新/重复/无变化路径。内存状态模型预测每条回复与下一状态（整数解析对齐 Redis `string2ll`，包含 `DECRBY LLONG_MIN` 的检查顺序）；仅在精确匹配或错误类别匹配时提交状态；不一致/超时/断连触发前缀清理、夹具重建与模型重置。`sql` 记录包含可读命令与 RESP2 请求 hex；生成 `pre_test_fixtures.redis`、`post_test_cleanup.json`（`SCAN`+`DEL` 并复扫验证残留）、`queries.jsonl`、`errors.jsonl`、`repro/`，并在 `summary.json`/报告中输出 `redis` 字段。`--pre-test=0` 不写夹具文件。
+- **验证快照（2026-12-28，Redis 7.2.5 standalone）**：远端完整构建通过，`ctest` 12/12 通过；真库 CLI 套件（随机运行、skip `command set`、`--pre-test=0`、代理注入超时后的重连/重置）通过；6 个 seed 共 60,000 条真库查询覆盖全部 41 条命令，0 result mismatch、0 unexpected error、0 timeout，清理残留 0（`DBSIZE=0`）。10,000 条运行发现 Redis `DECRBY LLONG_MIN` 前置检查行为差异，已补齐模型与回归单测；AUTH + `SELECT` db3 冒烟同时验证了密码脱敏。
 
 ### 生命周期与场景
 
@@ -302,7 +321,7 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
 ```
 
-`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、parser_error 统计与报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_parser_layer.cc` 覆盖 `base_parser` 工厂与两个 Bison/Flex 方言解析器（合法/非法 SQL、SQLSTATE/位置/消息、PG 与 IvorySQL Oracle 语法差异、无解析层构建回退）；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。
+`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、parser_error 统计与报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_parser_layer.cc` 覆盖 `base_parser` 工厂与两个 Bison/Flex 方言解析器（合法/非法 SQL、SQLSTATE/位置/消息、PG 与 IvorySQL Oracle 语法差异、无解析层构建回退）；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_redis.cc` 覆盖 RESP2 编解码/URI/协议边界、`INFO`/`COMMAND INFO` 解析与 arity/key 校验、全部 41 条命令的模型（含边界与错误顺序、二进制安全集合）、8 个 seed 的生成器/目录仿真以及 skip-filter 的 `command` 规则；`tests/test_redis_cli.py` 覆盖 Redis 静态帮助/选项拒绝/skip-file 错误检查，并在设置 `SQLSMITH_REDIS_TARGET=redis://...` 时执行真库随机/清理、跳过命令、`--pre-test=0` 以及超时重连重置代理测试；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。默认 `ctest` 套件共 12 个测试（10 个既有 SQL/单测/CLI 测试 + `redis_unit` + `redis_cli`）。
 
 ## 目录结构与许可
 
@@ -322,6 +341,7 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 - [`src/dialect.hh`](src/dialect.hh)、[`src/dialect.cc`](src/dialect.cc)、[`src/ivory_oracle.hh`](src/ivory_oracle.hh)、[`src/ivory_oracle.cc`](src/ivory_oracle.cc)、[`src/oracle_official.hh`](src/oracle_official.hh)、[`src/oracle_official.cc`](src/oracle_official.cc)：方言生成器继承层次与生成器选择；`ivory6_oracle_generator` 继承 PostgreSQL 19 生成器链，`oracle_official_generator` 独立实现。
 - [`src/grammar_ext.cc`](src/grammar_ext.cc)、[`src/oracle_grammar.cc`](src/oracle_grammar.cc)、[`src/oracle_official_grammar.cc`](src/oracle_official_grammar.cc)：语句家族实现、共享 Oracle 家族与 Oracle 官方专属家族。
 - [`src/live_pretest.*`](src/live_pretest.cc)、[`src/type_value.*`](src/type_value.cc)、[`src/live_verify.*`](src/live_verify.cc)、[`src/run_report.*`](src/run_report.cc)、[`src/sql_minimizer.*`](src/sql_minimizer.cc)、[`src/package_meta.*`](src/package_meta.cc)、[`src/query_depth.*`](src/query_depth.cc)、[`src/keyword_manifest.*`](src/keyword_manifest.cc)、[`tools/coverage_report.py`](tools/coverage_report.py)、[`docs/lifecycle-design.md`](docs/lifecycle-design.md)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
+- [`src/redis_protocol.hh`](src/redis_protocol.hh)、[`src/redis_client.hh`](src/redis_client.hh)、[`src/redis_catalog.hh`](src/redis_catalog.hh)、[`src/redis_model.hh`](src/redis_model.hh)、[`src/redis_generator.hh`](src/redis_generator.hh)、[`src/redis_fuzz.hh`](src/redis_fuzz.hh)、[`docs/redis-backend.md`](docs/redis-backend.md)：独立 RESP2 Redis/Valkey 后端、实时目录/模型/生成器、清理与证据及设计文档。
 - [`tests/`](tests/)、[`tools/`](tools/)、[`data/`](data/)、[`docs/`](docs/)：单元/CLI 测试、分析工具、运行数据与设计文档。
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。

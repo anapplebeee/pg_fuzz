@@ -29,7 +29,8 @@ enum class rule_kind {
   package_procedure,
   procedure,          ///< standalone procedure
   package,            ///< all members of a package
-  family              ///< statement family or feature group
+  family,             ///< statement family or feature group
+  command             ///< Redis command name (used by the Redis backend)
 };
 
 struct rule {
@@ -66,6 +67,8 @@ class list {
                         const std::string &name,
                         const std::vector<std::string> &arg_types) const;
   bool matches_family(const std::string &name) const;
+  /// True when a `command <name>` rule matches a Redis command.
+  bool skips_command(const std::string &name) const;
 
   /// Convenience helpers for hand-written Oracle package templates.
   bool skips_function(const std::string &schema,

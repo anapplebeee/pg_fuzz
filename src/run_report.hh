@@ -65,7 +65,8 @@ struct error_group {
   std::string fingerprint;
   std::string sqlstate;
   std::string normalized_message;
-  std::string classification;
+  std::string classification; // first occurrence (legacy field)
+  std::map<std::string, long> classifications;
   long count = 0;
   std::string example_family;
   std::string example_sql;

@@ -142,7 +142,7 @@ Redis 后端是独立的、无第三方依赖的 RESP2 实现，面向 standalon
 
 - `manifest.json`：脱敏后的目标连接串、选项、方言、版本、种子与初始 RNG 文件路径；
 - `queries.jsonl`：流式逐条记录 SQL、family、是否执行、状态、行数、耗时、SQLSTATE、消息、`result_checked`、`result_digest`、`result_preview`，以及意外错误/结果不一致/超时记录的 `rng_state_before`；
-- `errors.jsonl`：唯一错误指纹、计数及首条 SQL/上下文（含 `example_sql_file`、`example_rng_state_file`、`example_index`）；
+- `errors.jsonl`：每行一个 JSON 错误组，与 `summary.errors` 同源，保留各分类计数及首条 SQL/上下文（含 `example_sql_file`、`example_rng_state_file`、`example_index`）；
 - `summary.json`：计数、family 矩阵（含 `result_checked`/`result_mismatches`）、核验用例、`pre_test`/`post_test` 状态、证据与复现路径及退出码；
 - `rng_state.initial` 与 `repro/error-<index>.sql` / `.rngstate`：失败语句及其生成前 RNG 状态，用于复现；
 - `pre_test_fixture.sql`、`pre_test_objects.json`、`post_test_cleanup.json`：夹具与清理台账证据。

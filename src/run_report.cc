@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -148,6 +149,45 @@ std::string json_escape(const std::string &text)
   return out.str();
 }
 
+namespace {
+
+// The summary and JSONL evidence share exactly the same serializer.
+std::string error_group_json(const error_group &g)
+{
+  std::ostringstream out;
+  out << "{\"fingerprint\": " << json_escape(g.fingerprint)
+      << ", \"sqlstate\": " << json_escape(g.sqlstate)
+      << ", \"message\": " << json_escape(g.normalized_message)
+      << ", \"classification\": " << json_escape(g.classification)
+      << ", \"classifications\": {";
+  size_t i = 0;
+  for (const auto &kv : g.classifications) {
+    if (i++) out << ", ";
+    out << json_escape(kv.first) << ": " << kv.second;
+  }
+  out << "}, \"count\": " << g.count
+      << ", \"example_family\": " << json_escape(g.example_family)
+      << ", \"example_index\": " << g.example_index
+      << ", \"example_elapsed_ms\": " << std::fixed << std::setprecision(3)
+      << g.example_elapsed_ms
+      << ", \"example_sql_file\": " << json_escape(g.example_sql_file)
+      << ", \"example_rng_state_file\": " << json_escape(g.example_rng_state_file)
+      << ", \"example_sql\": " << json_escape(g.example_sql) << "}";
+  return out.str();
+}
+
+std::string classification_for_status(const std::string &status)
+{
+  if (status == "parser_error" || status == "result_mismatch" ||
+      status == "timeout" || status == "skipped" || status == "ok")
+    return status;
+  if (status == "expected_error") return "expected";
+  if (status == "environmental_error") return "environmental";
+  return "unexpected";
+}
+
+} // namespace
+
 const char *class_name(error_class kind)
 {
   switch (kind) {
@@ -270,8 +310,12 @@ void reporter::write_text_file(const std::string &path,
                                const std::string &text) const
 {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out)
+    throw std::runtime_error("cannot open evidence output: " + path);
   out << text;
   out.close();
+  if (!out)
+    throw std::runtime_error("cannot write evidence output: " + path);
 }
 
 void reporter::begin(const run_config &config)
@@ -298,6 +342,8 @@ void reporter::begin(const run_config &config)
   if (!cfg_.evidence_root.empty()) {
     std::error_code ec;
     std::filesystem::create_directories(cfg_.evidence_root, ec);
+    if (ec)
+      throw std::runtime_error("cannot create evidence root: " + ec.message());
     std::string base = cfg_.evidence_root + "/run-" + local_stamp(now) +
                        "-" + std::to_string(
 #ifdef _WIN32
@@ -307,13 +353,18 @@ void reporter::begin(const run_config &config)
 #endif
                        );
     std::string dir = base;
-    for (int i = 1; std::filesystem::exists(dir); ++i)
+    for (int i = 1; !std::filesystem::create_directory(dir, ec); ++i) {
+      if (ec)
+        throw std::runtime_error("cannot create evidence run directory: " +
+                                 ec.message());
       dir = base + "-" + std::to_string(i);
-    std::filesystem::create_directories(dir, ec);
+    }
     run_dir_ = dir;
     cfg_.run_id = std::filesystem::path(dir).filename().string();
     queries_out_.open(dir + "/queries.jsonl",
                       std::ios::binary | std::ios::trunc);
+    if (!queries_out_)
+      throw std::runtime_error("cannot open queries evidence");
   } else if (!cfg_.report_path.empty()) {
     cfg_.run_id = "run-" + local_stamp(now);
   }
@@ -365,6 +416,8 @@ void reporter::query(const query_record &record)
                    << json_escape(record.rng_state_before);
     queries_out_ << "}\n";
     queries_out_.flush();
+    if (!queries_out_)
+      throw std::runtime_error("cannot write queries evidence");
   }
   const bool parser_error = record.status == "parser_error";
   if (!record.executed && !parser_error) {
@@ -421,12 +474,7 @@ void reporter::query(const query_record &record)
       g.fingerprint = fp;
       g.sqlstate = record.sqlstate;
       g.normalized_message = normalize_message(record.message);
-      g.classification = record.status == "parser_error" ? "parser_error"
-          : (record.status == "timeout" ? "timeout"
-          : (record.status == "result_mismatch" ? "result_mismatch"
-          : (record.status == "unexpected_error" ? "unexpected"
-             : (record.status == "environmental_error" ? "environmental"
-                : "expected"))));
+      g.classification = classification_for_status(record.status);
       g.example_family = record.family;
       g.example_sql = record.sql;
       g.example_elapsed_ms = record.elapsed_ms;
@@ -448,6 +496,7 @@ void reporter::query(const query_record &record)
       }
     }
     ++g.count;
+    ++g.classifications[classification_for_status(record.status)];
   }
 }
 
@@ -548,19 +597,7 @@ std::string reporter::summary_json(const std::string &extra_members) const
   size_t ei = 0;
   for (const auto &kv : errors_) {
     const error_group &g = kv.second;
-    out << "    {\"fingerprint\": " << json_escape(g.fingerprint)
-        << ", \"sqlstate\": " << json_escape(g.sqlstate)
-        << ", \"message\": " << json_escape(g.normalized_message)
-        << ", \"classification\": " << json_escape(g.classification)
-        << ", \"count\": " << g.count
-        << ", \"example_family\": " << json_escape(g.example_family)
-        << ", \"example_index\": " << g.example_index
-        << ", \"example_elapsed_ms\": " << std::fixed << std::setprecision(3)
-        << g.example_elapsed_ms
-        << ", \"example_sql_file\": " << json_escape(g.example_sql_file)
-        << ", \"example_rng_state_file\": "
-        << json_escape(g.example_rng_state_file)
-        << ", \"example_sql\": " << json_escape(g.example_sql) << "}"
+    out << "    " << error_group_json(g)
         << (++ei == errors_.size() ? "\n" : ",\n");
   }
   out << "  ],\n";
@@ -578,6 +615,7 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << json_escape(run_dir_.empty() ? "" : run_dir_ + "/queries.jsonl")
       << ", \"errors\": "
       << json_escape(run_dir_.empty() ? "" : run_dir_ + "/errors.jsonl")
+      << ", \"errors_format\": \"jsonl-v2\""
       << ", \"summary\": "
       << json_escape(run_dir_.empty() ? "" : run_dir_ + "/summary.json")
       << ", \"manifest\": "
@@ -603,28 +641,15 @@ std::string reporter::finish(const std::string &extra_members)
   if (queries_out_.is_open()) {
     queries_out_.flush();
     queries_out_.close();
+    if (!queries_out_)
+      throw std::runtime_error("cannot finish queries evidence");
   }
 
   std::string summary = summary_json(extra_members);
   if (!run_dir_.empty()) {
     std::ostringstream errs;
-    errs << "{\n  \"format\": \"sqlsmith-errors-v1\",\n  \"errors\": [\n";
-    size_t i = 0;
-    for (const auto &kv : errors_) {
-      const error_group &g = kv.second;
-      errs << "    " << json_escape(g.fingerprint) << ": {\"sqlstate\": "
-           << json_escape(g.sqlstate) << ", \"count\": " << g.count
-           << ", \"classification\": " << json_escape(g.classification)
-           << ", \"message\": " << json_escape(g.normalized_message)
-           << ", \"example_family\": " << json_escape(g.example_family)
-           << ", \"example_index\": " << g.example_index
-           << ", \"example_sql_file\": " << json_escape(g.example_sql_file)
-           << ", \"example_rng_state_file\": "
-           << json_escape(g.example_rng_state_file)
-           << ", \"example_sql\": " << json_escape(g.example_sql) << "}"
-           << (++i == errors_.size() ? "\n" : ",\n");
-    }
-    errs << "  ]\n}\n";
+    for (const auto &kv : errors_)
+      errs << error_group_json(kv.second) << "\n";
     write_text_file(run_dir_ + "/errors.jsonl", errs.str());
     write_text_file(run_dir_ + "/summary.json", summary);
     if (!cfg_.initial_rng_state.empty())

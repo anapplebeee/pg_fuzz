@@ -220,7 +220,7 @@ run-YYYYMMDD-HHMMSS-PID/
 ├── manifest.json              # 脱敏目标、种子、版本、方言、初始 RNG 文件
 ├── summary.json               # 汇总计数、family 矩阵、pre_test/post_test、错误组、核验
 ├── queries.jsonl              # 每条生成的语句（SQL、状态、SQLSTATE、耗时、结果摘要...）
-├── errors.jsonl               # 去重后的错误组与首条复现上下文（JSON 对象格式，文件名沿用历史约定）
+├── errors.jsonl               # 去重后的错误组与首条复现上下文（每行一个 JSON 错误组；与 summary.errors 同源；classifications 保留每一类计数）
 ├── rng_state.initial          # 运行开始时的 smith::rng 状态（--rng-state 可加载）
 ├── pre_test_fixture.sql       # pre_test 成功创建的完整 DDL/DML
 ├── pre_test_objects.json      # pre_test 对象清单

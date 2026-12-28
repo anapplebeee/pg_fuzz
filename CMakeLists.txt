@@ -201,6 +201,9 @@ if (BUILD_TESTING)
         src/live_pretest.cc src/type_value.cc src/builtin_catalog.cc)
     add_test(NAME redis_unit COMMAND test_redis_unit)
 
+    sqlsmith_add_unit_test(report_evidence_fixture
+        tests/report_evidence_fixture.cc src/run_report.cc)
+
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
         add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"
@@ -220,6 +223,9 @@ if (BUILD_TESTING)
         add_test(NAME redis_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_redis_cli.py"
             "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME baseline_evidence_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_compare_baseline.py"
+            "$<TARGET_FILE:report_evidence_fixture>")
         add_test(NAME coverage_report_unit COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_coverage_report.py")
     endif ()

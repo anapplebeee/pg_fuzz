@@ -89,7 +89,8 @@ EXTRA_DIST = \
     tests/test_query_depth.py tests/test_live_cli.py \
     tests/test_live_pretest.cc tests/test_report_logic.cc \
     tests/test_generation_policy.cc tests/test_oracle_diff.py \
-    tests/test_coverage_report.py \
+    tests/test_coverage_report.py tests/test_compare_baseline.py \
+    tests/report_evidence_fixture.cc \
     tools/coverage_report.py tools/oracle_diff.py \
     data/known.txt data/known_re.txt data/boring_sqlstates.txt \
     data/log.sql data/log-v1.0-to-v1.2.sql data/dump.xsl \

@@ -147,7 +147,7 @@ Each executed statement is classified as `ok`, `expected_error` (class `22` data
 
 - `manifest.json`: sanitized target/dialect/version/seed and initial RNG state file path;
 - `queries.jsonl`: streamed one record per generated statement (SQL, family, executed flag, status, rows, elapsed_ms, SQLSTATE, message, `result_checked`, `result_digest`, `result_preview`, and `rng_state_before` for unexpected/mismatch/timeout records);
-- `errors.jsonl`: unique error fingerprints with counts and first SQL/context including `example_sql_file`, `example_rng_state_file` and `example_index`;
+- `errors.jsonl`: one JSON error group per line, matching `summary.errors`, with per-class counts and first SQL/context including `example_sql_file`, `example_rng_state_file` and `example_index`;
 - `summary.json`: counts, family matrix (including `result_checked`/`result_mismatches`), verification cases, `pre_test`/`post_test` status, repro/evidence paths and exit code;
 - `rng_state.initial` and `repro/error-<index>.sql` / `.rngstate`: replay inputs for recorded failures and their generating RNG state;
 - `pre_test_fixture.sql`, `pre_test_objects.json`, `post_test_cleanup.json`: fixture and cleanup evidence.

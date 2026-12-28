@@ -42,6 +42,7 @@ target_sources(sqlsmith PRIVATE
         src/parser/base_parser.cc src/parser/base_parser.hh
         src/parser/pg_parser.cc src/parser/pg_parser.hh
         src/parser/ivory_oracle_parser.cc src/parser/ivory_oracle_parser.hh
+        src/parser/opengauss_parser.cc src/parser/opengauss_parser.hh
         src/parser/parser_abi.h
         src/redis_protocol.cc src/redis_protocol.hh
         src/redis_client.cc src/redis_client.hh
@@ -181,10 +182,15 @@ if (BUILD_TESTING)
         tests/test_parser_layer.cc
         src/parser/base_parser.cc
         src/parser/pg_parser.cc
-        src/parser/ivory_oracle_parser.cc)
+        src/parser/ivory_oracle_parser.cc
+        src/parser/opengauss_parser.cc)
     if (PGFUZZ_PARSER_ENABLED)
         target_link_libraries(test_parser_layer
             pgfuzz_pg_parser pgfuzz_ivory_oracle_parser)
+    endif ()
+    if (PGFUZZ_OPENGAUSS_PARSER_ENABLED)
+        target_link_libraries(test_parser_layer
+            pgfuzz_opengauss_parser)
     endif ()
     add_test(NAME parser_layer_unit COMMAND test_parser_layer)
 

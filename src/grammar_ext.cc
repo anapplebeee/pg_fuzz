@@ -197,6 +197,36 @@ string pick_catalog_role(struct scope *s)
   return pick_catalog_from(s->schema->catalog_roles, "current_user");
 }
 
+/// Return a syntactically valid role identifier for dialects (openGauss) whose
+/// ROLE positions accept a RoleId but not PostgreSQL's CURRENT_USER /
+/// SESSION_USER / CURRENT_ROLE keywords.
+string role_spec_identifier(struct scope *s)
+{
+  string role = pick_catalog_role(s);
+  if (role == "current_user" || role == "session_user" ||
+      role == "current_role")
+    return "public";
+  return role;
+}
+
+/// Pick a role reference for gram.y ROLE positions.  PostgreSQL-like dialects
+/// keep the original keyword choices; openGauss uses a catalog-backed RoleId
+/// identifier (optionally mixing public where the statement allows it).
+string role_token(struct scope *s, const vector<const char *> &pg_choices,
+                  bool allow_public)
+{
+  if (s && s->schema && s->schema->generator &&
+      !s->schema->generator->allow_role_spec_keywords()) {
+    if (allow_public && gt::probability(50))
+      return "public";
+    return role_spec_identifier(s);
+  }
+  vector<gt::node_ptr> choices;
+  for (const char *c : pg_choices)
+    choices.push_back(gt::text(c));
+  return gt::render(gt::choice(std::move(choices)));
+}
+
 string make_limit_clause(bool have_order)
 {
   ostringstream cons;
@@ -1317,8 +1347,8 @@ struct create_schema_stmt : prod {
       gt::text("create schema "), gt::text(gt::identifier("sqlsmith_schema")),
       gt::optional(gt::seq({
         gt::text(" authorization "),
-        gt::choice({ gt::text("current_user"), gt::text("current_role"),
-                     gt::text("session_user") }),
+        gt::text(role_token(s, { "current_user", "current_role",
+                                 "session_user" }, false)),
       }), 45),
       gt::optional(gt::seq({
         gt::text(" create table "), gt::text(gt::identifier("sqlsmith_sc_t")),
@@ -1613,10 +1643,8 @@ struct privilege_stmt : prod {
     scope = s;
     table *tab = pick_user_base_table(s);
     bool grant = (d6() > 3);
-    string target = gt::render(gt::choice({
-      gt::text("public"), gt::text("current_user"),
-      gt::text("session_user"),
-    }));
+    string target = role_token(s, { "public", "current_user",
+                                    "session_user" }, true);
     vector<gt::node_ptr> parts = {
       gt::text(grant ? "grant " : "revoke "),
       gt::choice({
@@ -1715,10 +1743,20 @@ struct discard_stmt : prod {
   string text;
   discard_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
+    bool sequences_ok =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_discard_sequences();
+    vector<gt::node_ptr> choices = {
+      gt::text("plans"),
+    };
+    if (sequences_ok)
+      choices.push_back(gt::text("sequences"));
+    choices.push_back(gt::text("temp"));
+    if (!sequences_ok)
+      choices.push_back(gt::text("all"));
     text = gt::render(gt::seq({
       gt::text("discard "),
-      gt::choice({ gt::text("plans"), gt::text("sequences"),
-                   gt::text("temp") }),
+      gt::choice(std::move(choices)),
     }));
   }
   virtual void out(ostream &out) { out << text; }
@@ -1798,7 +1836,16 @@ struct create_policy_stmt : prod {
         gt::seq({ gt::text(cname), gt::text(" = "), gt::text(cname) }),
       });
     };
-    int mode = d6() % 5;
+    bool allow_insert =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_insert_policy();
+    int mode;
+    if (allow_insert) {
+      mode = d6() % 5;
+    } else {
+      static const int modes[] = { 0, 1, 3, 4 };
+      mode = modes[d6() % 4];
+    }
     vector<gt::node_ptr> parts = {
       gt::text(tab.create_sql + "; create policy "),
       gt::text(gt::identifier("sqlsmith_pol")),
@@ -1860,6 +1907,18 @@ struct refresh_matview_stmt : prod {
   refresh_matview_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string name = gt::identifier("sqlsmith_mv_ref");
+    bool allow_no_data =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_refresh_matview_with_no_data();
+    gt::node_ptr refresh_clause = allow_no_data
+      ? gt::optional(gt::seq({
+          gt::text(" with "),
+          gt::choice({ gt::text("no data"), gt::text("data") }),
+        }), 40)
+      : gt::optional(gt::seq({
+          gt::text(" with "),
+          gt::text("data"),
+        }), 40);
     vector<gt::node_ptr> body = {
       gt::text("create materialized view "), gt::text(name),
       gt::text(" as "),
@@ -1869,10 +1928,7 @@ struct refresh_matview_stmt : prod {
       gt::optional(gt::text(" with no data"), 45),
       gt::text("; refresh materialized view "),
       gt::text(name),
-      gt::optional(gt::seq({
-        gt::text(" with "),
-        gt::choice({ gt::text("no data"), gt::text("data") }),
-      }), 40),
+      refresh_clause,
     };
     text = gt::render(gt::seq(std::move(body)));
   }
@@ -2388,7 +2444,16 @@ struct alter_policy_stmt : prod {
                                                   "sqlsmith_pol_alt_tbl");
     string pol = gt::identifier("sqlsmith_pol_alt");
     string ident = tab.name;
-    int role = d6() % 5;
+    bool allow_insert =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_insert_policy();
+    int role;
+    if (allow_insert) {
+      role = d6() % 5;
+    } else {
+      static const int roles[] = { 0, 1, 3, 4 };
+      role = roles[d6() % 4];
+    }
     string role_sql;
     if (role == 0) role_sql = "all";
     else if (role == 1) role_sql = "select";
@@ -2490,7 +2555,7 @@ struct alter_owner_stmt : prod {
       gt::choice({ gt::text("integer"), gt::text("text"),
                    gt::text("bigint"), gt::text("boolean") }),
       gt::text("); alter table "), gt::text(obj), gt::text(" owner to "),
-      gt::choice({ gt::text("current_user"), gt::text("session_user") }),
+      gt::text(role_token(s, { "current_user", "session_user" }, false)),
     }));
   }
   virtual void out(ostream &out) { out << text; }
@@ -2524,7 +2589,10 @@ struct alter_default_privileges_stmt : prod {
   alter_default_privileges_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     bool grant = (d6() > 2);
-    int obj_kind = d6() % 5;
+    bool schemas_ok =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_default_privileges_on_schemas();
+    int obj_kind = d6() % (schemas_ok ? 5 : 4);
     bool use_in_schema = (obj_kind != 4);
     vector<gt::node_ptr> privs;
     string obj;
@@ -2565,10 +2633,8 @@ struct alter_default_privileges_stmt : prod {
     parts.push_back(gt::text(" on "));
     parts.push_back(gt::text(obj));
     parts.push_back(gt::text(grant ? " to " : " from "));
-    string target = gt::render(gt::choice({
-      gt::text("public"), gt::text("current_user"),
-      gt::text("session_user"),
-    }));
+    string target = role_token(s, { "public", "current_user",
+                                    "session_user" }, true);
     parts.push_back(gt::text(target));
     if (grant && target != "public" && gt::probability(25))
       parts.push_back(gt::text(" with grant option"));
@@ -2759,8 +2825,16 @@ string random_sql_string(bool allow_empty = false)
   return gt::quoted_text(allow_empty ? 0 : 1, 12, allow_empty);
 }
 
-string random_user_mapping_target()
+string random_user_mapping_target(struct scope *s)
 {
+  if (s && s->schema && s->schema->generator &&
+      !s->schema->generator->allow_role_spec_keywords()) {
+    static const char *targets[] = { "current_user", "public", "user" };
+    int pick = gt::random_int(0, 3);
+    if (pick < 3)
+      return targets[pick];
+    return role_spec_identifier(s);
+  }
   static const char *targets[] = {
     "current_user", "session_user", "public", "user",
   };
@@ -2830,16 +2904,20 @@ bool allow_subscription_connect(struct scope *s)
          s->schema->generator->allow_subscription_connect_option();
 }
 
-gt::node_ptr random_subscription_options(bool for_create,
+gt::node_ptr random_subscription_options(struct scope *s, bool for_create,
                                          bool allow_connect = true)
 {
   vector<gt::node_ptr> opts;
   if (for_create) {
     if (allow_connect)
       opts.push_back(gt::text("connect = false"));
-    opts.push_back(gt::text("create_slot = false"));
+    bool create_slot_ok =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_subscription_create_slot_option();
+    if (create_slot_ok)
+      opts.push_back(gt::text("create_slot = false"));
     opts.push_back(gt::text("enabled = false"));
-    opts.push_back(gt::text("slot_name = NONE"));
+    opts.push_back(gt::text("slot_name = 'none'"));
   }
   if (gt::probability(55))
     opts.push_back(gt::text("copy_data = false"));
@@ -2900,6 +2978,10 @@ string random_literal_sql(struct scope *s, sqltype *type)
   const type_value::spec *sp = s->schema->find_type_spec(type);
   if (sp && (sp->kind != type_value::family::unknown || !sp->labels.empty())) {
     type_value::mode sample_mode = type_value::pick_mode(smith::rng, true);
+    if (sample_mode == type_value::mode::failure &&
+        sp->kind == type_value::family::floating && s->schema->generator &&
+        !s->schema->generator->allow_float_overflow_literal())
+      sample_mode = type_value::mode::boundary;
     string lit = type_value::literal(*sp, smith::rng, sample_mode);
     if (!lit.empty())
       return "cast(" + lit + " as " + type->name + ")";
@@ -3549,9 +3631,8 @@ const vector<statement_family> &base_family_table()
         parts.push_back(gt::text("; reassign owned by "));
         parts.push_back(gt::text(r));
         parts.push_back(gt::text(" to "));
-        parts.push_back(gt::choice({ gt::text("current_user"),
-                                     gt::text("session_user"),
-                                     gt::text("current_role") }));
+        parts.push_back(gt::text(role_token(
+          s, { "current_user", "session_user", "current_role" }, false)));
         return make_grammar_stmt(s, gt::seq(std::move(parts)));
       } },
     { "alter_collation", "AlterCollationStmt",
@@ -4103,7 +4184,11 @@ const vector<statement_family> &base_family_table()
         gt::node_ptr version = gt::optional(gt::seq({
           gt::text(" version '1.0'"),
         }), 35);
-        gt::node_ptr cascade = gt::optional(gt::text(" cascade"), 45);
+        bool cascade_ok =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_extension_cascade();
+        gt::node_ptr cascade =
+            gt::optional(gt::text(" cascade"), cascade_ok ? 45 : 0);
         return make_grammar_stmt(s, gt::seq({
           gt::text("create extension if not exists plpgsql "),
           gt::choice({
@@ -4345,18 +4430,21 @@ const vector<statement_family> &base_family_table()
         string srv = gt::identifier("sqlsmith_um_srv");
         string role = gt::identifier("sqlsmith_um_role");
         bool named_role = gt::probability(45);
-        string who = named_role ? role : random_user_mapping_target();
+        string who = named_role ? role : random_user_mapping_target(s);
         gt::node_ptr prefix = named_role
           ? gt::seq({ gt::text("create role "), gt::text(role),
                       gt::text("; ") })
           : gt::seq({});
+        bool ine_ok =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_user_mapping_if_not_exists();
         return make_grammar_stmt(s, gt::seq({
           prefix,
           gt::text("create foreign data wrapper "), gt::text(f),
           gt::text("; create server "), gt::text(srv),
           gt::text(" foreign data wrapper "), gt::text(f),
           gt::text("; create user mapping "),
-          gt::optional(gt::text("if not exists "), 35),
+          gt::optional(gt::text("if not exists "), ine_ok ? 35 : 0),
           gt::text("for "), gt::text(who), gt::text(" server "), gt::text(srv),
           gt::optional(gt::seq({
             gt::text(" options ("), random_fdw_options(1, 3, "mopt"),
@@ -4373,7 +4461,7 @@ const vector<statement_family> &base_family_table()
         string o0 = gt::identifier("u0", 35);
         string o1 = gt::identifier("u1", 35);
         string o2 = gt::identifier("u2", 35);
-        string who = random_user_mapping_target();
+        string who = random_user_mapping_target(s);
         return make_grammar_stmt(s, gt::seq({
           gt::text("create foreign data wrapper "), gt::text(f),
           gt::text("; create server "), gt::text(srv),
@@ -4406,7 +4494,7 @@ const vector<statement_family> &base_family_table()
       [](struct scope *s) -> shared_ptr<prod> {
         string f = gt::identifier("sqlsmith_dum_fdw");
         string srv = gt::identifier("sqlsmith_dum_srv");
-        string who = random_user_mapping_target();
+        string who = random_user_mapping_target(s);
         return make_grammar_stmt(s, gt::seq({
           gt::text("create foreign data wrapper "), gt::text(f),
           gt::text("; create server "), gt::text(srv),
@@ -4591,7 +4679,7 @@ const vector<statement_family> &base_family_table()
         auto alter_action = [&]() -> gt::node_ptr {
           vector<gt::node_ptr> actions = {
             gt::text(" set (synchronous_commit = off)"),
-            gt::text(" set (slot_name = none)"),
+            gt::text(" set (slot_name = 'none')"),
             gt::seq({ gt::text(" connection 'host=127.0.0.1 port="),
                       gt::text(to_string(gt::random_int(1, 65000))),
                       gt::text(" dbname=postgres'") }),
@@ -4611,7 +4699,7 @@ const vector<statement_family> &base_family_table()
           gt::text(" connection 'host=127.0.0.1 port="), gt::text(port),
           gt::text(" dbname=postgres' publication "), gt::text(pub1),
           gt::optional(gt::seq({ gt::text(", "), gt::text(pub2) }), 55),
-          gt::text(" with ("), random_subscription_options(true, allow_subscription_connect(s)), gt::text(")"),
+          gt::text(" with ("), random_subscription_options(s, true, allow_subscription_connect(s)), gt::text(")"),
           gt::text("; alter subscription "), gt::text(sub),
           alter_action(),
         }));
@@ -4696,7 +4784,7 @@ const vector<statement_family> &base_family_table()
           gt::text(" connection 'host=127.0.0.1 port="), gt::text(port),
           gt::text(" dbname=postgres' publication "),
           comma_join(std::move(pubs)),
-          gt::text(" with ("), random_subscription_options(true, allow_subscription_connect(s)), gt::text(")"),
+          gt::text(" with ("), random_subscription_options(s, true, allow_subscription_connect(s)), gt::text(")"),
         }));
       } },
     { "create_tablespace", "CreateTableSpaceStmt",
@@ -4761,7 +4849,7 @@ const vector<statement_family> &base_family_table()
           gt::text("create subscription "), gt::text(sub),
           gt::text(" connection 'host=/nonexistent' publication "),
           gt::text(pub), gt::text(" with ("),
-          random_subscription_options(true, allow_subscription_connect(s)),
+          random_subscription_options(s, true, allow_subscription_connect(s)),
           gt::text("); /*sqlsmith-statement-boundary*/ drop subscription "),
           gt::optional(gt::text("if exists "), 40),
           gt::text(sub),

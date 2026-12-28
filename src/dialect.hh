@@ -49,6 +49,16 @@ struct pg_generator : meta_generator {
   bool allow_role_superuser_options() const override { return true; }
   bool allow_drop_database_force() const override { return true; }
   bool allow_trigger_or_replace() const override { return true; }
+  bool allow_role_spec_keywords() const override { return true; }
+  bool allow_default_privileges_on_schemas() const override { return true; }
+  bool allow_discard_sequences() const override { return true; }
+  bool allow_extension_cascade() const override { return true; }
+  bool allow_refresh_matview_with_no_data() const override { return true; }
+  bool allow_window_frame_groups() const override { return true; }
+  bool allow_float_overflow_literal() const override { return true; }
+  bool allow_user_mapping_if_not_exists() const override { return true; }
+  bool allow_subscription_create_slot_option() const override { return true; }
+  bool allow_insert_policy() const override { return true; }
 
   std::string type_load_query() const override;
 };

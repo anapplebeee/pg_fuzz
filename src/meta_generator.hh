@@ -120,10 +120,37 @@ struct meta_generator {
   virtual bool allow_role_superuser_options() const { return false; }
   virtual bool allow_drop_database_force() const { return false; }
   virtual bool allow_trigger_or_replace() const { return false; }
+  /// PostgreSQL accepts CURRENT_USER/SESSION_USER/CURRENT_ROLE in ROLE
+  /// positions where openGauss only accepts a RoleId identifier.
+  virtual bool allow_role_spec_keywords() const { return false; }
+  /// openGauss gram.y does not accept SCHEMAS in ALTER DEFAULT PRIVILEGES.
+  virtual bool allow_default_privileges_on_schemas() const { return false; }
+  /// PostgreSQL DISCARD SEQUENCES is absent from openGauss.
+  virtual bool allow_discard_sequences() const { return false; }
+  /// openGauss CREATE EXTENSION has no CASCADE clause.
+  virtual bool allow_extension_cascade() const { return false; }
+  /// openGauss rejects REFRESH MATERIALIZED VIEW ... WITH NO DATA.
+  virtual bool allow_refresh_matview_with_no_data() const { return false; }
+  /// openGauss window frames only support ROWS and RANGE, not GROUPS.
+  virtual bool allow_window_frame_groups() const { return false; }
+  /// openGauss's scanner rejects out-of-range float literals (for example
+  /// 1e400) at lex time, so callers must avoid PostgreSQL-only failure values.
+  virtual bool allow_float_overflow_literal() const { return false; }
+  /// openGauss CREATE USER MAPPING has no IF NOT EXISTS clause.
+  virtual bool allow_user_mapping_if_not_exists() const { return false; }
+  /// PostgreSQL supports CREATE SUBSCRIPTION ... create_slot = false;
+  /// openGauss 9.2-derived subscription options do not.
+  virtual bool allow_subscription_create_slot_option() const { return false; }
+  /// openGauss rejects RLS policies FOR INSERT (and MERGE) in gram.y.
+  virtual bool allow_insert_policy() const { return false; }
   /// openGauss 9.2-based pg_attribute has attidentity but not attgenerated.
   virtual bool supports_attgenerated_column() const { return true; }
   /// openGauss stores package members in pg_proc with propackage=true.
   virtual bool excludes_package_owned_routines() const { return false; }
+  /// Older PostgreSQL forks (e.g. openGauss 9.2-based builds) do not
+  /// support LATERAL function scans or WITH ORDINALITY in catalog queries.
+  virtual bool supports_lateral_unnest() const { return true; }
+  virtual bool supports_unnest_with_ordinality() const { return true; }
 
   virtual std::string type_load_query() const = 0;
   virtual std::string routine_filter_sql() const { return ""; }

@@ -13,6 +13,7 @@ namespace pgfuzz {
 enum class parser_dialect {
   pg,               ///< PostgreSQL grammar/scanner
   ivorysql_oracle,  ///< IvorySQL Oracle-compatible grammar/scanner
+  opengauss,        ///< openGauss grammar/scanner
 };
 
 const char *parser_dialect_name(parser_dialect dialect);

@@ -47,11 +47,25 @@ struct opengauss_generator : pg_generator {
   bool allow_role_superuser_options() const override { return false; }
   bool allow_drop_database_force() const override { return false; }
   bool allow_trigger_or_replace() const override { return false; }
+  bool allow_role_spec_keywords() const override { return false; }
+  bool allow_default_privileges_on_schemas() const override { return false; }
+  bool allow_discard_sequences() const override { return false; }
+  bool allow_extension_cascade() const override { return false; }
+  bool allow_refresh_matview_with_no_data() const override { return false; }
+  bool allow_window_frame_groups() const override { return false; }
+  bool allow_float_overflow_literal() const override { return false; }
+  bool allow_user_mapping_if_not_exists() const override { return false; }
+  bool allow_subscription_create_slot_option() const override { return false; }
+  bool allow_insert_policy() const override { return false; }
 
   /// openGauss 9.2-based pg_attribute has attidentity but not attgenerated.
   bool supports_attgenerated_column() const override { return false; }
   /// openGauss stores package members in pg_proc with propackage=true.
   bool excludes_package_owned_routines() const override { return true; }
+  /// openGauss is PostgreSQL 9.2-based: no LATERAL function scans and no
+  /// WITH ORDINALITY in catalog metadata queries.
+  bool supports_lateral_unnest() const override { return false; }
+  bool supports_unnest_with_ordinality() const override { return false; }
 
   std::string type_load_query() const override;
   std::string routine_filter_sql() const override;

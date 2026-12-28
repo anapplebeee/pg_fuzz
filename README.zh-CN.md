@@ -11,7 +11,7 @@
 | `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
 | `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc`、`opengauss.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族、Oracle 官方语法专属家族，以及 openGauss 兼容性过滤与规则映射。 |
 | `meta_generator.*`、`dialect.*`、`server_version.*`、`ivory_oracle.*`、`oracle_official.*`、`opengauss.*` | 分层生成器策略：`meta_generator` 是方言无关基类。PostgreSQL 版本家族按高版本继承低版本组织（`pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator → meta_generator`；高版本支持低版本语法，仅覆盖版本差异），由解析后的 `select version()` 输出自动选择（`16.4` → `pg16`、`19.0` → `pg19`，更低或未知版本回退到 `pg16`/通用基类）。`ivory6_oracle_generator` 因 IvorySQL 6.0 基于 PostgreSQL 19 而继承 `pg19_generator`（`ivory6_oracle_generator → pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator → meta_generator`），并记录 IvorySQL 版本标签（如 `ivorysql_oracle_6.0`）；`opengauss_generator` 直接继承 `pg_generator`（`opengauss_generator → pg_generator → meta_generator`），仅覆盖 openGauss 9.2 基础策略差异；`oracle_official_generator` 直接继承 `meta_generator`。四个显式生成器：`pg`、`ivorysql_oracle`、`opengauss`、`oracle`（仅官方语法家族，不含 PG 基础家族）。`select version()` 带 openGauss 标记时自动选择 `opengauss`，缺少厂商标记时以 `opengauss_version()` 兜底。`test_doing` 的 DDL CREATE 语句使用随机生成的临时目标表/列，不再从系统表基表中选取。 |
-| `parser/*` | 可选的本地 SQL 语法校验层：抽象基类 `base_parser`、基于 PostgreSQL `gram.y/scan.l` 的 `pg_parser`、基于 IvorySQL `oracle_parser/ora_gram.y/ora_scan.l` 的 `ivory_oracle_parser`。两个独立的 Bison/Flex 共享库通过窄 C ABI 暴露单一入口，不连接数据库即可运行。`--parser` 仅支持 `pg` 和 `ivorysql_oracle`，`opengauss` 与 `oracle` 会被拒绝。 |
+| `parser/*` | 可选的本地 SQL 语法校验层：抽象基类 `base_parser`、基于 PostgreSQL `gram.y/scan.l` 的 `pg_parser`、基于 IvorySQL `oracle_parser/ora_gram.y/ora_scan.l` 的 `ivory_oracle_parser`，以及基于 openGauss 自身 `src/common/backend/parser` 的 `opengauss_parser`。三个独立的 Bison/Flex 共享库通过窄 C ABI 暴露单一入口，不连接数据库后端即可运行。`--parser` 支持 `pg`、`ivorysql_oracle` 与 `opengauss`，`oracle` 会被拒绝。 |
 | `redis_protocol.*`、`redis_client.*`、`redis_catalog.*`、`redis_model.*`、`redis_generator.*`、`redis_fuzz.*` | 独立的阶段一 Redis/Valkey RESP2 后端：二进制安全 RESP2 编解码、带超时/AUTH/SELECT 的 POSIX TCP 客户端、`INFO server` + `COMMAND INFO` 实时元数据、41 条安全命令的生成器与内存状态模型、确定性夹具、前缀清理以及不一致/超时后的状态重置。复用 `run_report`、`skip_filter`（`command <name>` 规则）和 CLI 证据/退出码管线；不复用 SQL parser 或 `meta_generator` 继承体系。详见 [`docs/redis-backend.md`](docs/redis-backend.md)。 |
 | `live_pretest.*`、`type_value.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 夹具（契约对象、TPC-C 风格表、目录驱动的随机 CREATE/INSERT 表）、按类型值域生成随机字面量、`pg_package.pkgsrc` 成员解析，以及将新表/类型/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
@@ -54,17 +54,18 @@
 - `--target-rotate=0|1`（默认 1）：按最少使用轮转可目标化 builtin 目录函数/package 成员，避免长跑集中在少量热点目标（已同时接入 PostgreSQL `pg_builtin_function` 家族与 Oracle 兼容 builtin 目标选择器；统计写入 `summary.json`）。
 - `--builtin-sweep`：随机阶段前对每个可目标化 builtin 目标执行一次（受 `--max-seconds` 限制），同时支持 PostgreSQL `pg_catalog` 内置函数和 Oracle 兼容内置 package/函数。
 - `--skip-file=FILE`：解析包含 `target`/`package.member`/`function`/`proc`/`feature` 条目的跳过清单，同时从随机生成与 builtin sweep 中过滤命中目标/家族。Redis 后端支持 `command <name>`（也可写 `cmd` / `redis_command`）跳过指定命令，其余规则类型在 Redis 后端忽略。`docs/skip-known-coredump.list` 是基线 coredump 防护；`docs/skip-known-issues.list` 额外标注已记录的真实 IvorySQL Oracle 缺陷，用于收集干净基线（希望继续观察这些 bug 时不要传入）。
-- `--parser=off|check|only`（默认 `off`）：启用对应生成器的本地 Bison/Flex 语法解析器（`pg` 用 PostgreSQL 解析器，`ivorysql_oracle` 用 IvorySQL Oracle 解析器）。`check` 在发送数据库前本地校验每条生成 SQL，非法 SQL 记为 `parser_error` 且不执行；`only` 为纯本地快速校验模式，不创建 DUT、不运行 `pre_test`/`--verify`/并发探针、不向数据库发送待测 SQL（仍需 `--target` 只读加载目录元数据）。非法 SQL 会输出 `--- PARSER ERROR ---`（含 SQLSTATE/位置/消息），写入 `queries.jsonl`/`errors.jsonl`/repro 文件并按 unexpected 统计（`--fail-on-unexpected` 非零退出），`summary.json` 的 `parser` 字段汇总 `mode/dialect/available/checked/invalid`。`--generator=oracle`、`--generator=opengauss` 与 SQLite/MonetDB 后端不支持 `--parser`，会在连接目标库前直接拒绝。
+- `--parser=off|check|only`（默认 `off`）：启用对应生成器的本地 Bison/Flex 语法解析器（`pg` 用 PostgreSQL 解析器，`ivorysql_oracle` 用 IvorySQL Oracle 解析器，`opengauss` 用 openGauss 自身解析器）。`check` 在发送数据库前本地校验每条生成 SQL，非法 SQL 记为 `parser_error` 且不执行；`only` 为纯本地快速校验模式，不创建 DUT、不运行 `pre_test`/`--verify`/并发探针、不向数据库发送待测 SQL（仍需 `--target` 只读加载目录元数据）。非法 SQL 会输出 `--- PARSER ERROR ---`（含 SQLSTATE/位置/消息），写入 `queries.jsonl`/`errors.jsonl`/repro 文件并按 unexpected 统计（`--fail-on-unexpected` 非零退出），`summary.json` 的 `parser` 字段汇总 `mode/dialect/available/checked/invalid`。`--generator=oracle` 与 SQLite/MonetDB 后端不支持 `--parser`，会在连接目标库前直接拒绝。
 
 ### 本地 SQL 语法解析层（Bison/Flex）
 
 `src/parser/` 提供独立于数据库连接的语法校验层，用于测试和优化生成器：
 
-- `base_parser`（`src/parser/base_parser.hh/.cc`）为抽象基类，`make_parser()` 返回 `pg_parser` 或 `ivory_oracle_parser`。
+- `base_parser`（`src/parser/base_parser.hh/.cc`）为抽象基类，`make_parser()` 返回 `pg_parser`、`ivory_oracle_parser` 或 `opengauss_parser`。
 - `pg_parser` 使用 PostgreSQL 自身 `src/backend/parser/{gram.y,scan.l,parser.c,scansup.c}`、`src/common/{keywords.c,kwlist_d.h,kwlookup.c}` 与节点辅助源码（`makefuncs.c`/`list.c`/`value.c`）构建。
 - `ivory_oracle_parser` 使用 IvorySQL 自身 Oracle 兼容解析器 `src/backend/oracle_parser/{ora_gram.y,ora_scan.l,liboracle_parser.c,ora_keywords.c,ora_kwlist_d.h,ora_gramparse.h}` 构建（不使用 PostgreSQL 解析器，也不使用 IvorySQL PG 模式的 `parser/gram.y`）。
-- `src/parser/runtime/parser_runtime.c` 仅提供语法/词法解析所需的最小后端运行期服务（arena 分配、`ereport()`/`setjmp` 错误捕获、scanner/node 辅助、`snprintf` 端口兼容包装），不连接数据库。
-- 两个解析器分别编译为独立共享库（`libpgfuzz_pg_parser` 与 `libpgfuzz_ivory_oracle_parser`），内部符号隐藏并使用 `-Wl,-Bsymbolic` 隔离，仅导出单一 C 入口（`src/parser/parser_abi.h`），因此两种方言解析器可在同一进程内共存；C++ 包装层用互斥锁串行化各自运行期调用。
+- `opengauss_parser` 使用 openGauss 自身 `src/common/backend/parser/{gram.y,scan.l,parser.cpp,keywords.cpp,kwlookup.cpp,scansup.cpp}` 与节点辅助源码构建（不使用 PostgreSQL/IvorySQL 解析器）；`src/parser/runtime/parser_runtime_opengauss.cpp` 提供独立的 openGauss 后端运行期 stub（会话/线程全局变量、arena 内存上下文、`ereport()`/`setjmp` 错误捕获、scanner/node 辅助），`src/parser/runtime/opengauss_compat/` 提供最小外部头兼容 stub。
+- `src/parser/runtime/parser_runtime.c` 仅提供 PostgreSQL/IvorySQL 语法/词法解析所需的最小后端运行期服务（arena 分配、`ereport()`/`setjmp` 错误捕获、scanner/node 辅助、`snprintf` 端口兼容包装），不连接数据库。
+- 三个解析器分别编译为独立共享库（`libpgfuzz_pg_parser`、`libpgfuzz_ivory_oracle_parser` 与 `libpgfuzz_opengauss_parser`），内部符号隐藏并使用 `-Wl,-Bsymbolic` 隔离，仅导出单一 C 入口（`src/parser/parser_abi.h`），因此多种方言解析器可在同一进程内共存；C++ 包装层用互斥锁串行化各自运行期调用。
 
 构建配置（`cmake/Parser.cmake`）：
 
@@ -72,11 +73,13 @@
 cmake -S . -B build -DBUILD_TESTING=ON \
   -DPGFUZZ_ENABLE_PARSER=ON \
   -DPGFUZZ_PG_SOURCE_DIR=/path/to/postgresql-16.4 \
-  -DPGFUZZ_IVORYSQL_SOURCE_DIR=/path/to/ivorysql6-src
+  -DPGFUZZ_IVORYSQL_SOURCE_DIR=/path/to/ivorysql6-src \
+  -DPGFUZZ_OPENGAUSS_SOURCE_DIR=/path/to/openGauss-server \
+  -DPGFUZZ_OPENGAUSS_CONFIG_DIR=/path/to/openGauss-configured-include
 cmake --build build -j4
 ```
 
-源码树需已配置/构建到包含生成头文件的阶段（`src/include/pg_config.h`、`src/common/kwlist_d.h` 以及 IvorySQL 的 `src/backend/oracle_parser/ora_kwlist_d.h`），并安装 `bison`/`flex`。缺少任一源码树或工具时 CMake 打印状态并禁用解析层（不定义 `HAVE_PGFUZZ_PARSER`，`--parser=only|check` 会给出明确错误）；Windows 构建会禁用解析层，但不影响普通生成器构建。
+PostgreSQL 与 IvorySQL 源码树需已配置/构建到包含生成头文件的阶段（`src/include/pg_config.h`、`src/common/kwlist_d.h` 以及 IvorySQL 的 `src/backend/oracle_parser/ora_kwlist_d.h`）。openGauss 解析器独立构建：需要 openGauss 源码树、`bison`/`flex`/`perl`，以及包含 `pg_config.h`、`pg_config_os.h`、`pg_config_version.h`（以及 `storage/lwlocknames.h` 等安装生成头）的配置头目录（`PGFUZZ_OPENGAUSS_CONFIG_DIR` 默认取源码树的 `src/include`）；CMake 会在构建目录生成并净化 openGauss 所需的 `pg_config.h`、`errcodes.h`、`kwlist_d.h`、`gram.cpp` 与 `scan.inc`。缺少对应源码树或工具时，CMake 打印状态并禁用对应解析器（不定义 `HAVE_PGFUZZ_PARSER` / `HAVE_PGFUZZ_OPENGAUSS_PARSER`，`--parser=only|check` 给出明确错误）；Windows 构建会禁用解析层，但不影响普通生成器构建。
 
 示例：
 
@@ -181,9 +184,9 @@ python3 tools/oracle_diff.py --queries <evidence-run-dir> \
 
 目录与运行期兼容适配包括：使用 `current_setting('sql_compatibility')` 和独立的 `pg_is_in_recovery()` 替代 `current_setting(text, bool)`；通过 `pg_type`/`pg_namespace` join 与 `quote_ident()` 加载类型，避免依赖 `regnamespace`/`format()`；列元数据查询省略不存在的 `attgenerated`；scalar/aggregate/window/set-returning 目录查询加入 `not propackage` 过滤 openGauss package 归属例程；`pre_test` 使用 openGauss 合法语法（`CREATE FUNCTION ... (integer)`、`CREATE PROCEDURE ... AS BEGIN NULL; END;`、带参数类型的 `DROP FUNCTION/PROCEDURE ... (integer)` 以及 openGauss trigger 语法）。
 
-共享 PostgreSQL 基础家族表中过滤掉了 15 个 openGauss `gram.y` 不接受、或依赖 PostgreSQL 11+ 分区语法的家族（`alter_collation`、`alter_object_depends`、`alter_operator`、`alter_statistics`、`alter_tablespace`、`alter_type_set`、`create_policy`、`alter_policy`、`rls_policy_lifecycle`、`create_statistics`、`create_transform`、`drop_transform`、`import_foreign_schema`、`partitioned_table_lifecycle`、`call`）。其余家族内部由能力开关裁剪 openGauss 不兼容变体：MERGE 仅保留单个 `WHEN MATCHED UPDATE` 或 `WHEN NOT MATCHED INSERT` 且不带 `WHEN ... AND` 条件、`ANALYZE` 不生成括号选项、`VACUUM` 不生成 `disable_page_skipping`、event trigger 不支持 rename、publication 不支持 truncate/列清单/rename、`CREATE TABLE` 不支持 `USING <am>`、`ALTER SYSTEM` 不支持 `RESET`、`ALTER DATABASE` 不支持 `ALLOW_CONNECTIONS`、subscription 不支持 `connect` 选项与 `ALTER SUBSCRIPTION ... REFRESH`、role 选项改用 openGauss 的 `SYSADMIN/NOSYSADMIN` 而不是 `SUPERUSER/BYPASSRLS`、`DROP DATABASE` 不支持 `WITH (FORCE)`、trigger 不支持 `OR REPLACE`。
+共享 PostgreSQL 基础家族表中过滤掉了 15 个 openGauss `gram.y` 不接受、或依赖 PostgreSQL 11+ 分区语法的家族（`alter_collation`、`alter_object_depends`、`alter_operator`、`alter_statistics`、`alter_tablespace`、`alter_type_set`、`create_policy`、`alter_policy`、`rls_policy_lifecycle`、`create_statistics`、`create_transform`、`drop_transform`、`import_foreign_schema`、`partitioned_table_lifecycle`、`call`）。其余家族内部由能力开关（`pg_generator` 默认开启、`opengauss_generator` 覆盖关闭）裁剪 openGauss 不兼容变体：MERGE 仅保留单个 `WHEN MATCHED UPDATE` 或 `WHEN NOT MATCHED INSERT` 且不带 `WHEN ... AND` 条件、`ANALYZE` 不生成括号选项、`VACUUM` 不生成 `disable_page_skipping`、event trigger 不支持 rename、publication 不支持 truncate/列清单/rename、`CREATE TABLE` 不支持 `USING <am>`、`ALTER SYSTEM` 不支持 `RESET`、`ALTER DATABASE` 不支持 `ALLOW_CONNECTIONS`、subscription 不支持 `connect` 与 `create_slot` 选项及 `ALTER SUBSCRIPTION ... REFRESH`、role 选项改用 openGauss 的 `SYSADMIN/NOSYSADMIN` 而不是 `SUPERUSER/BYPASSRLS`、`DROP DATABASE` 不支持 `WITH (FORCE)`、trigger 不支持 `OR REPLACE`；此外 ROLE 位置改用目录角色标识符而不是 `CURRENT_USER/SESSION_USER/CURRENT_ROLE` 关键字、`ALTER DEFAULT PRIVILEGES` 不生成 `SCHEMAS`、`DISCARD` 不生成 `SEQUENCES`（改用 `ALL`）、`CREATE EXTENSION` 不生成 `CASCADE`、`REFRESH MATERIALIZED VIEW` 不生成 `WITH NO DATA`、窗口帧不生成 `GROUPS` 边界、浮点失败字面量避免 openGauss 词法器直接溢出的 `1e400`、`CREATE USER MAPPING` 不生成 `IF NOT EXISTS`、subscription 的 `slot_name` 使用 `'none'` 字符串字面量。
 
-验证边界明确：本仓库的验证环境只有 PostgreSQL 16.4 与 IvorySQL 6.0 真库实例，没有可用的 openGauss 真库实例。因此 openGauss 支持仅通过远端完整构建、全部 10 项 `ctest`（含版本解析、`pre_test` 计划、生成器继承关系和静态语法清单断言）、CLI 拒绝检查以及**静态**语法覆盖验证，不声称完成 openGauss 真库执行。`--grammar-coverage` 报告 openGauss `gram.y` 顶层 `stmt` 分母 197：注册家族 129（全部复用共享 PG 基础家族）、可执行/默认调度家族 126、支持的语句产生式 111、可执行产生式 108。其余 86 个 openGauss 产生式未被共享继承家族覆盖——包括 openGauss 专有的 `CREATE PACKAGE`/`CREATE PACKAGE BODY`、`CREATE SYNONYM`、openGauss procedure 函数体、以及 openGauss 专属管理与工具语句等；这些属于静态覆盖缺口而非回归。本地 Bison/Flex parser 层没有 openGauss 解析器，`--parser` 对 `--generator=opengauss` 直接拒绝；`tools/coverage_report.py` 仍只支持 `pg` 和 `ivorysql_oracle` 两种方言。
+验证边界明确：本仓库的验证环境包含 PostgreSQL 16.4、IvorySQL 6.0 真库实例，以及 GaussDB Kernel 507.0.T1 容器作为 openGauss 系只读目录元数据/语法校验目标。openGauss 支持已通过远端完整构建、全部 12 项 `ctest`（含 parser 单测、`pre_test` 计划、生成器继承关系和静态语法清单断言）以及本地 Bison/Flex openGauss parser 层验证；`--parser=only --generator=opengauss` 仅读取该 GaussDB 容器目录元数据，不发送待测 SQL。完整 openGauss 真库 `pre_test → test_doing → post_test` 生命周期执行仍未声称通过。`--grammar-coverage` 报告 openGauss `gram.y` 顶层 `stmt` 分母 197：注册家族 129（全部复用共享 PG 基础家族）、可执行/默认调度家族 126、支持的语句产生式 111、可执行产生式 108。其余 86 个 openGauss 产生式未被共享继承家族覆盖——包括 openGauss 专有的 `CREATE PACKAGE`/`CREATE PACKAGE BODY`、`CREATE SYNONYM`、openGauss procedure 函数体、以及 openGauss 专属管理与工具语句等；这些属于静态覆盖缺口而非回归。本地 Bison/Flex parser 层已接入 openGauss 自身解析器，`--parser` 支持 `pg`、`ivorysql_oracle` 与 `opengauss`（`oracle` 仍拒绝）；`tools/coverage_report.py` 仍只支持 `pg` 和 `ivorysql_oracle` 两种方言。
 
 `--grammar-coverage` 输出按生成器分列的 grammar-v3 **静态注册表清单**，而不是执行覆盖率：
 - `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行产生式 120，4 个 `syntax_only` 家族）；注册 144 个家族（140 个可执行/默认调度）。
@@ -284,7 +287,7 @@ python3 tools/coverage_report.py --dialect ivorysql_oracle \
 
 IvorySQL PG 模式默认 `pre_test` 路径在构造 `CREATE FUNCTION ... LANGUAGE plpgsql` 夹具 DDL 时触发数据库后端段错误（属于未改动的 `pre_test` 代码路径），因此该端口的版本选择冒烟验证使用 `--pre-test=0` 隔离生成器检查。单测（`test_generation_policy`）覆盖 `16.4`/`17.2`/`18.1`/`19.0 (IvorySQL 6.0)` 的解析与 `pg16`/`pg17`/`pg18`/`pg19` 分发；`tests/test_native_grammar.py` 验证继承链及 `select version()` 版本来源。
 
-openGauss 静态验证（2026-12-28）：远端完整构建通过，`ctest --output-on-failure` 10/10 通过；`--grammar-coverage` 报告 openGauss 分母 `197`、支持产生式 `111`（可执行 `108`）、注册家族 `129`（可执行/默认调度 `126`）；`--generator=opengauss --parser=only` 在连接目标库前直接拒绝。验证环境没有可用的 openGauss 真库实例，因此不报告 openGauss 真库执行结果。
+openGauss parser 层验证（2026-12-28）：远端完整构建通过，`ctest --output-on-failure` 12/12 通过；`--grammar-coverage` 报告 openGauss 分母 `197`、支持产生式 `111`（可执行 `108`）、注册家族 `129`（可执行/默认调度 `126`）。基于 GaussDB Kernel 507.0.T1 容器只读目录元数据，`--generator=opengauss --parser=only` 先修复 1,500 条样本中暴露的 95 条语法非法（11 类，包括 ROLE 关键字、`ALTER DEFAULT PRIVILEGES ... ON SCHEMAS`、`DISCARD SEQUENCES`、`CREATE EXTENSION ... CASCADE`、`REFRESH MATERIALIZED VIEW ... WITH NO DATA`、`GROUPS` 窗口帧、`CREATE USER MAPPING IF NOT EXISTS`、`slot_name = NONE`、`session_user`/`current_user`/`current_role`、`1e400` 词法溢出），修复后同 seed 1,500 条 `invalid=0`，另 10,000 条（seed `20261229`）`invalid=0`；回归验证 PostgreSQL 2,000 条与 IvorySQL Oracle 1,000 条 parser-only 均 `invalid=0`。`--parser=only` 不向数据库发送待测 SQL，完整 openGauss 真库生命周期执行仍未声称通过。
 
 ## 已发现并提交上游的 Issue
 

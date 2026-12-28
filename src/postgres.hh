@@ -32,7 +32,12 @@ struct pg_type : sqltype {
 	  char typtype)
     : sqltype(name), oid_(oid), typdelim_(typdelim), typrelid_(typrelid),
       typelem_(typelem), typarray_(typarray), typtype_(typtype) {
-      pseudo = (typtype_ == 'p');
+      // PostgreSQL forks may add non-standard typtype letters (openGauss uses
+      // 'o' for Oracle collection types, 's' for anyset and 'u' for
+      // undefined).  Treat these internal/collection types as pseudo types so
+      // generators never project them or call routines with them.
+      pseudo = (typtype_ == 'p' || typtype_ == 'o' ||
+                typtype_ == 's' || typtype_ == 'u');
     }
 
   virtual bool consistent(struct sqltype *rvalue);

@@ -86,12 +86,47 @@ void test_ivory_oracle_parser()
 #endif
 }
 
+void test_opengauss_parser()
+{
+  std::unique_ptr<pgfuzz::base_parser> parser =
+      pgfuzz::make_parser(pgfuzz::parser_dialect::opengauss);
+  require(parser != nullptr, "opengauss parser factory");
+  require(parser->dialect() == pgfuzz::parser_dialect::opengauss,
+          "opengauss dialect");
+  require(std::string(parser->name()) == "opengauss", "opengauss name");
+#ifdef HAVE_PGFUZZ_OPENGAUSS_PARSER
+  require(pgfuzz::parser_support_available(), "parser support flag");
+  require(parser->available(), "opengauss parser should be available");
+
+  pgfuzz::parse_result valid = parser->parse("select 1;");
+  require(valid.available && valid.valid, "opengauss accepts select 1");
+
+  pgfuzz::parse_result ddl =
+      parser->parse("create table t(a int, b varchar(10));");
+  require(ddl.available && ddl.valid, "opengauss accepts create table");
+
+  pgfuzz::parse_result invalid = parser->parse("select from;");
+  require(invalid.available && !invalid.valid,
+          "opengauss rejects select from");
+  require(invalid.sqlstate == "42601", "opengauss syntax sqlstate");
+  require(invalid.error_position > 0, "opengauss syntax position");
+  require(!invalid.error_message.empty(), "opengauss syntax message");
+#else
+  require(!parser->available(), "opengauss parser unavailable");
+  pgfuzz::parse_result result = parser->parse("select 1;");
+  require(!result.available && !result.valid,
+          "opengauss unavailable parse result");
+  require(!result.error_message.empty(), "opengauss unavailable message");
+#endif
+}
+
 } // namespace
 
 int main()
 try {
   test_pg_parser();
   test_ivory_oracle_parser();
+  test_opengauss_parser();
   return 0;
 } catch (const std::exception &e) {
   std::cerr << "test_parser_layer failed: " << e.what() << std::endl;

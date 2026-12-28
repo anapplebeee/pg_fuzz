@@ -488,13 +488,13 @@ int main(int argc, char *argv[])
       : (parser_mode == parser_run_mode::check ? "check" : "off");
   if (parser_mode != parser_run_mode::off &&
       (options.count("sqlite") || options.count("monetdb"))) {
-    cerr << "--parser is only supported for PostgreSQL/IvorySQL targets" << endl;
+    cerr << "--parser is only supported for PostgreSQL/IvorySQL/openGauss targets" << endl;
     return 1;
   }
   if (parser_mode != parser_run_mode::off &&
-      (generator_override == "opengauss" || generator_override == "oracle")) {
+      generator_override == "oracle") {
     cerr << "--parser is not available for --generator=" << generator_override
-         << " (supported generators: pg, ivorysql_oracle)" << endl;
+         << " (supported generators: pg, ivorysql_oracle, opengauss)" << endl;
     return 1;
   }
 
@@ -809,7 +809,7 @@ int main(int argc, char *argv[])
       std::unique_ptr<pgfuzz::base_parser> syntax_parser;
       if (parser_mode != parser_run_mode::off) {
         if (!schema->generator) {
-          cerr << "--parser requires a target generator (pg or ivorysql_oracle)"
+          cerr << "--parser requires a target generator (pg, ivorysql_oracle or opengauss)"
                << endl;
           return 1;
         }
@@ -821,20 +821,22 @@ int main(int argc, char *argv[])
         case generator_kind::ivorysql_oracle:
           parser_dialect = pgfuzz::parser_dialect::ivorysql_oracle;
           break;
-        case generator_kind::oracle:
         case generator_kind::opengauss:
+          parser_dialect = pgfuzz::parser_dialect::opengauss;
+          break;
+        case generator_kind::oracle:
           cerr << "--parser is not available for --generator="
                << generator_kind_name(schema->generator->kind())
-                  << " (supported generators: pg, ivorysql_oracle)"
+                  << " (supported generators: pg, ivorysql_oracle, opengauss)"
                << endl;
           return 1;
         }
         syntax_parser = pgfuzz::make_parser(parser_dialect);
         if (!syntax_parser || !syntax_parser->available()) {
           cerr << "--parser requested but the local parser layer is not "
-                  "available in this build; configure with "
-                  "PGFUZZ_ENABLE_PARSER=ON and valid PostgreSQL/IvorySQL source "
-                  "trees"
+                  "available for this generator in this build; configure with "
+                  "PGFUZZ_ENABLE_PARSER=ON and valid PostgreSQL/IvorySQL/openGauss "
+                  "source trees"
                << endl;
           return 2;
         }

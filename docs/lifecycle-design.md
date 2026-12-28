@@ -137,7 +137,7 @@ PG 模式允许额外的 PG 标量类型（`boolean`、`time`/`timetz`、`interv
 
 `meta_generator` 只保留跨方言公共契约（schema 绑定、cast 分发、保守默认策略、`select version()` 解析结果），不携带 PostgreSQL 特有能力；`pg_generator` 显式实现 PostgreSQL 策略，`oracle_official_generator` 不经过 `pg_generator`，避免继承 PG 专属语法策略。`opengauss_generator` 因 openGauss 源自 PostgreSQL 9.2 且 parser/目录差异较大，直接继承 `pg_generator` 后整体过滤不兼容家族并通过能力开关裁剪子句。`schema_pqxx` 不再执行 `SHOW server_version_num`，而是从 `select version()` 同时解析 PostgreSQL、IvorySQL 与 openGauss 版本；openGauss 额外使用 `opengauss_version()` 兜底，目录加载使用无 `current_setting(text,bool)`、无 `regnamespace`/`format()`、无 `attgenerated`、`not propackage` 的兼容查询。选中的 `generator_version` 记录在 `summary.json` 和 `manifest.json` 中。
 
-openGauss 生成器当前只完成静态验证（远端构建、10 项 ctest、静态语法清单 197 分母 / 111 支持产生式 / 108 可执行产生式、129 注册家族 / 126 可执行家族），没有可用 openGauss 真库实例，不声称真库执行验证；`--parser` 对 openGauss 明确拒绝。
+openGauss 生成器已接入本地 Bison/Flex parser 层（使用 openGauss 自身 `gram.y/scan.l` 与独立运行期 stub），`--parser=only|check --generator=opengauss` 可用；基于 GaussDB Kernel 507.0.T1 容器只读目录元数据完成 1,500 条与 10,000 条 parser-only 验证，均为 `invalid=0`（远端完整构建、12 项 ctest 通过）。静态语法清单仍为 197 分母 / 111 支持产生式 / 108 可执行产生式、129 注册家族 / 126 可执行家族；完整 openGauss 真库 `pre_test → test_doing → post_test` 生命周期执行尚未验证，不声称真库执行通过。
 
 `oracle` 生成器当前不作为主要验证目标，后续优化时再补充真实 Oracle 的深度对比。
 

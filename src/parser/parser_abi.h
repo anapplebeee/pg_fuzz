@@ -38,6 +38,9 @@ PGFUZZ_PARSER_API int pg_parser_parse(const char *sql,
 PGFUZZ_PARSER_API int ivory_oracle_parser_parse(const char *sql,
 												PgfuzzParserOutcome *outcome);
 
+PGFUZZ_PARSER_API int opengauss_parser_parse(const char *sql,
+											 PgfuzzParserOutcome *outcome);
+
 #ifdef __cplusplus
 }
 #endif

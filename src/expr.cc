@@ -396,6 +396,10 @@ const_expr::const_expr(prod *p, sqltype *type_constraint)
   const type_value::spec *sp = scope->schema->find_type_spec(type);
   if (sp && (sp->kind != type_value::family::unknown || !sp->labels.empty())) {
     type_value::mode sample_mode = type_value::pick_mode(smith::rng, true);
+    if (sample_mode == type_value::mode::failure &&
+        sp->kind == type_value::family::floating && scope->schema->generator &&
+        !scope->schema->generator->allow_float_overflow_literal())
+      sample_mode = type_value::mode::boundary;
     string literal = type_value::literal(*sp, smith::rng, sample_mode);
     if (!literal.empty()) {
       expr = "cast(" + literal + " as " + type->name + ")";
@@ -1115,7 +1119,10 @@ window_function::window_function(prod *p, sqltype *type_constraint)
         "rows between current row and unbounded following",
         "groups between unbounded preceding and current row"
       };
-      frame = frames[d6() % 6];
+      bool allow_groups =
+          !scope->schema->generator ||
+          scope->schema->generator->allow_window_frame_groups();
+      frame = frames[d6() % (allow_groups ? 6 : 5)];
     }
   }
 }

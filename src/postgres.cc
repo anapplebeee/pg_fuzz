@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -87,6 +88,116 @@ void capture_result(PGresult *res, dut_exec_result &out)
   out.digest = fnv_hex(canonical.str());
 }
 
+// Parse PostgreSQL array output such as "{1,2}" into integers.  Used by
+// openGauss-compatible catalog queries that cannot use WITH ORDINALITY.
+std::vector<int> parse_int_array(const std::string &text)
+{
+  std::vector<int> out;
+  size_t i = 0;
+  while (i < text.size()) {
+    if (text[i] == '-' || std::isdigit(static_cast<unsigned char>(text[i]))) {
+      bool neg = text[i] == '-';
+      if (neg)
+        ++i;
+      int value = 0;
+      bool any = false;
+      while (i < text.size() &&
+             std::isdigit(static_cast<unsigned char>(text[i]))) {
+        value = value * 10 + (text[i] - '0');
+        any = true;
+        ++i;
+      }
+      if (any)
+        out.push_back(neg ? -value : value);
+    } else {
+      ++i;
+    }
+  }
+  return out;
+}
+
+void load_table_fk_and_unique_keys(pqxx::work &w, const meta_generator *gen,
+                                   table &t)
+{
+  std::string conrelid =
+      "(select oid from pg_class where relname = " + w.quote(t.name) +
+      " and relnamespace = (select oid from pg_namespace where nspname = " +
+      w.quote(t.schema) + "))";
+
+  // Mark foreign-key columns so INSERT/UPDATE can avoid generating values
+  // that violate referential integrity (for nullable FK columns use NULL).
+  std::string q;
+  if (gen && gen->supports_lateral_unnest()) {
+    q = "select distinct a.attname from pg_constraint con "
+        "cross join lateral unnest(con.conkey) as k(attnum) "
+        "join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.attnum "
+        "where con.contype = 'f' and con.conrelid = " + conrelid +
+        " order by a.attname";
+  } else {
+    // openGauss 9.2-based builds lack LATERAL; `attnum = ANY(conkey)`
+    // preserves the same FK-column semantics without a lateral scan.
+    q = "select distinct a.attname from pg_constraint con "
+        "join pg_attribute a on a.attrelid = con.conrelid "
+        "and a.attnum = any(con.conkey) "
+        "where con.contype = 'f' and con.conrelid = " + conrelid +
+        " order by a.attname";
+  }
+  for (auto row : w.exec(q)) {
+    string fkcol = row[0].as<string>();
+    for (auto &c : t.columns())
+      if (c.name == fkcol)
+        c.is_foreign_key = true;
+  }
+
+  if (gen && gen->supports_lateral_unnest()) {
+    q = "select c.conname, a.attname from pg_constraint c "
+        "cross join lateral unnest(c.conkey) with ordinality as k(attnum, ord) "
+        "join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum "
+        "where c.contype in ('p', 'u') and c.conrelid = " + conrelid +
+        " order by c.conname, k.ord";
+    string previous;
+    for (auto row : w.exec(q)) {
+      string name = row[0].as<string>();
+      if (name != previous) {
+        t.unique_keys.push_back({});
+        previous = name;
+      }
+      t.unique_keys.back().push_back(row[1].as<string>());
+    }
+    return;
+  }
+
+  // Without LATERAL/WITH ORDINALITY, expand conkey membership in the join
+  // and restore each constraint's key order from its conkey array.
+  q = "select c.conname, c.conkey::text, a.attname, a.attnum "
+      "from pg_constraint c "
+      "join pg_attribute a on a.attrelid = c.conrelid "
+      "and a.attnum = any(c.conkey) "
+      "where c.contype in ('p', 'u') and c.conrelid = " + conrelid +
+      " order by c.conname, a.attnum";
+  struct unique_key_group {
+    std::string conkey;
+    std::map<int, std::string> names;
+  };
+  std::map<std::string, unique_key_group> groups;
+  for (auto row : w.exec(q)) {
+    std::string cname = row[0].as<string>();
+    auto &g = groups[cname];
+    g.conkey = row[1].as<string>();
+    g.names[row[3].as<int>()] = row[2].as<string>();
+  }
+  for (const auto &entry : groups) {
+    std::vector<std::string> cols;
+    for (int attnum : parse_int_array(entry.second.conkey)) {
+      auto it = entry.second.names.find(attnum);
+      if (it != entry.second.names.end())
+        cols.push_back(it->second);
+    }
+    if (!cols.empty())
+      t.unique_keys.push_back(cols);
+  }
+}
+
 } // namespace
 
 bool pg_type::consistent(sqltype *rvalue)
@@ -131,7 +242,9 @@ bool pg_type::consistent(sqltype *rvalue)
     }
       
   default:
-    throw std::logic_error("unknown typtype");
+    // Unknown typtype from a PostgreSQL-fork catalog: only identical types
+    // are known to be compatible instead of throwing during index generation.
+    return this == t;
   }
 }
 
@@ -583,21 +696,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
       t->columns().push_back(c);
     }
 
-    // Mark foreign-key columns so INSERT/UPDATE can avoid generating values
-    // that violate referential integrity (for nullable FK columns use NULL).
-    q = "select distinct a.attname from pg_constraint con "
-        "cross join lateral unnest(con.conkey) as k(attnum) "
-        "join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.attnum "
-        "where con.contype = 'f' and con.conrelid = ("
-        "select oid from pg_class where relname = " + w.quote(t->name) +
-        " and relnamespace = (select oid from pg_namespace where nspname = " +
-        w.quote(t->schema) + ")) order by a.attname";
-    for (auto row : w.exec(q)) {
-      string fkcol = row[0].as<string>();
-      for (auto &c : t->columns())
-        if (c.name == fkcol)
-          c.is_foreign_key = true;
-    }
+    // Mark foreign-key columns and load unique/primary key column order.
+    load_table_fk_and_unique_keys(w, generator.get(), *t);
 
     q = "select conname from pg_class t "
       "join pg_constraint c on (t.oid = c.conrelid) "
@@ -606,24 +706,6 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     q += " and relname = " + w.quote(t->name) + " order by conname";
     for (auto row : w.exec(q)) {
       t->constraints.push_back(row[0].as<string>());
-    }
-
-    q = "select c.conname, a.attname from pg_constraint c "
-        "cross join lateral unnest(c.conkey) with ordinality as k(attnum, ord) "
-        "join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum "
-        "where c.contype in ('p', 'u') and c.conrelid = ("
-        "select oid from pg_class where relname = " + w.quote(t->name) +
-        " and relnamespace = (select oid from pg_namespace where nspname = " +
-        w.quote(t->schema) + ")) "
-        "order by c.conname, k.ord";
-    string previous;
-    for (auto row : w.exec(q)) {
-      string name = row[0].as<string>();
-      if (name != previous) {
-        t->unique_keys.push_back({});
-        previous = name;
-      }
-      t->unique_keys.back().push_back(row[1].as<string>());
     }
   }
 
@@ -1127,9 +1209,11 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
   pqxx::result fr = w.exec(
       "select n.nspname, p.oid::text, p.proname, p.prokind::text, "
       "       p.proretset::text, rt.typname::text, "
-      "       (select coalesce(string_agg(t.typname::text, ',' order by a.ord), '') "
-      "          from unnest(p.proargtypes::oid[]) with ordinality as a(oid, ord) "
-      "          join pg_type t on t.oid = a.oid), "
+      + std::string(generator && generator->supports_unnest_with_ordinality()
+            ? "(select coalesce(string_agg(t.typname::text, ',' order by a.ord), '') "
+              "   from unnest(p.proargtypes::oid[]) with ordinality as a(oid, ord) "
+              "   join pg_type t on t.oid = a.oid), "
+            : "p.proargtypes::text, ") +
       "       coalesce(ag.aggkind::text, ''), p.provolatile::text "
       "from pg_proc p "
       "join pg_namespace n on n.oid = p.pronamespace "
@@ -1148,7 +1232,27 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
                       col_text(row[4]) == "true");
     std::string restype = package_meta::canonical_type_name(
         col_text(row[5]));
-    std::vector<std::string> args = split_csv(col_text(row[6]));
+    std::vector<std::string> args;
+    if (generator && generator->supports_unnest_with_ordinality()) {
+      args = split_csv(col_text(row[6]));
+    } else {
+      // openGauss's oidvector::text is space-separated ("23 25" or "{}").
+      std::istringstream arg_stream(col_text(row[6]));
+      std::string token;
+      while (arg_stream >> token) {
+        if (token == "{}")
+          continue;
+        char *end = nullptr;
+        OID type_oid = static_cast<OID>(std::strtoul(token.c_str(), &end, 10));
+        if (!end || *end != '\0')
+          continue;
+        auto type_it = oid2type.find(type_oid);
+        if (type_it != oid2type.end() && type_it->second)
+          args.push_back(type_it->second->name);
+        else
+          args.push_back(token);
+      }
+    }
     for (auto &a : args)
       a = catalog_arg_type(a);
     std::string aggkind = col_text(row[7]);
@@ -1466,36 +1570,7 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
       t.columns().push_back(c);
     }
 
-    q = "select distinct a.attname from pg_constraint con "
-        "cross join lateral unnest(con.conkey) as k(attnum) "
-        "join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k.attnum "
-        "where con.contype = 'f' and con.conrelid = ("
-        "select oid from pg_class where relname = " + w.quote(t.name) +
-        " and relnamespace = (select oid from pg_namespace where nspname = " +
-        w.quote(nsp) + ")) order by a.attname";
-    for (auto row : w.exec(q)) {
-      string fkcol = row[0].as<string>();
-      for (auto &c : t.columns())
-        if (c.name == fkcol)
-          c.is_foreign_key = true;
-    }
-
-    q = "select c.conname, a.attname from pg_constraint c "
-        "cross join lateral unnest(c.conkey) with ordinality as k(attnum, ord) "
-        "join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum "
-        "where c.contype in ('p', 'u') and c.conrelid = ("
-        "select oid from pg_class where relname = " + w.quote(t.name) +
-        " and relnamespace = (select oid from pg_namespace where nspname = " +
-        w.quote(nsp) + ")) order by c.conname, k.ord";
-    string previous;
-    for (auto row : w.exec(q)) {
-      string cname = row[0].as<string>();
-      if (cname != previous) {
-        t.unique_keys.push_back({});
-        previous = cname;
-      }
-      t.unique_keys.back().push_back(row[1].as<string>());
-    }
+    load_table_fk_and_unique_keys(w, generator.get(), t);
   }
 }
 

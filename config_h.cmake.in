@@ -12,6 +12,7 @@
 #cmakedefine HAVE_LIBSQLITE3 1
 #cmakedefine HAVE_MONETDB 1
 #cmakedefine HAVE_PGFUZZ_PARSER 1
+#cmakedefine HAVE_PGFUZZ_OPENGAUSS_PARSER 1
 
 #cmakedefine PACKAGE "@PACKAGE@"
 #cmakedefine PACKAGE_NAME "@PACKAGE_NAME@"

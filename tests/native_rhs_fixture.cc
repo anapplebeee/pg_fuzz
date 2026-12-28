@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -116,13 +117,18 @@ void check_parser_generation_policy(scope &s) {
 }
 
 int main(int argc, char **argv) try {
-  if (argc != 3) return 2;
+  // Fixed, bounded functional fixtures, not the production workload CLI.
+  if (argc != 3 && argc != 4) return 2;
   const std::string mode = argv[2];
+  if (mode != "pg" && mode != "ivory-pg" && mode != "ivory-oracle" && mode != "og")
+    return 2;
+  if (argc == 4 && std::string(argv[3]) != "alternate") return 2;
+  const long fixture_seed = argc == 4 ? 20261229 : 20261228;
   fixture_schema db(mode);
   scope s;
   db.fill_scope(s);
   s.new_stmt();
-  smith::rng.seed(20261228);
+  smith::rng.seed(fixture_seed);
   query_depth::set_max(1);
   query_budget::config budget;
   budget.max_relations = 5;
@@ -134,24 +140,37 @@ int main(int argc, char **argv) try {
 
   run_report::run_config config;
   config.version = "native-ast-fixture";
+  config.seed = fixture_seed;
+  config.generator_version = db.generator->version_tag();
+  config.subquery_depth = query_depth::max();
+  config.branch_balance = true;
+  std::ostringstream initial_rng;
+  initial_rng << smith::rng;
+  config.initial_rng_state = initial_rng.str();
   config.evidence_root = argv[1];
   config.dialect = mode == "og" ? "opengauss" :
                    mode == "ivory-oracle" ? "ivory-oracle" : "postgres";
   config.server_banner = db.version;
-  config.compatible_mode = mode == "ivory-oracle" ? "oracle" : "pg";
+  // These are requested synthetic adapter selections, never server claims.
+  config.compatible_mode = mode == "og" ? "NOT_MEASURED" :
+                           mode == "ivory-oracle" ? "oracle" : "pg";
   run_report::reporter reporter;
   reporter.begin(config);
   std::set<std::string> all_forms;
   long index = 0;
   const size_t expected_forms = mode == "og" ? 7 : 8;
-  for (int attempt = 0; attempt < 400 && all_forms.size() < expected_forms; ++attempt) {
+  int attempts = 0;
+  std::map<std::string, long> construction_failures;
+  for (; attempts < 400 && all_forms.size() < expected_forms; ++attempts) {
     s.new_stmt();
     query_budget::begin_statement();
     grammar_tree::family_scope family("select_query");
     std::shared_ptr<query_spec> q;
     try {
       q = std::make_shared<query_spec>(nullptr, &s);
-    } catch (const std::runtime_error &) {
+    } catch (const std::runtime_error &e) {
+      ++construction_failures[e.what()];
+      reporter.note_generation_failure();
       continue; // no accepted AST; don't count speculative decisions
     }
     std::ostringstream sql;
@@ -185,7 +204,25 @@ int main(int argc, char **argv) try {
     }
   }
   require(all_forms.size() == expected_forms, "fixture did not reach all eligible forms");
-  reporter.finish();
+  std::ostringstream fixture;
+  fixture << "\"synthetic_fixture\": {\"catalog_origin\": \"CPU_ONLY_SYNTHETIC\", "
+          << "\"mode\": " << run_report::json_escape(mode)
+          << ", \"catalog_version_num\": " << db.version_num
+          << ", \"attempt_limit\": 400, \"attempts\": " << attempts
+          << ", \"max_relations\": " << budget.max_relations
+          << ", \"max_from_items\": " << budget.max_from_items
+          << ", \"max_select_items\": " << budget.max_select_items
+          << ", \"accepted_root_forms\": " << all_forms.size()
+          << ", \"expected_root_forms\": " << expected_forms
+          << ", \"construction_failure_reasons\": {";
+  bool first = true;
+  for (const auto &entry : construction_failures) {
+    if (!first) fixture << ", ";
+    first = false;
+    fixture << run_report::json_escape(entry.first) << ": " << entry.second;
+  }
+  fixture << "}}";
+  reporter.finish(fixture.str());
   std::cout << reporter.run_dir() << "/summary.json\n";
   return 0;
 } catch (const std::exception &e) {

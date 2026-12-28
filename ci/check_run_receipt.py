@@ -115,6 +115,17 @@ def audit(directory):
         raise ValueError("unexpected error groups disagree")
 
     totals, by_family, repeat = Counter(), {}, Counter()
+    # Older receipts lacked explicit generation/execution cardinalities.
+    # Only opt in to the new two-field contract when either is present.
+    unique_fields = {"unique_generated_sql", "unique_executed_sql"}
+    verify_unique = bool(unique_fields & counts.keys())
+    if verify_unique and not unique_fields <= counts.keys():
+        raise ValueError("incomplete unique SQL counts")
+    sql_seen = {}
+    synthetic = report.get("synthetic_fixture")
+    root_forms = set()
+    if "synthetic_fixture" in report and not isinstance(synthetic, dict):
+        raise ValueError("invalid synthetic fixture provenance")
     grouped, logged = Counter(), Counter()
     for group in groups:
         grouped.update(group.get("classifications", {group["classification"]: group["count"]}))
@@ -126,8 +137,21 @@ def audit(directory):
                 or type(row["executed"]) is not bool or type(row["result_checked"]) is not bool):
             raise ValueError(f"queries.jsonl line {i}: invalid record type")
         executed, checked = row["executed"], row["result_checked"]
+        if verify_unique:
+            sql = row.get("sql")
+            if not isinstance(sql, str):
+                raise ValueError(f"queries.jsonl line {i}: missing SQL text")
+            if sql or executed:
+                sql_seen[sql] = sql_seen.get(sql, False) or executed
         if checked and not executed:
             raise ValueError(f"queries.jsonl line {i}: non-executed result check")
+        if synthetic is not None:
+            forms = row.get("native_rhs_forms")
+            if not isinstance(forms, list) or any(not isinstance(f, str) for f in forms):
+                raise ValueError(f"queries.jsonl line {i}: invalid synthetic form evidence")
+            root_forms.update(forms)
+            if status != "skipped" or executed:
+                raise ValueError("synthetic fixture contains a non-generation outcome")
         bucket = (LIVE if executed else OFFLINE).get(status)
         if bucket is None:
             raise ValueError(f"queries.jsonl line {i}: status/executed mismatch")
@@ -151,6 +175,27 @@ def audit(directory):
     if not totals["generated"]:
         raise ValueError("no query records (metadata-only is not a workload)")
     reconcile(counts, totals, FIELDS, "counts")
+    if verify_unique:
+        executed_unique = sum(sql_seen.values())
+        unique = {"unique_generated_sql": len(sql_seen) - int("" in sql_seen),
+                  "unique_executed_sql": executed_unique, "unique_sql": executed_unique}
+        reconcile(counts, unique, unique, "unique SQL counts")
+    if synthetic is not None:
+        if synthetic.get("catalog_origin") != "CPU_ONLY_SYNTHETIC" or report["version"] != "native-ast-fixture":
+            raise ValueError("invalid synthetic fixture identity")
+        attempts = integer(synthetic, "attempts")
+        if (attempts > integer(synthetic, "attempt_limit") or
+                attempts != totals["generated"] + integer(counts, "generation_failures")):
+            raise ValueError("synthetic fixture attempt count disagrees")
+        reasons = synthetic.get("construction_failure_reasons")
+        if (not isinstance(reasons, dict)
+                or any(not isinstance(k, str) or type(v) is not int or v <= 0
+                       for k, v in reasons.items())
+                or sum(reasons.values()) != integer(counts, "generation_failures")):
+            raise ValueError("synthetic fixture construction failure reasons disagree")
+        if (len(root_forms) != integer(synthetic, "accepted_root_forms") or
+                len(root_forms) != integer(synthetic, "expected_root_forms")):
+            raise ValueError("synthetic fixture root form counts disagree")
     if logged != grouped:
         raise ValueError("error classifications disagree with query evidence")
     if set(report["families"]) != set(by_family):

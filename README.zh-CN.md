@@ -28,7 +28,8 @@
 
 主要选项：
 
-- `--max-queries=N`、`--max-seconds=N`：限制执行/生成数量或墙钟时间（`--max-queries=0` 只运行 `pre_test`/`--verify` 与清理）。`--dry-run` 只打印 SQL 并记录 `skipped` 证据，不真正执行。
+- `--max-queries=N`、`--max-seconds=N`：限制执行/生成数量或墙钟时间（`--max-queries=0` 只运行 `pre_test`/`--verify` 与清理）。`--dry-run` 打印 SQL 并记录 `skipped` 证据，不执行生成的测试语句，但仍连接数据库加载目录。
+- `--no-connect`：严格无连接保护，仅允许与 `--help`、`--version` 或 `--grammar-coverage` 一起使用；在后端分派前拒绝目标连接、日志连接、dry-run 与 parser-only 负载。
 - `--seed=N`：确定性随机种子，同时决定 `pre_test` 场景对象。
 - `--pre-test[=0|1|false|off]`：真实 PostgreSQL/IvorySQL 目标默认启用 `pre_test`（`--dry-run` 与嵌入式后端除外）；隔离 schema 名为 `sqlsmith_pt_<hex32(seed)>_<pid>`，循环结束后 `DROP SCHEMA ... CASCADE` 清理；传 `--pre-test=0` 可关闭。
 - `--pre-test-schema=NAME`：固定 `pre_test` 的 schema 名（必须是 `sqlsmith_pt_` 开头的安全标识符，且 `pre_test` 已启用）；复现失败时传入原运行的 `pre_test.schema`，使重建夹具的限定名保持一致。
@@ -151,9 +152,15 @@ Redis 后端是独立的、无第三方依赖的 RESP2 实现，面向 standalon
 
 报告与证据写入前会脱敏 libpq 连接串中的 `password=...`（包括带引号值）。
 
+### 无连接功能夹具
+
+正式生成器依赖真实目录，`--dry-run` 与 `--parser=only` 都不是零连接模式。`./build/sqlsmith --no-connect --grammar-coverage` 可安全查看静态注册表，但不会生成 SQL；保护模式拒绝任何后端或日志连接选项，不会偷偷替换为虚构目录。
+
+启用 `BUILD_TESTING=ON` 后可运行既有的 CPU-only SELECT AST 合同测试 `./build/native_rhs_fixture PATH pg`（也支持 `ivory-pg`、`ivory-oracle`、`og`）。这是独立测试程序而非第二套正式生成器：使用小型合成目录、固定种子及名为 `alternate` 的第二个固定回归案例，最多构造 400 次。收据记录实际 seed、深度、branch balance、适配器标签、实际构造尝试与失败次数、合成目录来源。它不连接数据库、不执行生成 SQL，只测保留的 SELECT 根节点形态；其它家族和真实目录语义仍标为未测。
+
 ### 离线核对带回的运行收据
 
-复制整个 run 目录，运行 `python3 -B ci/check_run_receipt.py /path/to/copied/run-directory`。无需连库、不执行 SQL、不依赖原机器的绝对路径。请保留同一目录下的 `summary.json`、`manifest.json`、`queries.jsonl`、`errors.jsonl`。校验器逐行读取查询日志，核对运行身份、查询序号连续性、各语句家族与全局计数、错误分组、夹具逐项结果和重复性统计。四模式矩阵也使用相同的收据校验。
+复制整个 run 目录，运行 `python3 -B ci/check_run_receipt.py /path/to/copied/run-directory`。无需连库、不执行 SQL、不依赖原机器的绝对路径。请保留同一目录下的 `summary.json`、`manifest.json`、`queries.jsonl`、`errors.jsonl`。校验器逐行读取查询日志，核对运行身份、查询序号连续性、各语句家族与全局计数、错误分组、夹具逐项结果和重复性统计。四模式矩阵也使用相同的收据校验。`unique_sql` 保留旧口径（已执行的不同文本数），`unique_executed_sql` 为其显式别名；`unique_generated_sql` 统计不同的非空生成字符串（含跳过/本地解析拒绝；构造失败无文本不算）。这只是文本去重而非结构或语法覆盖。新收据必须同时提供两个新字段，按 JSONL 独立对账；缺少这两个字段的旧收据仍可审阅。
 
 退出 **0 / EVIDENCE_CONSISTENT** 只说明证据内部一致，不代表每条 SQL 通过，更不证明数据库有 bug。`result_mismatch` 已计入 `unexpected_errors`，`timeout` 单列；未核对结果和重复执行一致都不等于独立语义验证。退出 **2 / INCOMPLETE/INVALID** 表示证据不足或不一致；只交汇总或截图不能审计。该工具不是签名、来源证明，也不衡量数据库内部代码覆盖率。
 
@@ -194,14 +201,14 @@ python3 tools/oracle_diff.py --queries <evidence-run-dir> \
 
 除共享 PostgreSQL 基础家族外，`opengauss_grammar.cc` 还注册了 86 个由 openGauss `gram.y` 顶层语句产生式派生的原生 `og_*` 家族：同义词 DDL、package/package body/drop package、procedure/alter procedure/compile/call/匿名块、`ALTER SESSION`/`ALTER SCHEMA`/`ALTER USER ... SET`/`DROP GROUP`、resource pool、workload group、app workload group mapping、audit policy、masking policy、policy label、RLS policy、data source、directory、物化视图日志、contview、stream、数据库级 grant/revoke、shrink、verify，以及 29 个 `syntax_only` 管理类家族（event、diagnostic、delimiter、node/node group、coordinator、barrier、clean-connection、exec-direct、shutdown、global config、key、model、weak-password dictionary、snapshot、timecapsule、purge、variable-multiset）。可执行家族按语法树随机构造并实时查询目录：`og_call` 只选择 standalone procedure 或零参数纯确定性 `pg_catalog` 函数；masking/RLS/audit 家族生成类型安全的临时表、label、policy 与清理语句；package/audit/policy 对象始终先清理残留定义；`og_verify` 在真库模式选择现有用户表，在 parser 模式保留自包含的纯语法生命周期。
 
-验证边界明确：本仓库的验证环境包含 PostgreSQL 16.4、IvorySQL 6.0 真库实例，以及 GaussDB Kernel 507.0.T1 容器作为 openGauss 系目录元数据、真库执行与语法校验目标。openGauss 支持已通过远端完整构建、全部 12 项 `ctest`（含 parser 单测、`pre_test` 计划、生成器继承关系、生成策略与静态语法清单断言）、本地 Bison/Flex openGauss parser 层验证，以及 GaussDB 容器上的真库随机执行；`--parser=only --generator=opengauss` 仅读取该容器目录元数据，不发送待测 SQL。`--grammar-coverage` 报告 openGauss `gram.y` 顶层 `stmt` 分母 197：注册家族 215、可执行/默认调度家族 183、支持语句产生式 `197/197`、可执行产生式 165（其余 32 个产生式仅由 29 个 openGauss 管理类 `syntax_only` 家族和 3 个继承 `syntax_only` 家族覆盖）。本地 Bison/Flex parser 层已接入 openGauss 自身解析器，`--parser` 支持 `pg`、`ivorysql_oracle` 与 `opengauss`（`oracle` 仍拒绝）；`tools/coverage_report.py` 仍只支持 `pg` 和 `ivorysql_oracle` 两种方言。
+验证边界明确：本仓库的验证环境包含 PostgreSQL 16.4、IvorySQL 6.0 真库实例，以及 GaussDB Kernel 507.0.T1 容器作为 openGauss 系目录元数据、真库执行与语法校验目标。openGauss 支持已通过远端完整构建、全部 12 项 `ctest`（含 parser 单测、`pre_test` 计划、生成器继承关系、生成策略与静态语法清单断言）、本地 Bison/Flex openGauss parser 层验证，以及 GaussDB 容器上的真库随机执行；`--parser=only --generator=opengauss` 仅读取该容器目录元数据，不发送待测 SQL。`--grammar-coverage` 报告 openGauss `gram.y` 顶层 `stmt` 分母 197：注册家族 217、可执行/默认调度家族 185、支持语句产生式 `197/197`、可执行产生式 165（其余 32 个产生式仅由 29 个 openGauss 管理类 `syntax_only` 家族和 3 个继承 `syntax_only` 家族覆盖）。本地 Bison/Flex parser 层已接入 openGauss 自身解析器，`--parser` 支持 `pg`、`ivorysql_oracle` 与 `opengauss`（`oracle` 仍拒绝）；`tools/coverage_report.py` 仍只支持 `pg` 和 `ivorysql_oracle` 两种方言。
 
 `--grammar-coverage` 输出按生成器分列的 grammar-v3 **静态注册表清单**，而不是执行覆盖率：
-- `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行产生式 120，4 个 `syntax_only` 家族）；注册 144 个家族（140 个可执行/默认调度）。
-- `opengauss`：openGauss `gram.y` 顶层语句产生式 `197/197`（可执行产生式 165）；注册 215 个家族（183 个可执行/默认调度；含 86 个 openGauss 原生 `og_*` 家族，以及过滤 15 个不兼容家族后保留的 129 个共享/覆盖 PostgreSQL 基础家族）。
-- `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行产生式 125），注册 202 个家族（198 个可执行；默认调度 172，排除 21 个矩阵不支持与 5 个旧版 self-check 家族），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
+- `pg`：PostgreSQL 16 `gram.y` 顶层语句产生式 `124/124`（可执行产生式 120，4 个 `syntax_only` 家族）；注册 146 个家族（142 个可执行/默认调度）。
+- `opengauss`：openGauss `gram.y` 顶层语句产生式 `197/197`（可执行产生式 165）；注册 217 个家族（185 个可执行/默认调度；含 86 个 openGauss 原生 `og_*` 家族，以及过滤 15 个不兼容家族后保留的 131 个共享/覆盖 PostgreSQL 基础家族）。
+- `ivorysql_oracle`：IvorySQL 6.0 Oracle 语法（`ora_gram.y`/`pl_gram.y`）顶层产生式 `129/129`（可执行产生式 125），注册 204 个家族（200 个可执行；默认调度 174，排除 21 个矩阵不支持与 5 个旧版 self-check 家族），包含 `CREATE PACKAGE`/`ALTER PACKAGE`/package 调用等产生式。
 - `oracle`：仓库内没有 Oracle 官方 yacc 语法文件，因此语句产生式覆盖明确标记为 `NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR`；只报告官方语法家族数量（74 个，其中 14 个 `oracle_official_*` 新增家族、60 个共享家族，35 个可用 `--skip-ivory-unsupported`）和 feature 分布，不冒充语法分母。
-合并视图共 306 个家族记录（273 个可执行），每个都带 `generators` 归属与默认调度标记（`pg`：注册 144 / 可执行 140 / 默认调度 140；`opengauss`：注册 215 / 可执行 183 / 默认调度 183；`ivorysql_oracle`：注册 202 / 可执行 198 / 默认调度 172，排除 21 个矩阵不支持与 5 个旧版 self-check 家族；`oracle`：注册 74 / 可执行 74）。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 及 29 个 openGauss 管理类 `og_*` 家族登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
+合并视图共 308 个家族记录（275 个可执行），每个都带 `generators` 归属与默认调度标记（`pg`：注册 146 / 可执行 142 / 默认调度 142；`opengauss`：注册 217 / 可执行 185 / 默认调度 185；`ivorysql_oracle`：注册 204 / 可执行 200 / 默认调度 174，排除 21 个矩阵不支持与 5 个旧版 self-check 家族；`oracle`：注册 74 / 可执行 74）。`CREATE ASSERTION`、`CREATE TABLESPACE`、`IMPORT FOREIGN SCHEMA`、`SECURITY LABEL` 及 29 个 openGauss 管理类 `og_*` 家族登记为 `syntax_only`。关键字为内嵌清单（PG 471、IvorySQL PG 511、Oracle 582 个）并给出方言差异；关键字语法覆盖声明为 `NOT_MEASURED`。
 
 ### 基于执行证据的覆盖率测量
 

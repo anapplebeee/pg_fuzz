@@ -152,7 +152,12 @@ public:
   long result_mismatches() const { return result_mismatches_; }
   void note_broken_connection() { ++broken_connections_; }
   void note_generation_failure() { ++generation_failures_; }
-  long unique_sql() const { return sql_seen_.size(); }
+  // Historical unique_sql is the count of distinct executed strings.
+  long unique_sql() const { return unique_executed_sql_; }
+  long unique_generated_sql() const {
+    // An empty record can describe an aborted construction, not SQL.
+    return sql_seen_.size() - sql_seen_.count("");
+  }
   long unique_errors() const { return errors_.size(); }
   const std::map<std::string, family_count> &families() const {
     return families_;
@@ -203,6 +208,8 @@ private:
   long rows_known_ = 0;
   double total_elapsed_ms_ = 0;
   std::map<std::string, long> statuses_;
+  long unique_executed_sql_ = 0;
+  // A single exact-text map tracks both generation and first execution.
   std::map<std::string, bool> sql_seen_;
 };
 

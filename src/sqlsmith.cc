@@ -356,8 +356,9 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|branch-balance|redis-key-prefix)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|no-connect|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|branch-balance|redis-key-prefix)(?:=((?:.|\n)*))?");
   
+  bool option_parse_error = false;
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
     string s(*opt);
@@ -365,7 +366,28 @@ int main(int argc, char *argv[])
       options[string(match[1])] = match[2].matched ? string(match[2]) : string();
     } else {
       cerr << "Cannot parse option: " << *opt << endl;
+      option_parse_error = true;
       options["help"] = "";
+    }
+  }
+
+  // A strict no-connection assertion. It must be checked before any
+  // backend dispatch, logger connection, or live catalog construction.
+  // Do not imply that --dry-run or --parser=only is an offline generator.
+  if (options.count("no-connect")) {
+    bool introspection = options.count("help") || options.count("version") ||
+                         options.count("grammar-coverage");
+    bool metadata_only = introspection && !option_parse_error && options["no-connect"].empty();
+    for (const auto &kv : options)
+      if (kv.first != "no-connect" && kv.first != "help" &&
+          kv.first != "version" && kv.first != "grammar-coverage")
+        metadata_only = false;
+    if (!metadata_only) {
+      cerr << "--no-connect refuses database-backed generation; "
+              "--dry-run and --parser=only still load a live catalog. "
+              "Use the separate CPU native_rhs_fixture for the bounded "
+              "synthetic SELECT contract test." << endl;
+      return 2;
     }
   }
 
@@ -384,7 +406,8 @@ int main(int argc, char *argv[])
       "    --seed=int           seed RNG with specified int instead of PID" << endl <<
       "    --dump-all-queries   print queries as they are generated" << endl <<
       "    --dump-all-graphs    dump generated ASTs" << endl <<
-      "    --dry-run            print queries instead of executing them" << endl <<
+      "    --dry-run            print generated queries, but still connect to load catalog metadata" << endl <<
+      "    --no-connect         assert no database connectivity; only help/version/static grammar metadata allowed" << endl <<
       "    --exclude-catalog    don't generate queries using catalog relations" << endl <<
       "    --max-queries=long   terminate after generating this many queries" << endl <<
       "    --max-seconds=long   terminate after this wall-clock budget" << endl <<
@@ -425,7 +448,7 @@ int main(int argc, char *argv[])
       "    --concurrent-every=N  concurrency probe interval in scheduled queries (default 20)" << endl <<
       "    --parser=off|check|only validate generated SQL with the dialect's local Bison/Flex parser" << endl <<
       "                         (check: reject invalid SQL before sending to the database;" << endl <<
-      "                          only: parser-only fast check, never send generated SQL to the database)" << endl <<
+      "                          only: parser-only fast check; connects for metadata, not generated SQL)" << endl <<
       "    --verbose            emit progress output" << endl <<
       "    --version            print version information and exit" << endl <<
       "    --help               print available command line options and exit" << endl;

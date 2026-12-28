@@ -340,6 +340,7 @@ void reporter::begin(const run_config &config)
   verification_records_.clear();
   verification_total_ = verification_passed_ = 0;
   sql_seen_.clear();
+  unique_executed_sql_ = 0;
   statuses_.clear();
 
   if (!cfg_.evidence_root.empty()) {
@@ -385,6 +386,8 @@ void reporter::query(const query_record &record)
 {
   ensure_started();
   ++records_;
+  if (!record.sql.empty())
+    sql_seen_.emplace(record.sql, false);
   statuses_[record.status]++;
   family_count &fc = families_[record.family];
   ++fc.generated;
@@ -454,7 +457,11 @@ void reporter::query(const query_record &record)
       ++rows_known_;
     }
     total_elapsed_ms_ += record.elapsed_ms;
-    sql_seen_[record.sql] = true;
+    bool &first_execution_seen = sql_seen_[record.sql];
+    if (!first_execution_seen) {
+      first_execution_seen = true;
+      ++unique_executed_sql_;
+    }
 
     if (record.result_checked) {
       ++result_checked_;
@@ -591,7 +598,9 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << ", \"generation_failures\": " << generation_failures_
       << ", \"result_checked\": " << result_checked_
       << ", \"result_mismatches\": " << result_mismatches_
-      << ", \"unique_sql\": " << sql_seen_.size()
+      << ", \"unique_sql\": " << unique_sql()
+      << ", \"unique_generated_sql\": " << unique_generated_sql()
+      << ", \"unique_executed_sql\": " << unique_sql()
       << ", \"unique_errors\": " << errors_.size()
       << ", \"avg_elapsed_ms\": "
       << std::fixed << std::setprecision(3)

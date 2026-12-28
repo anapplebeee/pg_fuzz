@@ -162,6 +162,30 @@ class BaselineEvidenceTests(unittest.TestCase):
         p.write_text(json.dumps(doc))
         self.audit(p.parent, 2, "repeatability_checked")
 
+    def test_unique_counts_split_and_reconcile(self):
+        p = self.emit("unique_counts")
+        pristine = json.loads(p.read_text())
+        counts = pristine["counts"]
+        self.assertEqual((counts["generated"], counts["executed"],
+                          counts["unique_generated_sql"], counts["unique_executed_sql"],
+                          counts["unique_sql"], counts["generation_failures"]),
+                         (6, 2, 3, 2, 2, 1))
+        self.audit(p.parent, 0, "generated=6")
+        for key in ("unique_generated_sql", "unique_executed_sql", "unique_sql"):
+            with self.subTest(key=key):
+                doc = json.loads(json.dumps(pristine))
+                doc["counts"][key] += 1
+                p.write_text(json.dumps(doc))
+                self.audit(p.parent, 2, key)
+        doc = json.loads(json.dumps(pristine))
+        del doc["counts"]["unique_generated_sql"]
+        p.write_text(json.dumps(doc))
+        self.audit(p.parent, 2, "incomplete unique SQL counts")
+        # Old reports with neither field remain portable.
+        del doc["counts"]["unique_executed_sql"]
+        p.write_text(json.dumps(doc))
+        self.audit(p.parent, 0, "generated=6")
+
     def test_unwritable_evidence_path_is_failure(self):
         p = self.root / "not-a-directory"
         p.write_text("fixture")

@@ -20,8 +20,11 @@ LOCK = json.loads((ROOT / "data/grammar_rhs_lock.json").read_text())
 MAPPINGS = json.loads((ROOT / "data/grammar_rhs_mappings.json").read_text())
 
 
-def make_fixture(binary, output, mode):
-    run = subprocess.run([binary, str(output), mode], text=True, capture_output=True,
+def make_fixture(binary, output, mode, alternate=False):
+    args = [binary, str(output), mode]
+    if alternate:
+        args.append("alternate")
+    run = subprocess.run(args, text=True, capture_output=True,
                          timeout=45, check=False)
     if run.returncode:
         raise AssertionError(f"native fixture failed {mode}: {run.stderr[-3000:]}")
@@ -82,6 +85,65 @@ class NativeRhsEvidenceTest(unittest.TestCase):
                         self.assertIsNone(row["local_parser_ok_context"])
                     else:
                         self.assertIsNone(row["generated"])
+
+    def test_truthful_cpu_fixture_receipts_and_seed_regression(self):
+        for mode, source_id in MODES.items():
+            with self.subTest(mode=mode):
+                _, _, first, rows = self.runs[mode]
+                _, _, repeat, same_rows = make_fixture(BINARY, Path(self.temp.name), mode)
+                _, _, alternate, different_rows = make_fixture(
+                    BINARY, Path(self.temp.name), mode, alternate=True)
+                self.assertEqual(rows, same_rows)
+                self.assertNotEqual([r["sql"] for r in rows], [r["sql"] for r in different_rows])
+                for receipt, observed, seed in ((first, rows, 20261228),
+                                                (repeat, same_rows, 20261228),
+                                                (alternate, different_rows, 20261229)):
+                    self.assertEqual(receipt["seed"], seed)
+                    self.assertTrue(receipt["database"]["generator_version"])
+                    self.assertEqual(receipt["options"]["subquery_depth"], 1)
+                    self.assertTrue(receipt["options"]["branch_balance"])
+                    self.assertEqual(receipt["database"]["compatible_mode"],
+                                     "NOT_MEASURED" if mode == "og" else
+                                     "oracle" if mode == "ivory-oracle" else "pg")
+                    fixture = receipt["synthetic_fixture"]
+                    self.assertEqual(fixture["mode"], mode)
+                    self.assertEqual(fixture["catalog_origin"], "CPU_ONLY_SYNTHETIC")
+                    self.assertEqual(fixture["catalog_version_num"], 160004)
+                    self.assertLessEqual(fixture["attempts"], fixture["attempt_limit"])
+                    c = receipt["counts"]
+                    self.assertEqual(fixture["attempts"], c["generated"] + c["generation_failures"])
+                    self.assertEqual(sum(fixture["construction_failure_reasons"].values()),
+                                     c["generation_failures"])
+                    self.assertEqual(c["executed"], 0)
+                    self.assertEqual(c["unique_sql"], 0)
+                    self.assertEqual(c["unique_executed_sql"], 0)
+                    self.assertEqual(c["unique_generated_sql"], len({r["sql"] for r in observed}))
+                    self.assertTrue(all(r["executed"] is False for r in observed))
+                self.assertEqual(set(rhs.reviewed_shapes(source_id)),
+                                 {f for r in different_rows for f in rhs.validate_query(r)})
+        for args in (("no-such-mode",), ("pg", "unreviewed-seed")):
+            run = subprocess.run([BINARY, self.temp.name, *args], capture_output=True,
+                                 timeout=5)
+            self.assertEqual(run.returncode, 2)
+
+    def test_cpu_fixture_receipt_rejects_false_attempt_evidence(self):
+        p, _, doc, _ = make_fixture(BINARY, Path(self.temp.name), "pg")
+        audit = ROOT / "ci" / "check_run_receipt.py"
+
+        def check(code, detail):
+            proc = subprocess.run([sys.executable, "-B", str(audit), str(p.parent)],
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+            self.assertIn(detail, proc.stdout + proc.stderr)
+
+        check(0, "EVIDENCE_CONSISTENT")
+        doc["synthetic_fixture"]["attempts"] += 1
+        p.write_text(json.dumps(doc))
+        check(2, "attempt count disagrees")
+        doc["synthetic_fixture"]["attempts"] -= 1
+        doc["synthetic_fixture"]["accepted_root_forms"] += 1
+        p.write_text(json.dumps(doc))
+        check(2, "root form counts disagree")
 
     def test_missing_inconsistent_and_forced_wrong_mapping(self):
         _, _, summary, rows = self.runs["pg"]

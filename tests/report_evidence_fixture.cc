@@ -20,7 +20,29 @@ int main(int argc, char **argv) try {
   record.status = "ok";
   rep.query(record);
   const std::string variant = argv[2];
-  if (variant == "outcomes") {
+  if (variant == "unique_counts") {
+    record.index = 2; // same text, later skipped
+    record.status = "skipped";
+    record.executed = false;
+    rep.query(record);
+    record.index = 3;
+    record.sql = "select 7";
+    rep.query(record);
+    record.index = 4;
+    record.sql.clear(); // failed constructor, no SQL text
+    rep.note_generation_failure();
+    rep.query(record);
+    record.index = 5;
+    record.sql = "select 7";
+    record.executed = true;
+    record.status = "ok";
+    rep.query(record);
+    record.index = 6;
+    record.sql = "select 8";
+    record.executed = false;
+    record.status = "parser_ok";
+    rep.query(record);
+  } else if (variant == "outcomes") {
     // Exercise the actual producer with synthetic, non-network results.
     record.index = 2;
     record.status = "result_mismatch";

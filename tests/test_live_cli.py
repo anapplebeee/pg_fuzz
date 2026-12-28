@@ -36,7 +36,7 @@ class StaticChecks(unittest.TestCase):
         proc = run("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         help_text = proc.stdout + proc.stderr
-        for flag in ("--pre-test", "--pre-test-schema=NAME", "--branch-balance", "--evidence-dir", "--report", "--verify",
+        for flag in ("--no-connect", "--pre-test", "--pre-test-schema=NAME", "--branch-balance", "--evidence-dir", "--report", "--verify",
                      "--fail-on-unexpected", "--safe-only",
                      "--require-test-db", "--allow-database",
                      "--statement-timeout-ms", "--minimize", "--max-seconds",
@@ -52,6 +52,25 @@ class StaticChecks(unittest.TestCase):
                      "--parser=off|check|only"):
             self.assertIn(flag, help_text, flag)
         self.assertNotIn("--offline-select", help_text)
+
+    def test_no_connect_guard_precedes_all_backend_dispatch(self):
+        for args in (("--help",), ("--version",), ("--grammar-coverage",)):
+            proc = run("--no-connect", *args)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        # No connection strings from a real service; these intentionally
+        # invalid tokens must be rejected before any backend gets them.
+        for args in ((), ("--dry-run",), ("--parser=only",),
+                     ("--target=invalid-schema-fixture", "--dry-run"),
+                     ("--target=redis://invalid-schema-fixture/0",),
+                     ("--sqlite=invalid-schema-fixture",),
+                     ("--monetdb=invalid-schema-fixture",),
+                     ("--log-to=invalid-schema-fixture",),
+                     ("--grammar-coverage", "--target=invalid-schema-fixture"),
+                     ("--not-an-option",), ("--no-connect=0", "--version")):
+            with self.subTest(args=args):
+                proc = run("--no-connect", *args)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("refuses database-backed generation", proc.stderr)
 
     def test_grammar_coverage_feature_metadata(self):
         proc = run("--grammar-coverage")

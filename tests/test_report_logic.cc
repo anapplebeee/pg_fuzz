@@ -117,14 +117,16 @@ try {
               error_fingerprint("23505", "duplicate key"),
           "fingerprint keeps sqlstate");
 
-  // Connection string redaction
-  std::string redacted = sanitize_conninfo(
-      "host=localhost port=5432 password=secret user=rjdb");
-  require(!contains(redacted, "secret") && contains(redacted, "password=***"),
-          "conninfo password redacted");
-  std::string quoted = sanitize_conninfo("host=h password='a b' dbname=x");
-  require(!contains(quoted, "a b") && contains(quoted, "password=***"),
-          "quoted conninfo password redacted");
+  // Credentials may appear in URI authority, options, or escaped values.
+  for (const auto &dsn : {
+       "host=localhost port=5432 password=secret user=rjdb",
+       "host=h password='a b' dbname=x",
+       "postgresql://user:fixture_password@localhost/example",
+       "postgresql://localhost/example?password=fixture_password",
+       "passfile=/tmp/private_fixture sslkey=/tmp/private_fixture",
+       "options='-c custom.secret=fixture_password'"})
+    require(sanitize_conninfo(dsn) == "[redacted]",
+            "no DSN material retained in evidence");
 
   // Reporter evidence directory, dedup and summary
   std::string root = (std::filesystem::temp_directory_path() /
@@ -133,7 +135,7 @@ try {
   run_config cfg;
   cfg.seed = 17;
   cfg.dialect = "postgres";
-  cfg.target_sanitized = "host=h password=secret user=u";
+  cfg.target_sanitized = "postgresql://fixture:secret@localhost/example";
   cfg.database_name = "pg_fuzz_test";
   cfg.server_version = "16.4";
   cfg.generator_version = "pg16";
@@ -233,6 +235,8 @@ try {
   require(contains(summary, "\"passed\": 1"), "verification summary");
   require(contains(summary, "post_test"), "extra members preserved");
   require(!contains(summary, "secret"), "target redacted in summary");
+  require(!contains(slurp(rep.run_dir() + "/manifest.json"), "secret"),
+          "target redacted in manifest");
   require(std::filesystem::exists(rep.run_dir() + "/summary.json"),
           "summary.json exists");
   require(std::filesystem::exists(rep.run_dir() + "/manifest.json"),

@@ -94,7 +94,7 @@ struct run_config {
   std::string run_id;
   long seed = 0;
   std::string dialect;          ///< postgres | ivory-pg | ivory-oracle | other
-  std::string target_sanitized; ///< connection string without password
+  std::string target_sanitized; ///< redacted connection identifier
   std::string database_name;
   std::string server_version;
   std::string compatible_mode;
@@ -112,7 +112,7 @@ struct run_config {
   std::string initial_rng_state;
 };
 
-/// Remove password=... from a libpq connection string before recording it.
+/// Omit raw connection strings from evidence, regardless of syntax.
 std::string sanitize_conninfo(const std::string &conninfo);
 
 class reporter {

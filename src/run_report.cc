@@ -273,29 +273,11 @@ std::string error_fingerprint(const std::string &sqlstate,
 
 std::string sanitize_conninfo(const std::string &conninfo)
 {
-  std::string out = conninfo;
-  size_t pos = 0;
-  while (pos < out.size()) {
-    std::string key = lower(out.substr(pos, 8));
-    if (key.rfind("password", 0) == 0) {
-      size_t start = pos;
-      size_t eq = out.find('=', pos);
-      if (eq != std::string::npos) {
-        size_t end = out.find_first_of(" \t'\"", eq + 1);
-        if (eq + 1 < out.size() && out[eq + 1] == '\'') {
-          size_t quote = out.find('\'', eq + 2);
-          end = quote == std::string::npos ? std::string::npos : quote + 1;
-        }
-        if (end == std::string::npos)
-          end = out.size();
-        out.replace(start, end - start, "password=***");
-        pos = start + 11;
-        continue;
-      }
-    }
-    ++pos;
-  }
-  return out;
+  // Connection strings can be URIs or quoted/escaped key/value lists with
+  // arbitrary authentication options. Never persist any part of a raw DSN.
+  // Database name, server version and compatibility mode are recorded
+  // separately from the actual connection.
+  return conninfo.empty() ? "" : "[redacted]";
 }
 
 reporter::reporter() = default;

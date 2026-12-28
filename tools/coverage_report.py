@@ -761,17 +761,9 @@ def load_manifest(args):
 
 
 def redact_conninfo(target):
-    if not target or "=" not in target:
-        return "target"
-    safe = []
-    for part in target.split():
-        if "=" in part:
-            key = part.split("=", 1)[0]
-            if key.lower() in ("password", "passfile", "sslkey"):
-                safe.append(key + "=***")
-                continue
-        safe.append(part)
-    return " ".join(safe)
+    # Do not persist connection strings: URI credentials, quoted values and
+    # arbitrary libpq authentication options cannot be safely split on spaces.
+    return "[redacted]" if target else "target"
 
 
 def run_psql_json(psql, target, sql):

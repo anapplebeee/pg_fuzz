@@ -140,6 +140,44 @@ try {
           package_meta::canonical_type_name(pout->params[0].type_name) == "int4",
           "NOCOPY stripped from OUT parameter type");
 
+  // A schema collision must never adopt existing objects or delete them.
+  // Use only callbacks here; no database is contacted by this unit test.
+  for (bool og_mode : {false, true}) {
+    std::vector<std::string> calls;
+    bool refreshed = false;
+    auto collision = live_pretest::run(7, false, "sqlsmith_pt_conflict",
+        [&](const std::string &sql) {
+          calls.push_back(sql);
+          throw std::runtime_error("schema already exists");
+        }, [&](const std::string &) { refreshed = true; }, nullptr, og_mode);
+    require(!collision.ok() && !collision.active && collision.created.empty()
+            && !refreshed && calls.size() == 1 &&
+            calls[0] == "create schema sqlsmith_pt_conflict",
+            "collision refuses all further DDL");
+    auto cr = live_pretest::cleanup_checked(collision,
+        [&](const std::string &sql) { calls.push_back(sql); });
+    require(!cr.attempted && calls.size() == 1, "collision is never cleaned");
+
+    calls.clear();
+    auto partial = live_pretest::run(7, false, "sqlsmith_pt_owned",
+        [&](const std::string &sql) {
+          calls.push_back(sql);
+          if (calls.size() == 2) throw std::runtime_error("fixture failure");
+        }, {}, nullptr, og_mode);
+    require(!partial.ok() && partial.active && calls.size() == 2 &&
+            partial.created.size() == 1, "owned partial fixture stops immediately");
+    cr = live_pretest::cleanup_checked(partial,
+        [&](const std::string &sql) { calls.push_back(sql); });
+    require(cr.attempted && cr.drop_ok && calls.size() == 3 &&
+            calls.back() == "drop schema if exists sqlsmith_pt_owned cascade",
+            "only a freshly created schema is cleaned");
+  }
+  require(live_pretest::valid_test_schema("sqlsmith_pt_ok") &&
+          !live_pretest::valid_test_schema("sqlsmith_pt_") &&
+          !live_pretest::valid_test_schema("sqlsmith_pt_Uppercase") &&
+          !live_pretest::valid_test_schema("sqlsmith_pt_" + std::string(65, 'x')),
+          "invalid/truncated overrides rejected");
+
   // --- Oracle pre-test plan -----------------------------------------------
   auto ora = live_pretest::build_plan(1234, true);
   require(contains(ora.test_schema, "sqlsmith_pt_"), "isolated schema name");

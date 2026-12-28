@@ -53,6 +53,9 @@ struct result {
   bool ok() const { return failures.empty(); }
 };
 
+/// Validate a run-owned schema identifier without server-side truncation.
+bool valid_test_schema(const std::string &name);
+
 /// Build the deterministic pre-test plan for a seed.  When test_schema is
 /// non-empty it overrides the default seed-derived schema name (used to add a
 /// PID suffix for concurrent runs) and object identifiers are rebuilt with it.
@@ -76,7 +79,8 @@ std::string option_value(int argc, char *argv[]);
 /// Execute the plan: create the isolated schema, then each planned object.
 /// `execute` runs one DDL statement and throws on failure; `refresh` reloads
 /// catalog metadata for the test schema after creation (may be empty).
-/// Per-statement failures are recorded and the loop continues.
+/// A fresh schema must be created successfully before any other statement.
+/// A collision never adopts or deletes an existing schema.
 result run(std::uint64_t seed, bool oracle_mode,
            const std::string &test_schema,
            const std::function<void(const std::string &stmt)> &execute,

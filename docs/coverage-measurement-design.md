@@ -349,7 +349,7 @@ Oracle `sys` 内部类型到 SQL 表面名的映射：
 ### 7.2 离线复现与隐私
 
 - `--catalog-snapshot <file>` 载入保存的快照并校验 `format` 与 `dialect`，无需连接数据库；
-- 快照与报告不会写入连接密码（`redact_conninfo` 会遮蔽 `password/passfile/sslkey` 参数值）；
+- 快照与报告不保存原始连接串（`redact_conninfo` 整体遮蔽 DSN；数据库版本及模式另行记录）；
 - 实时目录采集与离线快照复现的 `summary` 与 `dimensions` 应完全一致，已在远端验证。
 
 ## 8. CLI 与输入输出

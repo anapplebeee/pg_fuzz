@@ -199,6 +199,8 @@ openGauss 生成器已接入本地 Bison/Flex parser 层（使用 openGauss 自�
 
 ### 5.1 清理
 
+仅在本轮无条件 CREATE SCHEMA 成功后取得清理资格。已有同名 schema 时立即失败，既不采用其中对象，也不删除。退出码必须反映已取得清理资格的 schema 清理失败。
+
 - 清理策略为 `drop_schema_cascade`：先按依赖顺序执行对象 DROP SQL，最后执行 `DROP SCHEMA IF EXISTS <schema> CASCADE`。
 - 使用 `cleanup_checked` 捕获删除命令是否成功。
 - 清理后执行残留探针：查询 `pg_namespace`（schema 是否存在）、`pg_class`（关系对象数）、`pg_proc`（函数/过程数）。

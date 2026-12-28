@@ -685,17 +685,9 @@ int main(int argc, char *argv[])
   string pre_test_schema_override;
   if (options.count("pre-test-schema")) {
     pre_test_schema_override = options["pre-test-schema"];
-    bool valid = pre_test_schema_override.rfind("sqlsmith_pt_", 0) == 0;
-    for (char c : pre_test_schema_override) {
-      if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) {
-        valid = false;
-        break;
-      }
-    }
-    if (!valid) {
-      cerr << "--pre-test-schema must be a safe identifier starting with "
-              "sqlsmith_pt_"
-           << endl;
+    if (!live_pretest::valid_test_schema(pre_test_schema_override)) {
+      cerr << "--pre-test-schema must be a lowercase identifier starting with "
+              "sqlsmith_pt_ and at most 63 bytes" << endl;
       return 1;
     }
     if (!pre_test_enabled) {
@@ -1147,15 +1139,6 @@ int main(int argc, char *argv[])
         // Route unqualified generated DDL into the isolated pre_test schema so
         // post_test's DROP SCHEMA CASCADE removes it; public remains as the
         // fallback for pre-existing objects.
-        try {
-          ensure_dut()->execute(
-              search_path_sql(pretest_result.test_schema), true);
-        } catch (const std::exception &e) {
-          cerr << "warning: could not set test schema search_path: "
-               << e.what() << endl;
-        }
-        cerr << "pre_test created " << pretest_result.created.size()
-             << " fixtures in schema " << pretest_result.test_schema << endl;
         pretest_cleanup_guard.fn = [&]() {
           bool cleanup_ok = false, schema_exists = false;
           long residual_objects = 0;
@@ -1169,6 +1152,13 @@ int main(int argc, char *argv[])
             cerr << ": " << cleanup_error;
           cerr << endl;
         };
+        dut_exec_result path_result = ensure_dut()->execute(
+            search_path_sql(pretest_result.test_schema), true);
+        if (!path_result.ok)
+          throw std::runtime_error("could not set test schema search_path: " +
+                                   path_result.message);
+        cerr << "pre_test created " << pretest_result.created.size()
+             << " fixtures in schema " << pretest_result.test_schema << endl;
       }
 
       // Some generated statements (DISCARD ALL / RESET ALL / SET search_path)
@@ -1379,7 +1369,7 @@ int main(int argc, char *argv[])
 
         if (result.ok) {
           if (rec.result_checked &&
-              (result.rows != 1 || result.scalar_is_null ||
+              (result.rows != 1 || result.columns != 1 || result.scalar_is_null ||
                result.scalar_value != "1")) {
             rec.status = "result_mismatch";
             std::ostringstream detail;
@@ -1617,7 +1607,8 @@ int main(int argc, char *argv[])
           rec.check_kind = "concurrent_session";
           if (results[i].ok) {
             bool self_ok = !rec.result_checked ||
-                (results[i].rows == 1 && !results[i].scalar_is_null &&
+                (results[i].rows == 1 && results[i].columns == 1 &&
+                 !results[i].scalar_is_null &&
                  results[i].scalar_value == "1");
             rec.status = self_ok ? "ok" : "result_mismatch";
             if (!self_ok) {
@@ -1882,7 +1873,7 @@ int main(int argc, char *argv[])
              << " unique_errors=" << reporter.unique_errors()
              << " run_dir=" << reporter.run_dir() << endl;
       }
-      if (verify_failed)
+      if (verify_failed || !post_cleanup_ok)
         return 1;
       return reporter.exit_code();
     }

@@ -130,6 +130,15 @@ def record(family, sql, status="ok", **extra):
     return rec
 
 
+class RedactionTests(unittest.TestCase):
+    def test_opaque_connection_redaction(self):
+        for value in ("postgresql://u:fixture_password@host/db",
+                      "postgresql://host/db?password=fixture_password",
+                      "host=h password='fixture password' dbname=d",
+                      "passfile=/tmp/private sslkey=/tmp/private"):
+            self.assertEqual(cov.redact_conninfo(value), "[redacted]")
+
+
 class TokenizerAndDetectionTests(unittest.TestCase):
     def test_comments_and_literals_are_not_sql_calls(self):
         sql = (

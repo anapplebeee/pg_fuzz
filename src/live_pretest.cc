@@ -111,15 +111,12 @@ std::string pg_procedure_ddl(const std::string &ident,
   return out.str();
 }
 
-void add_schema_and_table(plan &p, bool oracle, const std::string &h,
-                          bool open_gauss = false)
+void add_schema_and_table(plan &p, bool oracle, const std::string &h)
 {
   created_object schema_obj;
   schema_obj.kind = "schema";
   schema_obj.ident = p.test_schema;
-  schema_obj.ddl = open_gauss
-      ? "create schema " + p.test_schema
-      : "create schema if not exists " + p.test_schema;
+  schema_obj.ddl = "create schema " + p.test_schema;
   schema_obj.drop_sql = "drop schema if exists " + p.test_schema + " cascade";
   p.objects.push_back(schema_obj);
 
@@ -673,6 +670,19 @@ void add_large_fixture(plan &p, const std::string &h)
 
 } // namespace
 
+bool valid_test_schema(const std::string &name)
+{
+  // Use the conservative PG identifier limit, and do not allow silent case
+  // folding of an unquoted override. The database must accept CREATE itself.
+  if (name.rfind("sqlsmith_pt_", 0) != 0 || name.size() > 63 ||
+      name.size() == std::string("sqlsmith_pt_").size())
+    return false;
+  for (unsigned char c : name)
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+      return false;
+  return true;
+}
+
 plan build_plan(std::uint64_t seed, bool oracle_mode,
                 const std::string &test_schema,
                 const catalog_snapshot *catalog,
@@ -683,6 +693,8 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
   p.open_gauss_mode = open_gauss_mode;
   const std::string h = hex_seed(seed);
   p.test_schema = test_schema.empty() ? "sqlsmith_pt_" + h : test_schema;
+  if (!valid_test_schema(p.test_schema))
+    throw std::invalid_argument("invalid test schema identifier");
 
   std::mt19937_64 rng(seed);
   std::uniform_int_distribution<int> fn_count(1, 2);
@@ -704,7 +716,7 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
   members.push_back({"p_int", "integer", "", true});
   members.push_back({"p_txt", "varchar2", "", true});
 
-  add_schema_and_table(p, oracle_mode, h, open_gauss_mode);
+  add_schema_and_table(p, oracle_mode, h);
   std::string table_ident = p.objects[1].ident;
   std::string prefix = "pt" + h;
 
@@ -873,23 +885,29 @@ result run(std::uint64_t seed, bool oracle_mode,
                       open_gauss_mode);
   res.test_schema = p.test_schema;
 
+  // CREATE without IF NOT EXISTS is the ownership proof. A failed CREATE
+  // (duplicate name, permissions, or lost connection) must never trigger
+  // subsequent writes or a schema DROP.
+  if (p.objects.empty() || p.objects.front().kind != "schema")
+    throw std::logic_error("pre_test plan lacks its initial schema");
+  const auto &schema_obj = p.objects.front();
   try {
-    execute("drop schema if exists " + res.test_schema + " cascade");
-  } catch (const std::exception &) {
-    /* best effort; CREATE SCHEMA IF NOT EXISTS / CREATE OR REPLACE follows */
+    execute(schema_obj.ddl);
+  } catch (const std::exception &e) {
+    res.failures.push_back("DDL: " + schema_obj.ddl + " :: " + e.what());
+    return res;
   }
+  res.active = true;
+  res.created.push_back(schema_obj);
 
-  for (auto &obj : p.objects) {
-    std::string stmt = obj.ddl;
-    if (obj.kind == "schema")
-      stmt = (open_gauss_mode ? "create schema "
-                              : "create schema if not exists ") +
-             res.test_schema;
+  for (size_t i = 1; i < p.objects.size(); ++i) {
+    const auto &obj = p.objects[i];
     try {
-      execute(stmt);
+      execute(obj.ddl);
       res.created.push_back(obj);
     } catch (const std::exception &e) {
-      res.failures.push_back("DDL: " + stmt + " :: " + e.what());
+      res.failures.push_back("DDL: " + obj.ddl + " :: " + e.what());
+      return res;
     }
   }
 
@@ -900,7 +918,6 @@ result run(std::uint64_t seed, bool oracle_mode,
       res.failures.push_back("refresh: " + res.test_schema + " :: " + e.what());
     }
   }
-  res.active = true;
   return res;
 }
 

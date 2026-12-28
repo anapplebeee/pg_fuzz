@@ -90,3 +90,20 @@ Reference:
 : wait
 : pg_ctl -D /tmp/gcov stop
 : make coverage-html
+
+* pg_fuzz current maintenance items
+** DONE PostgreSQL builtin-sweep + target rotation wiring
+   - Added src/pg_builtin.*, pg_builtin_function family, deterministic inventory field.
+** DONE Unified coverage report denominators and metadata
+   - coverage_report.py reports live vs default-scheduled family coverage and run metadata; README snapshot must be refreshed after each measured run.
+** DONE Known-issue skip list separation
+   - docs/skip-known-coredump.list remains the default guard; docs/skip-known-issues.list adds already-recorded real IvorySQL defects for clean baseline runs.
+** TODO Future generator expansion
+   - Re-evaluate stale TODO items above: identifier quoting is partially covered by randomized identifiers; composite/record types and array coverage remain candidates.
+   - Add focused regression cases whenever a new builtin target input domain or lifecycle family is fixed.
+   - Oracle official generator remains lowest priority until pg/ivorysql_oracle coverage stabilizes.
+
+** DONE 2026-12-28 final validation and documentation snapshot (commit 187315a)
+   - Final code build + ctest 10/10 passed; IvorySQL Oracle final 10-minute run v8 (71,275 records, ok 63,758, 5 timeouts, 1 result_mismatch, 3 unexpected_error) and PG builtin-sweep/live validation completed.
+   - README.md / README.zh-CN.md now carry the 2026-12-28 measured coverage snapshot (commit 187315a) and final PG/IvorySQL verification tables; candidate report calibrated with v8 evidence.
+   - Residual generator input-domain noise / database candidates tracked in docs/candidate-bug-report-20261228.md; next round should focus on arbitrary-OID input filtering (pg_get_propgraphdef) and interval typmod mixing after database-side triage.

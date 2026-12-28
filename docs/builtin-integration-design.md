@@ -588,3 +588,18 @@ Risk classes: pure 2652/2652, resource 37/37, session_state 21/21, transaction 6
   的 440 类 unexpected error（如嵌套表不支持等）以及一次
   `sys.ora_format_error_stack()` 触发的后台 SIGSEGV；这些属于后续随机生成器
   治理范围，不计入本次内置目录 sweep 结果，但已记录为已知问题。
+
+## 2026-12-28 PostgreSQL builtin sweep 与噪声治理更新
+
+- 新增 `src/pg_builtin.hh/.cc`：PostgreSQL builtin target picker 复用共享 `target_rotation::rotator` 按最少使用轮转；typed argument 生成覆盖标量/数组/常见 SQL 类型，对动态查询/模式 XML/`interval_avg` 等特殊输入域做定向约束；结果检查为单行 `1` 的 `determinism` 或 `row_shape` 断言。`--builtin-sweep` 不再拒绝 `--generator=pg`，`pg_builtin_function` 作为默认随机家族参与调度。
+- inventory 记录 `deterministic` 字段；PG loader 按 `pg_catalog` schema、伪类型和副作用函数（序列/大对象/复制/统计重置/BRIN/GIN 清理/系统 collation 导入等）过滤目标并标记 `filter_reason`。
+- 高风险/缺失构造定向家族：`select_typed_literal`、`select_array_constructor`、`do_plpgsql_lifecycle`（PG）、`create_dependency_lifecycle`、`oracle_lob_raw_type_lifecycle`（RAW/LONG RAW/BLOB/NCLOB/TIMESTAMP WITH LOCAL TIME ZONE）。
+- IvorySQL Oracle 噪声收敛：Oracle 模式下 `LISTEN/NOTIFY` payload 不以空串生成，`COPY ... null ''` 改为非空 `NULL` 标记；`oracle_builtin_function` 随机参数使用 typical 域；`oracle_structured_query` 的 `MOD(ABS(NUMBER), int)` 显式转 `number`；`DBMS_SCHEDULER.run_job/stop_job` 在 IvorySQL 下固定 `use_current_session=true`；`DBMS_TRANSACTION.commit/rollback` 作为单条 autocommit CALL 执行；`REVERSE` 循环从 `oracle_plsql_control` 拆分为 `oracle_plsql_reverse_loop` 便于通过 `docs/skip-known-issues.list` 单独标注已知缺陷。
+- `docs/skip-known-issues.list` 合并已知 coredump 规则与已记录的真实 Oracle 兼容缺陷；默认运行仍保留这些真实 bug 信号，基线验证时显式传入该清单。
+## 2026-12-28 最终验证快照（PG / IvorySQL Oracle）
+
+- 远端完整构建通过，`ctest --output-on-failure` **10/10 通过**（最终代码，commit `187315a`）。
+- PG 16.4 定向 sweep（`--generator=pg --builtin-sweep --max-seconds=90 --seed=103`，`skip-known-coredump.list`）：sweep 阶段在 352 ms 内执行全部 1,811/1,811 个 targetable 内置目标，共生成 29,679 条：`ok=26,541`、`expected_error=3,092`、`environmental_error=45`（本机 PG 构建未启用 libxml 导致的 `0A000 unsupported XML feature`）、`unexpected_error=0`、`timeout=1`、`result_checked=2,851`、`result_mismatches=0`；repeatability 2,065 条、0 不一致；`pre_test` 创建 34 个夹具，`post_test` 清理干净（residual 0）。
+- PG 16.4 普通随机运行（`--generator=pg --max-seconds=60 --seed=5555`）：20,000 条，`ok=17,860`、`expected_error=2,108`、`environmental_error=32`（同为无 libxml 环境）、`unexpected_error=0`、`timeout=0`、`result_checked=728`、`result_mismatches=0`；repeatability 1,488 条、0 不一致；`pre_test` 36 个夹具，`post_test` 清理干净。
+- PG 参数生成修复：`float8/int8/interval` 统计状态数组按函数固定长度填充（3/6 元素 float8[]、2 元素 int8[]/interval[]）；`daterange`/`tsrange`/`tstzrange`/`numrange`/`int4range`/`int8range` 使用有序下上界和合法 `[]`/`[)`/`(]`/`()` bound flags；`currtid2`、`pg_nextoid`、`pg_sequence_last_value`、`pg_read_file*`、`int4_avg_combine` 与 `interval(interval,int4)` 标记 `requires_context` 并从定向目标排除；随机 routine 池与定向目标均排除 `equalimage` 支持函数上下文。
+- IvorySQL Oracle 10 分钟最终运行（v8）与执行覆盖率快照见 `README.md` / `README.zh-CN.md` 与 `docs/candidate-bug-report-20261228.md`。

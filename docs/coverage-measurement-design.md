@@ -481,3 +481,24 @@ Risk classes: A=pure: verified 2652/2652 (executed 2652); D=resource: verified 3
 | `test_native_grammar.py` | 校验静态清单字段与 `runtime_measured=false` 语义声明 |
 | `README.md` / `README.zh-CN.md` | 使用入口与命令示例 |
 | `docs/coverage-measurement-design.md` | 本设计文档 |
+
+## 12. 2026-12-28 口径统一更新
+
+- 静态 manifest 为每个生成器增加 `default_scheduled_families`，并为每个家族增加 `default_scheduled_<generator>` 标记：IvorySQL Oracle 默认调度分母排除了 `matrix_unsupported_families`（支持矩阵明确不支持）和 `legacy_self_check_disabled_families`（`--legacy-self-check` 才启用）。
+- 报告中 `statement_families` 同时保留 `live` 口径（注册且可生成）与 `default_scheduled` 口径（默认调度器实际可选中），并在 `default_scheduled_basis` / `excluded_from_default_schedule` 中说明分母依据与排除原因；features 统计切换到默认调度家族。旧 manifest 缺少调度字段时自动回退到 live 口径，保持向后兼容。
+- 报告 `inputs` 写入 `git_commit`、`report_generated_at`、dialect/generator、静态 manifest 摘要以及自动发现的 `summary.json` 运行元数据，避免快照日期、commit 与运行配置口径漂移。
+- PostgreSQL `DO $tag$ ... $tag$` 块体在词法中会被折叠为单个字符串 token；构造探针现在额外在 raw SQL 中检测 `dynamic_sql` 与 `exception_handler`，使 PG 的 DO/EXECUTE/EXCEPTION 覆盖不会被误报为缺失。
+## 13. 2026-12-28 最终验证快照（commit 187315a）
+
+- 远端构建与 `ctest --output-on-failure`：**10/10 通过**。
+- IvorySQL Oracle 最终 10 分钟证据（v8，`/tmp/ivory_final_10m_v8/run-20261228-105739-96320/`，71,275 条）：`status=ok` 执行覆盖率如下（报告 `/tmp/iv_coverage_20261228.json`，`inputs.git_commit=187315a`，目录采集时间 2026-12-28）：
+  - 语法语句家族：`166/198` live（注册 202；默认调度 `166/172`，96.5%）；
+  - 语句产生式：`124/125` live（总计 129）；语法构造：`40/45`；features：`11/11`；
+  - 内置函数（inventory target 口径）：`1,457/2,629` 通过校验（含 value/row_shape/determinism 等 check_kind）；
+  - package：`12/12` 全部覆盖、11/12 包内全部成员通过校验；成员 `78/80` 通过校验、`80/80` 已执行；
+  - 类型：`77/80`（accepted 口径 `78/80`）；缺失类型为 `clob`、`long`、`refcursor`。
+- PostgreSQL 16.4 live 20,000 条证据（报告 `/tmp/pg_coverage_20261228.json`，`inputs.git_commit=187315a`）：
+  - 语句家族 `140/140` live（注册 144，全部默认调度）；语句产生式 `120/120` live（总计 124）；构造 `39/39`；features `10/10`；
+  - 内置函数 `412/1,811` 通过校验（executed `426/1,811`）；类型 `64/65`（缺 `regrole`）。
+- PG `--builtin-sweep` 90 秒 sweep 全部目标（`1,811/1,811`，352 ms）且 0 unexpected；45 条 `environmental_error` 为本机 PG 构建未启用 libxml 导致。
+- 覆盖率口径说明：上表主口径只统计 `status=ok`；`accepted_*` 另含 `expected_error` 与 `result_mismatch`。IvorySQL 最终运行残余的 `unexpected_error=3` / `result_mismatch=1`、5 条超时及候选/噪声分类见 `docs/candidate-bug-report-20261228.md`。

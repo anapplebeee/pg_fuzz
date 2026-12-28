@@ -42,13 +42,16 @@ using namespace std;
 bool available_syntax_only(struct scope *) { return false; }
 
 static bool parser_syntax_check_mode = false;
+static bool parser_only_generation_mode = false;
 
-void set_parser_syntax_check_active(bool active)
+void set_parser_syntax_check_active(bool active, bool parser_only)
 {
   parser_syntax_check_mode = active;
+  parser_only_generation_mode = active && parser_only;
 }
 
 bool parser_syntax_check_active() { return parser_syntax_check_mode; }
+bool parser_only_generation_active() { return parser_only_generation_mode; }
 
 namespace {
 

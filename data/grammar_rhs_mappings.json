@@ -1,0 +1,688 @@
+{
+  "format": "pgfuzz-reviewed-native-rhs-map-v1",
+  "sources": [
+    {
+      "source_id": "pg-sql",
+      "inventory_sha256": "a4238cb35279ec3547fc4ba29d8dd20ecabe97d78109f4fd57e3b27f3c6ad13e",
+      "proofs": {
+        "query_spec.root.where.included": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/where_clause/1:5eed27e0f47705ab3a3f8bbbe42e8963045537922a10668a882eda975e3e30cd",
+            "rule": "where_clause",
+            "rhs": [
+              "WHERE",
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.where.omitted": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/where_clause/2:67fb880cd7ddb142c517adad4f6a376488305466c4fef512266d45a178471e59",
+            "rule": "where_clause",
+            "rhs": []
+          }
+        ],
+        "query_spec.root.limit.limit": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.limit_offset": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit/1:788e22266fcbaa473c31a7d5bfa2e9c5fa5bd66c96ec63968bd9d1e51638dc3c",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause",
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/offset_clause/1:d98420e8f6c09d4199ca8f96367a1383b4e1e19e2ec096ad50f86610a2b9f742",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_offset_value"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_offset_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_offset_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_rows": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit/4:0f61c6a9be7ff5bbbcada7c9846decd9b877a32f884070f903afa14c34f56c39",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/offset_clause/2:68e65ce096c15dd3ab1f52f7ed98e1df4e6f8610297a737fbd1ea8cbda932d5e",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_fetch_first_value",
+              "row_or_rows"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_only": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/limit_clause/3:57e547137ee37f9dbc2bb7be378fcee72ecc0b418ea411fd32a8e74cc2e7204b",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_fetch": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit/2:e85ce8fcd2ddabc89e9650462ff83a4dbb0d927f7310c0e138eb76cf1ece2fcc",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause",
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/offset_clause/2:68e65ce096c15dd3ab1f52f7ed98e1df4e6f8610297a737fbd1ea8cbda932d5e",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_fetch_first_value",
+              "row_or_rows"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/limit_clause/3:57e547137ee37f9dbc2bb7be378fcee72ecc0b418ea411fd32a8e74cc2e7204b",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_with_ties": [
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "pg-sql@2caa85f4aae689e6f6721d7363b4c66a2a6417d6:9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad/limit_clause/4:c13c351b89eff5da1749b89b3aff4a0e0c0e5ad63285809d40260e09a69e00bc",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "WITH",
+              "TIES"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "source_id": "ivory-pg-sql",
+      "inventory_sha256": "848d1cc1cee7d1bfeea4f6e9a46e0a7ce0ce7bd41866659b69dbb4aac90376e2",
+      "proofs": {
+        "query_spec.root.where.included": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/where_clause/1:5eed27e0f47705ab3a3f8bbbe42e8963045537922a10668a882eda975e3e30cd",
+            "rule": "where_clause",
+            "rhs": [
+              "WHERE",
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.where.omitted": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/where_clause/2:67fb880cd7ddb142c517adad4f6a376488305466c4fef512266d45a178471e59",
+            "rule": "where_clause",
+            "rhs": []
+          }
+        ],
+        "query_spec.root.limit.limit": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.limit_offset": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit/1:788e22266fcbaa473c31a7d5bfa2e9c5fa5bd66c96ec63968bd9d1e51638dc3c",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause",
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/offset_clause/1:d98420e8f6c09d4199ca8f96367a1383b4e1e19e2ec096ad50f86610a2b9f742",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_offset_value"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_offset_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_offset_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_rows": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit/4:0f61c6a9be7ff5bbbcada7c9846decd9b877a32f884070f903afa14c34f56c39",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/offset_clause/2:68e65ce096c15dd3ab1f52f7ed98e1df4e6f8610297a737fbd1ea8cbda932d5e",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_fetch_first_value",
+              "row_or_rows"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_only": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/limit_clause/3:57e547137ee37f9dbc2bb7be378fcee72ecc0b418ea411fd32a8e74cc2e7204b",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_fetch": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit/2:e85ce8fcd2ddabc89e9650462ff83a4dbb0d927f7310c0e138eb76cf1ece2fcc",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause",
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/offset_clause/2:68e65ce096c15dd3ab1f52f7ed98e1df4e6f8610297a737fbd1ea8cbda932d5e",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_fetch_first_value",
+              "row_or_rows"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/limit_clause/3:57e547137ee37f9dbc2bb7be378fcee72ecc0b418ea411fd32a8e74cc2e7204b",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_with_ties": [
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-pg-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c/limit_clause/4:c13c351b89eff5da1749b89b3aff4a0e0c0e5ad63285809d40260e09a69e00bc",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "WITH",
+              "TIES"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "source_id": "ivory-ora-sql",
+      "inventory_sha256": "86671602f3653c77cc4ca940993136822259087aa535c7da7e67dcda52f7ab32",
+      "proofs": {
+        "query_spec.root.where.included": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/where_clause/1:5eed27e0f47705ab3a3f8bbbe42e8963045537922a10668a882eda975e3e30cd",
+            "rule": "where_clause",
+            "rhs": [
+              "WHERE",
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.where.omitted": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/where_clause/2:67fb880cd7ddb142c517adad4f6a376488305466c4fef512266d45a178471e59",
+            "rule": "where_clause",
+            "rhs": []
+          }
+        ],
+        "query_spec.root.limit.limit": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.limit_offset": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit/1:788e22266fcbaa473c31a7d5bfa2e9c5fa5bd66c96ec63968bd9d1e51638dc3c",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause",
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/offset_clause/1:d98420e8f6c09d4199ca8f96367a1383b4e1e19e2ec096ad50f86610a2b9f742",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_offset_value"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_offset_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_offset_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_rows": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit/4:0f61c6a9be7ff5bbbcada7c9846decd9b877a32f884070f903afa14c34f56c39",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/offset_clause/2:68e65ce096c15dd3ab1f52f7ed98e1df4e6f8610297a737fbd1ea8cbda932d5e",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_fetch_first_value",
+              "row_or_rows"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_only": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/limit_clause/3:57e547137ee37f9dbc2bb7be378fcee72ecc0b418ea411fd32a8e74cc2e7204b",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_fetch": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit/2:e85ce8fcd2ddabc89e9650462ff83a4dbb0d927f7310c0e138eb76cf1ece2fcc",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause",
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/offset_clause/2:68e65ce096c15dd3ab1f52f7ed98e1df4e6f8610297a737fbd1ea8cbda932d5e",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_fetch_first_value",
+              "row_or_rows"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/limit_clause/3:57e547137ee37f9dbc2bb7be378fcee72ecc0b418ea411fd32a8e74cc2e7204b",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_with_ties": [
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "ivory-ora-sql@2269591ea327cbf99e7db6f518ec6ecf67cdadee:5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b/limit_clause/4:c13c351b89eff5da1749b89b3aff4a0e0c0e5ad63285809d40260e09a69e00bc",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "select_fetch_first_value",
+              "row_or_rows",
+              "WITH",
+              "TIES"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "source_id": "og-sql",
+      "inventory_sha256": "8a00f580cd5f2547a31cd608fa07a11317d8a4690fcd97bc52bae1ec8d989245",
+      "proofs": {
+        "query_spec.root.where.included": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/where_clause/1:5eed27e0f47705ab3a3f8bbbe42e8963045537922a10668a882eda975e3e30cd",
+            "rule": "where_clause",
+            "rhs": [
+              "WHERE",
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.where.omitted": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/where_clause/2:67fb880cd7ddb142c517adad4f6a376488305466c4fef512266d45a178471e59",
+            "rule": "where_clause",
+            "rhs": []
+          }
+        ],
+        "query_spec.root.limit.limit": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.limit_offset": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit/1:788e22266fcbaa473c31a7d5bfa2e9c5fa5bd66c96ec63968bd9d1e51638dc3c",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause",
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/limit_clause/1:f8ba7b52123e28ff9fbaa01873a3893257c0f5b1ed00b8e86db8cae30d0e8bb2",
+            "rule": "limit_clause",
+            "rhs": [
+              "LIMIT",
+              "select_limit_value"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_limit_value",
+            "rhs": [
+              "a_expr"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/offset_clause/1:d98420e8f6c09d4199ca8f96367a1383b4e1e19e2ec096ad50f86610a2b9f742",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_offset_value"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_offset_value/1:2ba9275dac0ee5c729e5142931da000691969b2b549bf97b33f75795fe162fe6",
+            "rule": "select_offset_value",
+            "rhs": [
+              "a_expr"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_rows": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit/5:0f61c6a9be7ff5bbbcada7c9846decd9b877a32f884070f903afa14c34f56c39",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/offset_clause/2:ad3b2e874dde0ec5a921af592a1df5fe6fb5d63521e63ae14c4f58e4a501f26a",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_offset_value2",
+              "row_or_rows"
+            ]
+          }
+        ],
+        "query_spec.root.limit.fetch_only": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit/3:ddd5fa93e3b348b93719a23540530cffbfd9602c8d7ddf0a63c2adc9973e8a3f",
+            "rule": "select_limit",
+            "rhs": [
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/limit_clause/2:a1c85be07ef1ccfa593abf8e958e623fb44e0285acb94c60375eae4a9897a4ce",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "opt_select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ],
+        "query_spec.root.limit.offset_fetch": [
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/select_limit/2:e85ce8fcd2ddabc89e9650462ff83a4dbb0d927f7310c0e138eb76cf1ece2fcc",
+            "rule": "select_limit",
+            "rhs": [
+              "offset_clause",
+              "limit_clause"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/offset_clause/2:ad3b2e874dde0ec5a921af592a1df5fe6fb5d63521e63ae14c4f58e4a501f26a",
+            "rule": "offset_clause",
+            "rhs": [
+              "OFFSET",
+              "select_offset_value2",
+              "row_or_rows"
+            ]
+          },
+          {
+            "id": "og-sql@08fdae524a5dba3bed624e69646ca222c8c85860:58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632/limit_clause/2:a1c85be07ef1ccfa593abf8e958e623fb44e0285acb94c60375eae4a9897a4ce",
+            "rule": "limit_clause",
+            "rhs": [
+              "FETCH",
+              "first_or_next",
+              "opt_select_fetch_first_value",
+              "row_or_rows",
+              "ONLY"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

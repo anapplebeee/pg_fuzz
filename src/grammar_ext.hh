@@ -49,13 +49,14 @@ bool last_statement_safe_only();
 /// Availability predicate for families registered only in the grammar
 /// coverage catalogue (never emitted into live runs).
 bool available_syntax_only(struct scope *s);
-/// True while SQL generation is being validated by the standalone Bison/Flex
-/// parser layer.  A few openGauss grammar actions (notably CALL) perform
-/// catalog lookups during parsing, which the standalone parser runtime stubs
-/// out; those families stay live for normal runs but are skipped while the
-/// parser-only/parser-check mode is active.
-void set_parser_syntax_check_active(bool active);
+/// Standalone parser validation is active in check and only modes. Some
+/// actions (notably openGauss CALL) require a live catalog, so keep those
+/// parser-incompatible families excluded in both modes.
+void set_parser_syntax_check_active(bool active, bool parser_only);
 bool parser_syntax_check_active();
+/// Syntax-only shapes with no live execution contract are eligible only in
+/// parser=only, never parser=check (which must still execute the same SQL).
+bool parser_only_generation_active();
 
 std::shared_ptr<prod> native_statement_factory(struct scope *s);
 /// Build a production that calls one specific built-in catalog target

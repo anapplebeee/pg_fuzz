@@ -16,6 +16,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,11 +98,11 @@ table *og_pick_user_base_table(struct scope *s)
 }
 
 // openGauss rejects VERIFY inside a multi-command string.  For live runs we
-// target an existing user table in a single statement; the parser check has
-// no catalog data and keeps validating the self-contained lifecycle form.
+// target an existing user table in a single statement, even with parser=check.
+// Only parser=only permits the non-executing lifecycle form.
 bool og_verify_available(struct scope *s)
 {
-  if (parser_syntax_check_active())
+  if (parser_only_generation_active())
     return true;
   return og_pick_user_base_table(s) != 0;
 }
@@ -643,10 +644,10 @@ gt::node_ptr og_alter_schema_tree(struct scope *s)
 {
   const std::string name = gt::identifier("og_schema");
   // WITH BLOCKCHAIN requires enable_ledger=on at runtime.  Keep both
-  // alternatives under the local parser check, but only emit the runnable
+  // alternatives under parser=only, but only emit the runnable
   // WITHOUT BLOCKCHAIN form against a live target.
   gt::node_ptr alter =
-      parser_syntax_check_active()
+      parser_only_generation_active()
           ? gt::choice({ gt::text("alter schema " + name + " with blockchain;"),
                          gt::text("alter schema " + name + " without blockchain;") })
           : gt::text("alter schema " + name + " without blockchain;");
@@ -1723,7 +1724,7 @@ gt::node_ptr og_shrink_tree(struct scope *s)
 
 gt::node_ptr og_verify_tree(struct scope *s)
 {
-  if (!parser_syntax_check_active()) {
+  if (!parser_only_generation_active()) {
     table *tab = og_pick_user_base_table(s);
     if (tab) {
       std::string sql = og_pick({ "analyze verify ", "analyse verify " });
@@ -1733,6 +1734,7 @@ gt::node_ptr og_verify_tree(struct scope *s)
         sql += " cascade";
       return gt::text(sql);
     }
+    throw std::runtime_error("openGauss VERIFY requires a live user table");
   }
   og_table_def tab = og_make_table(s, "og_verify_tbl", 1, 2);
   return gt::seq({

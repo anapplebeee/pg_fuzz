@@ -442,6 +442,7 @@ void select_list::out(std::ostream &out)
 }
 
 void query_spec::out(std::ostream &out) {
+  rendered_rhs_forms_.clear();
   out << "select " << set_quantifier;
   if (!distinct_on.empty()) {
     out << " on (";
@@ -477,6 +478,18 @@ void query_spec::out(std::ostream &out) {
   if (limit_clause.length()) {
     indent(out);
     out << limit_clause;
+  }
+  // Only the exact, unwrapped root query_spec currently has reviewed source
+  // RHS mappings. Record from the emitted AST, not a keyword scan and not the
+  // pre-render choice list from speculative or nested nodes.
+  if (out.good() && !pprod && myscope.subquery_depth == 0 &&
+      typeid(*this) == typeid(query_spec)) {
+    rendered_rhs_forms_.push_back(search ? "query_spec.root.where.included"
+                                        : "query_spec.root.where.omitted");
+    if (!chosen_limit_form_.empty() && !limit_clause.empty() &&
+        chosen_limit_text_ == limit_clause)
+      rendered_rhs_forms_.push_back("query_spec.root.limit." +
+                                    chosen_limit_form_);
   }
 }
 
@@ -661,6 +674,8 @@ query_spec::query_spec(prod *p, struct scope *s, bool lateral,
       cons << "fetch first " << (1 + d6() % 10) << " rows with ties";
     }
     limit_clause = cons.str();
+    chosen_limit_form_ = forms.at(static_cast<size_t>(choice));
+    chosen_limit_text_ = limit_clause;
   }
 }
 

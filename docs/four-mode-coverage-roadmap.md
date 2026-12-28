@@ -105,3 +105,5 @@ P3验收：每个程序/对象/时序模型含正常、错误、边界和人为�
 ### P2 阶段进展：官方源码级 RHS 分母
 
 [锁定版本的 Bison RHS 分支清单](grammar-rhs-inventory.md) 已补齐四模式 SQL + PL 文法的源码级可复算分母、逐分支 ID 和显式未映射列表。下一步从 `syntax_selected` 原生生成树/AST 决策建立 reviewed 的语义映射，以及实测解析/执行/独立校验的逐键证据；不要直接用词法匹配或 count 比例填充官方覆盖率。源码中语义动作可能继续调用手写子解析器，仍需另行建模。
+
+P2 最小闭环新增：从原生根 query_spec 实际渲染的 WHERE/LIMIT 结构及对应 AST 决策，映射四个 SQL 来源中的 51 个精确 RHS ID，详见[原生证据映射](grammar-rhs-inventory.md#native-proof-overlay)。CPU 目录夹具已验证覆盖所有映射项；没有真库执行或逐 RHS parser reduction。其余 SQL/PL 分支、类型函数、语句生命周期和内核反馈仍需持续扩展。

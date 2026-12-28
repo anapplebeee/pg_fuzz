@@ -66,6 +66,9 @@ struct prod {
   /// runner records them in the evidence log so coverage_report.py can verify
   /// actual execution instead of inferring coverage from SQL tokens.
   virtual std::vector<std::string> coverage_target_ids() const { return {}; }
+  /// Source-independent, structurally proven forms from this production's
+  /// final SQL render. Only specifically reviewed AST classes opt in.
+  virtual std::vector<std::string> rendered_rhs_forms() const { return {}; }
   /// Result check category: binary_exact, domain, state, transaction, resource,
   /// differential, none, ...
   virtual std::string check_kind() const { return ""; }
@@ -83,6 +86,9 @@ struct prod {
 /// Aggregates instrumented decisions from visited nodes of the retained AST.
 /// Legacy visitors that do not expose a child remain an explicit trace gap.
 grammar_tree::branch_trace collect_syntax_decisions(prod &root);
+namespace run_report { struct query_record; }
+/// Same final retained-AST evidence attachment in the runner and CPU fixture.
+void attach_syntax_decisions(run_report::query_record &record, const prod &root);
 
 inline std::ostream& operator<<(std::ostream& s, prod& p)
 {

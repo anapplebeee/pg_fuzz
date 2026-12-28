@@ -54,6 +54,8 @@ struct query_record {
   std::vector<std::string> target_ids;
   std::vector<std::string> syntax_selected;
   std::vector<std::string> syntax_candidates;
+  // Render-proven forms, separate from general instrumented decisions.
+  std::vector<std::string> native_rhs_forms;
   /// Result check category (determinism/domain/binary_exact/state/...).
   std::string check_kind;
   /// True when this query came from the target-directed built-in sweep.

@@ -4,6 +4,7 @@
 #include <typeinfo>
 #include <stdexcept>
 #include "prod.hh"
+#include "run_report.hh"
 #include "impedance.hh"
 
 prod::prod(struct prod *parent)
@@ -62,4 +63,17 @@ grammar_tree::branch_trace collect_syntax_decisions(prod &root)
   } v;
   root.accept(&v);
   return v.trace;
+}
+
+void attach_syntax_decisions(run_report::query_record &rec, const prod &gen)
+{
+  std::set<std::string> selected, candidates;
+  for (const auto &event : gen.syntax_decisions) {
+    selected.insert(event.selected);
+    candidates.insert(event.candidates.begin(), event.candidates.end());
+  }
+  rec.syntax_selected.assign(selected.begin(), selected.end());
+  rec.syntax_candidates.assign(candidates.begin(), candidates.end());
+  if (rec.family == "select_query")
+    rec.native_rhs_forms = gen.rendered_rhs_forms();
 }

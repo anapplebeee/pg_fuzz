@@ -424,6 +424,7 @@ void reporter::query(const query_record &record)
     }
     queries_out_ << "], \"syntax_selected\": " << string_array(record.syntax_selected)
                  << ", \"syntax_candidates\": " << string_array(record.syntax_candidates)
+                 << ", \"native_rhs_forms\": " << string_array(record.native_rhs_forms)
                  << ", \"check_kind\": "
                  << json_escape(record.check_kind)
                  << ", \"sweep\": " << (record.sweep ? "true" : "false")

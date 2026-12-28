@@ -19,10 +19,12 @@ native generator's `syntax_selected` traces remain different metrics.
 | IvorySQL 6.0 Oracle (`2269591e`) | 842 / 4,012 | 122 / 467 | 4,479 |
 | openGauss 5.0.0 upstream (`08fdae52`) | 1,134 / 4,412 | 130 / 415 | 4,827 |
 
-Counted from all eight locked upstream files. All 16,566 source alternatives
-are explicitly `UNMAPPED`; real parser coverage, execution coverage and
-independent result verification for these official IDs are **NOT_MEASURED**.
-Do not combine them into a cross-engine coverage percentage. These snapshots
+Counted from all eight locked upstream files. The raw source inventory
+deliberately starts with all 16,566 alternatives `UNMAPPED`. The separate
+native proof overlay below maps 51 reviewed alternatives; the remaining
+16,515 are unmapped. Actual parser reductions and independent per-alternative
+behavior are still **NOT_MEASURED**. Do not combine engines into a coverage
+percentage. These snapshots
 are reference versions, not a claim that a customer's running server has the
 same grammar. In particular, upstream openGauss 5.0.0 is not a private/vendor
 GaussDB 507 build, and the inventory is not a particular compile-time
@@ -97,3 +99,42 @@ actions can invoke hand-written subparsers that need separate instrumentation.
 - Maintain a separate engine/version/build-scoped inner-module branch
   denominator from actual instrumented database execution. See the
   [four-mode roadmap](four-mode-coverage-roadmap.md).
+
+## Native proof overlay
+
+`data/grammar_rhs_mappings.json` contains the reviewed exact ID and normalized
+RHS pairs for root `select_query` / `query_spec` WHERE and LIMIT forms, for
+each of the four locked SQL sources. The native C++ AST emits
+`native_rhs_forms` only from the exact root query_spec's **final** rendering;
+constructor-only decisions, nested/unvisited nodes, replaced clauses,
+unsupported dialect forms and other statement families are not guessed.
+The evidence join also requires the corresponding native typed decision.
+Ambiguous optional parent productions are intentionally not mapped.
+
+| Source | Reviewed mapped source RHS IDs | Unmapped SQL IDs |
+|---|---:|---:|
+| pg-sql | 13 | 3,269 |
+| ivory-pg-sql | 13 | 3,463 |
+| ivory-ora-sql | 13 | 3,999 |
+| og-sql | 12 | 4,400 |
+
+All procedural RHS IDs remain unmapped. The CPU-only regression invokes the
+production query_spec generator with small synthetic catalogs and the actual
+reporter, reaching every reviewed native proof and exact locked target ID in
+the optional official-source test. It does **not** execute SQL or establish
+that a running server has that source revision.
+
+```sh
+python3 tools/grammar_rhs_report.py   --lock data/grammar_rhs_lock.json   --mapping data/grammar_rhs_mappings.json   --source-dir /path/to/locked-sources --source-id pg-sql   --summary /path/to/summary.json --queries /path/to/queries.jsonl   --out /path/to/new/rhs-evidence.json
+```
+
+The join revalidates the locked source and mapping digest, exact IDs and RHS
+shape, trace consistency and summary counts. Old receipts without
+`native_rhs_forms` are rejected as unmeasured. For each mapped ID, generated
+reference evidence is separate from the number of live attempted, successful,
+checked and matched **whole statements** containing that proof. A mismatched
+server vendor/mode does not contribute live contexts. Unmapped IDs and
+unmeasured live/local parser contexts retain null observations, not fake zero
+measurements; actual parser reductions and independent per-alternative
+behavior remain explicitly NOT_MEASURED even for mapped IDs. A local parser
+accepting a whole statement is not proof of a specific Bison reduction.

@@ -227,17 +227,6 @@ int run_minimize_mode(const string &target, const string &sql_file,
   return out.minimized ? 0 : 1;
 }
 
-void attach_syntax_decisions(run_report::query_record &rec, const prod &gen)
-{
-  std::set<std::string> selected, candidates;
-  for (const auto &event : gen.syntax_decisions) {
-    selected.insert(event.selected);
-    candidates.insert(event.candidates.begin(), event.candidates.end());
-  }
-  rec.syntax_selected.assign(selected.begin(), selected.end());
-  rec.syntax_candidates.assign(candidates.begin(), candidates.end());
-}
-
 void collect_database_metadata(shared_ptr<schema> schema, string &db_name,
                                string &server_version, string &compat_mode)
 {
@@ -857,7 +846,7 @@ int main(int argc, char *argv[])
                << endl;
           return 2;
         }
-        set_parser_syntax_check_active(true);
+        set_parser_syntax_check_active(true, parser_only);
         cerr << "parser: mode=" << parser_mode_token << " dialect="
              << syntax_parser->name() << endl;
       }

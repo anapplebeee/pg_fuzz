@@ -157,6 +157,9 @@ struct query_spec : prod {
   std::string limit_clause;
   struct scope myscope;
   virtual void out(std::ostream &out);
+  std::vector<std::string> rendered_rhs_forms() const override {
+    return rendered_rhs_forms_;
+  }
   query_spec(prod *p, struct scope *s, bool lateral = 0,
              const std::vector<sqltype*> *target_types = 0);
   virtual void accept(prod_visitor *v) {
@@ -171,6 +174,12 @@ struct query_spec : prod {
       if (o.expr)
         o.expr->accept(v);
   }
+private:
+  // The retained rendering can differ from a constructor decision (e.g.
+  // insert_select overwrites a child LIMIT). Never map a replaced clause.
+  std::string chosen_limit_form_;
+  std::string chosen_limit_text_;
+  std::vector<std::string> rendered_rhs_forms_;
 };
 
 struct select_for_update : query_spec {

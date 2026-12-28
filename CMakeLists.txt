@@ -208,6 +208,18 @@ if (BUILD_TESTING)
     sqlsmith_add_unit_test(report_evidence_fixture
         tests/report_evidence_fixture.cc src/run_report.cc)
 
+    # CPU-only native AST fixture: real generator and report call chain, but
+    # a small synthetic catalog (no database connection). Reuse exactly the
+    # production source list/dependencies, without the production CLI main.
+    get_target_property(SQLSMITH_FIXTURE_SOURCES sqlsmith SOURCES)
+    list(REMOVE_ITEM SQLSMITH_FIXTURE_SOURCES src/sqlsmith.cc)
+    sqlsmith_add_unit_test(native_rhs_fixture
+        tests/native_rhs_fixture.cc ${SQLSMITH_FIXTURE_SOURCES})
+    get_target_property(SQLSMITH_FIXTURE_INCLUDES sqlsmith INCLUDE_DIRECTORIES)
+    get_target_property(SQLSMITH_FIXTURE_LIBS sqlsmith LINK_LIBRARIES)
+    target_include_directories(native_rhs_fixture PRIVATE ${SQLSMITH_FIXTURE_INCLUDES})
+    target_link_libraries(native_rhs_fixture PRIVATE ${SQLSMITH_FIXTURE_LIBS})
+
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if (Python3_Interpreter_FOUND)
         add_test(NAME native_grammar_cli COMMAND "${Python3_EXECUTABLE}"
@@ -237,6 +249,9 @@ if (BUILD_TESTING)
         add_test(NAME grammar_rhs_manifest_unit COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grammar_rhs_manifest.py"
             GrammarRhsManifestTest)
+        add_test(NAME native_rhs_report_unit COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_rhs_report.py"
+            "$<TARGET_FILE:native_rhs_fixture>" NativeRhsEvidenceTest)
         set(PGFUZZ_RHS_SOURCE_DIR "" CACHE PATH
             "Directory containing exact locked upstream Bison .y source files (optional)")
         if (PGFUZZ_RHS_SOURCE_DIR)
@@ -245,6 +260,11 @@ if (BUILD_TESTING)
                 "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grammar_rhs_manifest.py"
                 OfficialSourceInventoryTest)
+            add_test(NAME native_rhs_official_mapping COMMAND "${CMAKE_COMMAND}" -E env
+                "PGFUZZ_RHS_SOURCE_DIR=${PGFUZZ_RHS_SOURCE_DIR}"
+                "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_rhs_report.py"
+                "$<TARGET_FILE:native_rhs_fixture>" OfficialMappedSourceTest)
         endif ()
     endif ()
 endif ()

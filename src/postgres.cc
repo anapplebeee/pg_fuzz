@@ -70,6 +70,8 @@ void capture_result(PGresult *res, dut_exec_result &out)
         canonical << "V" << value.size() << ":" << value << ";";
       }
       if (r == 0) {
+        if (c < 2)
+          out.first_cells.push_back({is_null, value});
         if (c)
           first << "|";
         first << (is_null ? "NULL" : value);

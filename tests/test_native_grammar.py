@@ -153,19 +153,19 @@ def main(argv):
     assert iv["statement_production_denominator"] == 129
     assert pg["supported_statement_productions"] == 124
     assert pg["live_emittable_statement_productions"] == 120
-    assert og["registered_families"] == 215
-    assert og["live_emittable_families"] == 183
-    assert og["default_scheduled_families"] == 183
+    assert og["registered_families"] == 217
+    assert og["live_emittable_families"] == 185
+    assert og["default_scheduled_families"] == 185
     assert og["supported_statement_productions"] == 197
     assert og["live_emittable_statement_productions"] == 165
     assert iv["supported_statement_productions"] == 129
     assert iv["live_emittable_statement_productions"] == 125
-    assert pg["registered_families"] == 144
-    assert pg["live_emittable_families"] == 140
-    assert pg["default_scheduled_families"] == 140
-    assert iv["registered_families"] == 202
-    assert iv["live_emittable_families"] == 198
-    assert iv["default_scheduled_families"] == 172
+    assert pg["registered_families"] == 146
+    assert pg["live_emittable_families"] == 142
+    assert pg["default_scheduled_families"] == 142
+    assert iv["registered_families"] == 204
+    assert iv["live_emittable_families"] == 200
+    assert iv["default_scheduled_families"] == 174
     assert iv["matrix_unsupported_families"] == 21
     assert iv["legacy_self_check_disabled_families"] == 5
     assert ora["registered_families"] == 74

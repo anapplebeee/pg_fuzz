@@ -12,6 +12,7 @@
 #include "random.hh"
 #include "relmodel.hh"
 #include "schema.hh"
+#include "result_verify.hh"
 
 using namespace std;
 
@@ -73,7 +74,82 @@ string dual_suffix(struct scope *s)
   return oracle_syntax(s) ? " from dual" : "";
 }
 
+// Only ordinary run-owned tables with comparable integer columns qualify.
+// No arbitrary existing user relation, volatile call, LIMIT, or DML enters
+// this bounded initial metamorphic oracle.
+struct count_column {
+  table *rel;
+  column *col;
+};
+
+vector<count_column> count_columns(struct scope *s)
+{
+  vector<count_column> out;
+  if (!s || !s->schema || s->schema->active_test_schema.empty())
+    return out;
+  for (auto &t : s->schema->tables) {
+    if (!t.is_base_table || t.schema != s->schema->active_test_schema)
+      continue;
+    for (auto &c : t.columns()) {
+      if (!c.type || c.type->pseudo)
+        continue;
+      const string name = schema::base_type_name(c.type->name);
+      if (name == "int2" || name == "int4" || name == "int8")
+        out.push_back({&t, &c});
+    }
+  }
+  return out;
+}
+
+struct count_result_prod : text_result_prod {
+  count_result_prod(struct scope *s, string sql, string check_kind)
+      : text_result_prod(nullptr, s, std::move(sql), true,
+                         std::move(check_kind)) {}
+  result_contract_kind result_contract() const override {
+    return result_contract_kind::equivalent_counts;
+  }
+};
+
+shared_ptr<prod> make_count_oracle(struct scope *s, result_verify::count_oracle kind)
+{
+  auto available = count_columns(s);
+  if (available.empty())
+    throw std::runtime_error("count oracle requires a run-owned integer column");
+  auto picked = available[rnd_int(0, static_cast<int>(available.size()) - 1)];
+  string col = s->schema->generator->render_column_name(picked.col->name);
+  static const char *ops[] = {" = ", " <> ", " < ", " <= ", " > ", " >= "};
+  string cmp = col + ops[rnd_int(0,5)] + to_string(rnd_int(-100,100));
+  string predicate;
+  switch (rnd_int(0,5)) {
+    case 0: predicate = col + " is null"; break;
+    case 1: predicate = col + " is not null"; break;
+    case 2: predicate = "not (" + cmp + ")"; break;
+    case 3: predicate = "(" + cmp + ") or " + col + " is null"; break;
+    default: predicate = cmp; break;
+  }
+  return make_shared<count_result_prod>(s,
+      result_verify::count_oracle_sql(picked.rel->ident(), predicate,
+                                      oracle_syntax(s), kind),
+      kind == result_verify::count_oracle::norec
+          ? "norec_count_pair" : "tlp_count_pair");
+}
+
 } // namespace
+
+bool count_oracle_available(struct scope *s)
+{
+  return !count_columns(s).empty();
+}
+
+shared_ptr<prod> make_select_norec_count(struct scope *s)
+{
+  return make_count_oracle(s, result_verify::count_oracle::norec);
+}
+
+shared_ptr<prod> make_select_tlp_count(struct scope *s)
+{
+  return make_count_oracle(s, result_verify::count_oracle::tlp);
+}
 
 shared_ptr<prod> make_select_typed_literal(struct scope *s)
 {

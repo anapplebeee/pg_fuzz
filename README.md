@@ -355,3 +355,4 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + standalone runtime s
 - [`tests/`](tests/), [`tools/`](tools/), [`data/`](data/), [`docs/`](docs/): unit/CLI tests, analysis tools, runtime data and design documentation.
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live three-mode matrix and baseline regression comparison.
 - [`README.org`](README.org) retains upstream SQLsmith build instructions, authors and cautions. SQLsmith was created by Andreas Seltenreich; this repository retains the [GPLv3 license](COPYING).
+The [four-mode coverage and semantic-oracle roadmap](docs/four-mode-coverage-roadmap.md) tracks remaining implementation and runtime acceptance for PostgreSQL, IvorySQL PG/Oracle and openGauss; Oracle Database differential validation is deferred.

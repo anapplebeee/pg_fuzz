@@ -1275,7 +1275,7 @@ int main(int argc, char *argv[])
           rec.sql = sql_text;
           rec.executed = false;
           rec.status = "skipped";
-          rec.result_checked = gen->result_checked();
+          rec.result_checked = false;
           rec.target_ids = gen->coverage_target_ids();
           if (syntax_parser) {
             string parser_sqlstate, parser_message;
@@ -1335,7 +1335,7 @@ int main(int argc, char *argv[])
           rec.status = "parser_error";
           rec.sqlstate = parser_sqlstate;
           rec.message = parser_message;
-          rec.result_checked = gen->result_checked();
+          rec.result_checked = false;
           rec.target_ids = gen->coverage_target_ids();
           rec.check_kind = "parser_syntax";
           rec.sweep = sweep;
@@ -1360,7 +1360,7 @@ int main(int argc, char *argv[])
         rec.elapsed_ms = result.elapsed_ms;
         rec.sqlstate = result.sqlstate;
         rec.message = result.message;
-        rec.result_checked = gen->result_checked();
+        rec.result_checked = result.ok && gen->result_checked();
         rec.result_digest = result.digest;
         rec.result_preview = result.first_row;
         rec.target_ids = gen->coverage_target_ids();
@@ -1368,15 +1368,12 @@ int main(int argc, char *argv[])
         rec.sweep = sweep;
 
         if (result.ok) {
-          if (rec.result_checked &&
-              (result.rows != 1 || result.columns != 1 || result.scalar_is_null ||
-               result.scalar_value != "1")) {
+          std::string contract_detail;
+          if (rec.result_checked && !result_verify::check_result_contract(
+                  result, gen->result_contract(), contract_detail)) {
             rec.status = "result_mismatch";
-            std::ostringstream detail;
-            detail << "self-check expected one row with value 1, got rows="
-                   << result.rows << " first_row=[" << result.first_row
-                   << "]";
-            rec.message = detail.str();
+            rec.message = contract_detail + ", rows=" + to_string(result.rows) +
+                          " first_row=[" + result.first_row + "]";
             if (getenv("SQLSMITH_PRINT_ERROR_QUERY") ||
                 options.count("verbose")) {
               cerr << "\n--- RESULT MISMATCH ---\n" << sql_text
@@ -1578,7 +1575,7 @@ int main(int argc, char *argv[])
           rec.index = queries_generated;
           rec.family = items[i].family;
           rec.sql = items[i].sql;
-          rec.result_checked = items[i].gen->result_checked();
+          rec.result_checked = false;
           rec.target_ids = items[i].gen->coverage_target_ids();
           if (items[i].parser_invalid) {
             rec.executed = false;
@@ -1606,13 +1603,16 @@ int main(int argc, char *argv[])
           rec.result_preview = results[i].first_row;
           rec.check_kind = "concurrent_session";
           if (results[i].ok) {
+            rec.result_checked = items[i].gen->result_checked();
+            if (rec.result_checked && !items[i].gen->check_kind().empty())
+              rec.check_kind = items[i].gen->check_kind();
+            std::string contract_detail;
             bool self_ok = !rec.result_checked ||
-                (results[i].rows == 1 && results[i].columns == 1 &&
-                 !results[i].scalar_is_null &&
-                 results[i].scalar_value == "1");
+                result_verify::check_result_contract(results[i],
+                    items[i].gen->result_contract(), contract_detail);
             rec.status = self_ok ? "ok" : "result_mismatch";
             if (!self_ok) {
-              rec.message = "concurrent self-check result mismatch";
+              rec.message = "concurrent self-check: " + contract_detail;
               ++concurrent_errors;
             }
           } else if (results[i].timeout || results[i].sqlstate == "57014") {

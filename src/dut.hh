@@ -6,6 +6,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "prod.hh"
 
@@ -53,6 +54,11 @@ struct syntax : failure {
 /// Outcome of executing one generated statement.  Implementations that can
 /// capture native diagnostics (libpq) override execute(); the default wraps
 /// test() so SQLite/MonetDB drivers keep their existing behavior.
+struct dut_result_cell {
+  bool is_null = true;
+  std::string value;
+};
+
 struct dut_exec_result {
   bool ok = true;
   bool broken = false;
@@ -70,6 +76,9 @@ struct dut_exec_result {
   bool scalar_is_null = true;
   std::string scalar_value;
   std::string first_row;
+  // First two typed-null-aware cells of the first result row. Sufficient for
+  // the small host-side count contracts; never infer equality from delimiters.
+  std::vector<dut_result_cell> first_cells;
   std::string digest;
 };
 

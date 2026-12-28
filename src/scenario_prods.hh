@@ -14,6 +14,10 @@ struct scope;
 
 namespace scenario_prods {
 
+bool count_oracle_available(struct scope *s);
+std::shared_ptr<prod> make_select_norec_count(struct scope *s);
+std::shared_ptr<prod> make_select_tlp_count(struct scope *s);
+
 std::shared_ptr<prod> make_select_typed_literal(struct scope *s);
 std::shared_ptr<prod> make_select_array_constructor(struct scope *s);
 std::shared_ptr<prod> make_do_plpgsql_lifecycle(struct scope *s);

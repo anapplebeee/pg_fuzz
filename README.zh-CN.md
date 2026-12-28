@@ -350,3 +350,4 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 - [`tests/`](tests/)、[`tools/`](tools/)、[`data/`](data/)、[`docs/`](docs/)：单元/CLI 测试、分析工具、运行数据与设计文档。
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。
+[四模式语法覆盖与独立语义 oracle 路线](docs/four-mode-coverage-roadmap.md) 记录 PostgreSQL、IvorySQL PG/Oracle、openGauss 的后续实现及真库验收清单；Oracle Database 差分暂后置。

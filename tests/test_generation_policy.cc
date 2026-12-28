@@ -275,6 +275,40 @@ void test_result_verify()
   assert(!eligible("transaction_dml_lifecycle", "select 1"));
   assert(!eligible("select_simple", "create table t(a int)"));
 
+  // Independent count-pair contract: compare the two returned cells in C++,
+  // reject altered answer, shape, NULL, and fractional values.
+  const std::string norec = result_verify::count_oracle_sql(
+      "sqlsmith_pt_fixture.t", "v < 3", false,
+      result_verify::count_oracle::norec);
+  assert(norec.find("where (v < 3)") != std::string::npos);
+  assert(norec.find("sum(case when (v < 3) then 1 else 0 end)") != std::string::npos);
+  const std::string tlp = result_verify::count_oracle_sql(
+      "sqlsmith_pt_fixture.t", "v < 3", true,
+      result_verify::count_oracle::tlp);
+  assert(tlp.find("where not (v < 3)") != std::string::npos);
+  assert(tlp.find("else 1 end = 1") != std::string::npos);
+  assert(tlp.find("from dual") != std::string::npos);
+  dut_exec_result pair;
+  pair.has_result_set = true;
+  pair.rows = 1;
+  pair.columns = 2;
+  pair.first_cells = {{false, "27"}, {false, "027.00"}};
+  std::string oracle_detail;
+  const auto contract = result_contract_kind::equivalent_counts;
+  assert(result_verify::check_result_contract(pair, contract, oracle_detail));
+  pair.first_cells[1].value = "26";
+  assert(!result_verify::check_result_contract(pair, contract, oracle_detail));
+  assert(oracle_detail.find("mismatch") != std::string::npos);
+  pair.first_cells[1].value = "27.1";
+  assert(!result_verify::check_result_contract(pair, contract, oracle_detail));
+  pair.first_cells[1] = {true, "27"};
+  assert(!result_verify::check_result_contract(pair, contract, oracle_detail));
+  pair.first_cells[1] = {false, "27"};
+  pair.columns = 3;
+  assert(!result_verify::check_result_contract(pair, contract, oracle_detail));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_catalog.gs_password_deadline()"));
+
   dut_exec_result r1;
   r1.ok = true;
   r1.rows = 2;

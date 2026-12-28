@@ -5040,6 +5040,14 @@ const vector<statement_family> &base_family_table()
           throw runtime_error("no PostgreSQL built-in target available");
         return make_builtin_target_production(s, *t, true);
       } },
+    { "select_norec_count_pair", "SelectStmt",
+      "Host comparison of optimized WHERE count vs CASE scan count on run-owned integer fixtures",
+      2, true, scenario_prods::count_oracle_available,
+      scenario_prods::make_select_norec_count },
+    { "select_tlp_count_pair", "SelectStmt",
+      "Host comparison of total count vs TRUE/FALSE/UNKNOWN partition counts on run-owned integer fixtures",
+      2, true, scenario_prods::count_oracle_available,
+      scenario_prods::make_select_tlp_count },
     { "select_typed_literal", "SelectStmt",
       "Typed date/timestamp/time literal equality over ISO literals",
       2, true, available_always,

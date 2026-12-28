@@ -14,6 +14,12 @@ struct prod_visitor {
   virtual ~prod_visitor() { }
 };
 
+/// Result assertions evaluated by the host, not by SQL text inspection.
+enum class result_contract_kind {
+  scalar_one,             // legacy assertion: exactly one non-null cell = 1
+  equivalent_counts       // two non-null, nonnegative integral counts agree
+};
+
 /// Base class for AST nodes
 struct prod {
   /// Parent production that instanciated this one.  May be NULL for
@@ -46,6 +52,9 @@ struct prod {
   /// otherwise.  The runner validates the returned value, not just whether
   /// the statement raised an error.
   virtual bool result_checked() const { return false; }
+  virtual result_contract_kind result_contract() const {
+    return result_contract_kind::scalar_one;
+  }
   /// Built-in catalog target ids covered by this production, if any.  The
   /// runner records them in the evidence log so coverage_report.py can verify
   /// actual execution instead of inferring coverage from SQL tokens.

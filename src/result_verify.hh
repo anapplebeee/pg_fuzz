@@ -32,6 +32,19 @@ bool parse_check_mode(const std::string &text, check_mode &out,
 const char *check_mode_token(check_mode mode);
 const char *check_kind_for(statement_kind kind);
 
+/// Generate a portable single-snapshot pair of count expressions. Inputs
+/// must already be a qualified run-owned relation and total deterministic
+/// predicate constructed by the type-aware generator.
+enum class count_oracle { norec, tlp };
+std::string count_oracle_sql(const std::string &relation,
+                             const std::string &predicate, bool oracle_mode,
+                             count_oracle kind);
+
+/// Validate the actual result shape and scalar/count values in C++, keeping
+/// distinct NULL cells and avoiding a database-side equality assertion.
+bool check_result_contract(const dut_exec_result &result,
+                           result_contract_kind contract, std::string &detail);
+
 std::string trim(const std::string &text);
 statement_kind classify_statement(const std::string &sql);
 bool is_single_statement(const std::string &sql);

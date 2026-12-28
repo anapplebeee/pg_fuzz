@@ -173,7 +173,7 @@ const std::unordered_set<std::string> &volatile_words()
       "pg_my_temp_schema", "pg_is_other_temp_schema",
       "set_config", "current_setting", "pg_notify",
       "pg_sleep", "pg_sleep_for", "pg_sleep_until",
-      "pg_export_snapshot",
+      "pg_export_snapshot", "gs_password_deadline",
       "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf",
       "pg_rotate_logfile", "pg_switch_wal", "pg_create_restore_point",
       "pg_stat_reset", "pg_stat_reset_shared", "pg_stat_reset_single_table_counters",
@@ -444,6 +444,96 @@ bool repeatability_eligible(const std::string &family, const std::string &sql,
     return false;
   if (kind_out)
     *kind_out = kind;
+  return true;
+}
+
+std::string count_oracle_sql(const std::string &relation,
+                             const std::string &predicate, bool oracle_mode,
+                             count_oracle kind)
+{
+  const std::string p = "(" + predicate + ")";
+  const std::string all = "(select count(*) from " + relation + ")";
+  const std::string yes = "(select count(*) from " + relation + " where " + p + ")";
+  std::string a, b;
+  if (kind == count_oracle::norec) {
+    a = yes;
+    b = "(select coalesce(sum(case when " + p +
+        " then 1 else 0 end),0) from " + relation + ")";
+  } else {
+    // Three-valued partition: true, false, unknown. The CASE spelling avoids
+    // dialect-specific SQL boolean IS UNKNOWN syntax. This checks cardinality,
+    // not full TLP row multiset equality.
+    a = all;
+    const std::string no = "(select count(*) from " + relation +
+                           " where not " + p + ")";
+    const std::string unknown = "(select count(*) from " + relation +
+        " where case when " + p + " then 0 when not " + p +
+        " then 0 else 1 end = 1)";
+    b = "(" + yes + " + " + no + " + " + unknown + ")";
+  }
+  return "select " + a + " as count_a, " + b + " as count_b" +
+         (oracle_mode ? " from dual" : "");
+}
+
+namespace {
+// Count/SUM may return different integral SQL types, or a decimal typmod
+// whose text ends in .0. Do not round, parse floating point, or coerce NULL.
+bool canonical_count(const dut_result_cell &cell, std::string &out)
+{
+  if (cell.is_null || cell.value.empty())
+    return false;
+  const auto &v = cell.value;
+  size_t dot = v.find('.');
+  size_t end = dot == std::string::npos ? v.size() : dot;
+  if (end == 0)
+    return false;
+  for (size_t i = 0; i < end; ++i)
+    if (v[i] < '0' || v[i] > '9')
+      return false;
+  if (dot != std::string::npos) {
+    if (dot + 1 == v.size())
+      return false;
+    for (size_t i = dot + 1; i < v.size(); ++i)
+      if (v[i] != '0')
+        return false;
+  }
+  size_t start = 0;
+  while (start + 1 < end && v[start] == '0')
+    ++start;
+  out = v.substr(start, end - start);
+  return true;
+}
+}
+
+bool check_result_contract(const dut_exec_result &result,
+                           result_contract_kind contract, std::string &detail)
+{
+  detail.clear();
+  if (!result.ok || !result.has_result_set || result.rows != 1) {
+    detail = "assertion requires exactly one result row";
+    return false;
+  }
+  if (contract == result_contract_kind::scalar_one) {
+    if (result.columns == 1 && !result.scalar_is_null &&
+        result.scalar_value == "1")
+      return true;
+    detail = "assertion requires exactly one non-null cell equal to 1";
+    return false;
+  }
+  if (result.columns != 2 || result.first_cells.size() != 2) {
+    detail = "count oracle requires exactly two cells";
+    return false;
+  }
+  std::string left, right;
+  if (!canonical_count(result.first_cells[0], left) ||
+      !canonical_count(result.first_cells[1], right)) {
+    detail = "count oracle returned NULL or a non-integral/negative count";
+    return false;
+  }
+  if (left != right) {
+    detail = "host count oracle mismatch: " + left + " vs " + right;
+    return false;
+  }
   return true;
 }
 

@@ -160,6 +160,10 @@ openGauss 生成器已接入本地 Bison/Flex parser 层（使用 openGauss 自�
 
 ### 3.4 执行与结果校验
 
+- 新增 `select_norec_count_pair` 和 `select_tlp_count_pair`。仅选择本轮 pre_test schema 的普通整型列，以确定性、无溢出风险的谓词随机组合对照两种计数形式。第一类比较 WHERE COUNT 与 CASE SUM，第二类比较总数与 TRUE/FALSE/UNKNOWN 分区之和。对应单条 SELECT 的两列原始结果由 C++ 主机精确比较，不依赖数据库内的等号；接受整型或小数部分全零的非负精确数值，NULL、非整数、形状错误或计数差异都不能通过。
+- 这是有界单快照的计数关系 oracle，不是全量 NoREC/TLP 行多重集覆盖，且还须在 PG、IvorySQL PG/Oracle、openGauss 真库矩阵分别验证。
+- 只有成功执行并实际检查结果才计入 `result_checked`；仅解析、仅生成或执行本身失败不计作已检查。
+
 - 每条生成的 SQL 记录 `family`、SQL、状态、SQLSTATE、消息、行数、耗时、`result_checked`、结果摘要与 `rng_state_before`（仅意外错误/超时/结果不一致时保存状态）。
 - 带自校验的家族要求单行标量结果等于 `1`；否则记为 `result_mismatch`，并作为缺陷证据处理。
 - 错误分类沿用 `run_report`：

@@ -525,6 +525,7 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << ",\n";
   out << "  \"database\": {\"name\": " << json_escape(cfg_.database_name)
       << ", \"server_version\": " << json_escape(cfg_.server_version)
+      << ", \"server_banner\": " << json_escape(cfg_.server_banner)
       << ", \"generator_version\": "
       << json_escape(cfg_.generator_version)
       << ", \"compatible_mode\": " << json_escape(cfg_.compatible_mode)
@@ -649,6 +650,7 @@ std::string reporter::finish(const std::string &extra_members)
              << opt("dialect", json_escape(cfg_.dialect)) << ",\n"
              << opt("database", json_escape(cfg_.database_name)) << ",\n"
              << opt("server_version", json_escape(cfg_.server_version)) << ",\n"
+             << opt("server_banner", json_escape(cfg_.server_banner)) << ",\n"
              << opt("generator_version",
                     json_escape(cfg_.generator_version))
              << ",\n"

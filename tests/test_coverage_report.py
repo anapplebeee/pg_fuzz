@@ -125,7 +125,8 @@ def oracle_snapshot_fixture():
 
 
 def record(family, sql, status="ok", **extra):
-    rec = {"family": family, "sql": sql, "status": status}
+    rec = {"family": family, "sql": sql, "status": status,
+           "executed": status not in ("skipped", "parser_error", "parser_ok")}
     rec.update(extra)
     return rec
 
@@ -230,6 +231,32 @@ class TokenizerAndDetectionTests(unittest.TestCase):
 
 
 class ReportComputationTests(unittest.TestCase):
+    def test_explicit_execution_and_independent_relation_tiers(self):
+        rows = [
+            record("select_query", "select 1 where false and length('x')=1"),
+            record("select_query", "select 1", executed=False),
+            {"family": "select_query", "sql": "select abs(1)", "status": "ok"},
+            record("select_query", "select 1", result_checked=True,
+                   check_kind="determinism"),
+            record("select_query", "select 1,1", result_checked=True,
+                   check_kind="norec_count_pair"),
+            record("select_query", "select 1,2", status="result_mismatch",
+                   result_checked=True, check_kind="tlp_count_pair"),
+        ]
+        report = cov.compute_report("pg", "pg", rows, manifest_fixture(),
+                                    pg_snapshot_fixture())
+        q = report["queries"]
+        self.assertEqual(q["executed_records"], 4)
+        self.assertEqual(q["executed_ok_records"], 3)
+        self.assertEqual(q["checked_records"], 3)
+        self.assertEqual(q["matched_records"], 2)
+        self.assertEqual(q["verified_records"], 1)
+        self.assertEqual(q["execution_flag_missing_records"], 1)
+        f = report["dimensions"]["functions"]
+        self.assertIn("length", f["covered_names"])
+        self.assertNotIn("abs", f["covered_names"])
+        self.assertEqual(f["independent_signature_verification"], "NOT_MEASURED")
+
     def test_pg_verified_and_accepted_tiers(self):
         records = [
             record("select_query",
@@ -272,7 +299,8 @@ class ReportComputationTests(unittest.TestCase):
         self.assertEqual(ty["covered"], 1)
         self.assertIn("text", ty["covered_types"])
         self.assertEqual(summary["packages"]["supported"], False)
-        self.assertEqual(report["queries"]["verified_records"], 2)
+        self.assertEqual(report["queries"]["executed_ok_records"], 2)
+        self.assertEqual(report["queries"]["verified_records"], 0)
         self.assertEqual(report["queries"]["accepted_records"], 3)
         prod = report["dimensions"]["grammar"]["statement_productions"]
         self.assertIn("CreateAssertionStmt",
@@ -424,6 +452,10 @@ class InventoryOverlayTests(unittest.TestCase):
              "check_kind": "execution_only",
              "target_ids": ["pkgfn:sys.pkg.f()"],
              "sql": "call sys.pkg.f()"},
+            # A stale success flag on a nonexecuted row is not evidence.
+            {"status": "ok", "executed": False, "result_checked": True,
+             "check_kind": "determinism", "target_ids": ["pkgproc:sys.pkg.p()"],
+             "sql": "select sys.pkg.p() from dual"},
             # A token-only mention must not count as execution.
             {"status": "ok", "executed": True, "result_checked": True,
              "check_kind": "determinism",
@@ -439,6 +471,8 @@ class InventoryOverlayTests(unittest.TestCase):
             {"generator_filter": 1})
         fn = ic["explicit_function_matrix"]
         self.assertEqual(fn["covered"], 1)
+        self.assertEqual(fn["checked_covered"], 1)
+        self.assertIsNone(fn["independent_verified_covered"])
         self.assertEqual(fn["denominator"], 1)
         self.assertEqual(fn["rate"], 1.0)
         self.assertEqual(ic["package_functions"]["covered"], 0)

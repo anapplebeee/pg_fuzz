@@ -1,8 +1,10 @@
 # 覆盖率测量设计文档
 
 > 适用代码：`coverage_report.py`、`test_coverage_report.py`、`grammar_ext.cc::dump_grammar_coverage`
-> 报告格式：`sqlsmith-coverage-report-v1`
+> 报告格式：`sqlsmith-coverage-report-v2`
 > 目录快照格式：`sqlsmith-catalog-snapshot-v1`
+
+**v2 口径（优先于本文 v1 历史示例）**：明确要求每份执行证据的 `executed=true`。词法 `covered` 是该对象/结构在成功 SQL 中出现，不证明条件分支实际执行或对应函数结果正确。报告分列 `executed_records`、`executed_ok_records`、`checked_records`、`matched_records`、`independent_host_relation_pass_records`；`verified_records` 仅为最后一项的兼容字段，目前限 NoREC/TLP host 计数关系。精确 target ID 也是生成时意图，非已解析 overload；其执行、检查、匹配分别统计，当前无逐签名独立语义归因，`verified_target_ids=null`、`independent_target_verification=NOT_MEASURED`。缺少显式执行标志的旧记录不计真实执行。openGauss coverage_report 的专用 catalog/probe 支持仍待补（静态 manifest 已支持）。
 
 ## 1. 背景：为什么旧的覆盖率口径不成立
 
@@ -37,9 +39,9 @@
 | 维度 | 回答的问题 |
 | --- | --- |
 | 语法 grammar | 哪些顶层语句产生式/语句家族/常用子句结构在成功执行的 SQL 中真的出现过？ |
-| 函数 functions | 目标数据库目录中的哪些 SQL 可调用函数真的被 SQL 调用且执行成功？ |
+| 函数 functions | 成功 SQL 中出现的函数，或有执行证据的生成目标签名；逐函数实际调用及独立正确性尚未证明。 |
 | 功能 features | 生成器 manifest 中的哪些功能分组有成功执行的家族？ |
-| package packages | IvorySQL Oracle 模式下哪些内置 package 及其成员被调用过？ |
+| package packages | IvorySQL Oracle 模式下成功 SQL 中出现的 package 成员或显式目标ID；实际成员解析与结果独立归因另计。 |
 | 类型 types | 目标数据库目录中的哪些类型在真实类型上下文中被使用过？ |
 
 所有维度都给出：分母、已覆盖数、覆盖率、已覆盖项、缺失项，以及 `accepted_*` 对照档。
@@ -93,7 +95,7 @@ flowchart LR
 
 | 层级 | 包含的 `status` | 用途 |
 | --- | --- | --- |
-| `verified`（主口径） | `ok` | 只统计真正执行成功（且适用时通过结果自校验）的 SQL |
+| `executed_ok`（词法主口径） | `ok` 且 `executed=true` | 成功 SQL 中出现的项目，不代表独立语义正确 |
 | `accepted`（对照口径） | `ok`、`expected_error`、`result_mismatch` | 观察被数据库接受并进入执行/求值阶段的 SQL；不能替代主口径 |
 | 不纳入 | `unexpected_error`、`skipped`、`timeout`、`environmental_error`、`broken_connection` 等 | 避免把语法不支持、连接异常、环境问题误算成覆盖 |
 
@@ -132,7 +134,7 @@ flowchart LR
 
 运行时统计：
 
-1. 从 `verified` 记录中读取实际 `family` 字段；
+1. 从 `executed_ok` 记录中读取实际 `family` 字段；
 2. 仅保留属于当前 generator 的家族，记录未归属/越界计数；
 3. 用 manifest 映射 `family -> grammar_rule`；
 4. 与总分母/live 分母求交，得到 `covered` / `live_covered`。
@@ -147,7 +149,7 @@ flowchart LR
 #### 5.1.2 语句家族（statement families）
 
 分母是当前 generator 注册的 live 家族（`generators` 含当前生成器且 `syntax_only=false`）。  
-`verified` 记录中出现过的家族即算 covered；缺失家族全部列在 `missing` 中。
+`executed_ok` 记录中出现过的家族即算 covered；缺失家族全部列在 `missing` 中。
 
 #### 5.1.3 子句/表达式构造探针（syntax constructs）
 
@@ -203,7 +205,7 @@ func                               -> 白名单零参函数（如 sysdate、curr
 功能维度直接复用 manifest 的家族 metadata：
 
 - 分母：当前 generator 的 live 家族出现过的 `family.feature` 集合；
-- 运行时：`verified` 记录命中的 live 家族所属 feature 集合；
+- 运行时：`executed_ok` 记录命中的 live 家族所属 feature 集合；
 - 报告输出：
   - `summary.features.covered/denominator/rate`；
   - `dimensions.grammar.features.by_feature`：每个 feature 的 `families_total`、`families_covered`、`families_missing`；
@@ -392,7 +394,7 @@ python3 tools/coverage_report.py --dialect ivorysql_oracle \
 
 ```text
 Dialect: ivorysql_oracle (generator ivorysql_oracle)
-Queries: 2716 records, verified=2716, accepted=2716
+Queries: 2716 records, verified=2716, accepted=2716  # v1 历史口径，非 v2 独立验证数
 Grammar: productions 2/125 live (2/129 total), families 3/192, constructs 15/45
 Functions: 2634/2634 (100.00%)
 Features: 1/11 (9.09%)

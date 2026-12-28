@@ -321,9 +321,10 @@ cmake -S . -B build -DBUILD_TESTING=ON \
 PG_TARGET="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
 IVORY_PG_TARGET="host=/tmp/sock_ivpg port=55433 user=rjdb dbname=pg_fuzz_test" \
 IVORY_ORACLE_TARGET="host=/tmp/sock_ivora port=55435 user=rjdb dbname=pg_fuzz_test" \
+OPENGAUSS_TARGET="host=/tmp/sock_og port=55436 user=rjdb dbname=pg_fuzz_test" \
 SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 
-python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
+python3 ci/compare_baseline.py live-evidence/matrix-ABCD1234/ivory-oracle-report.json baseline.json
 ```
 
 `tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、parser_error 统计与报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_parser_layer.cc` 覆盖 `base_parser` 工厂与两个 Bison/Flex 方言解析器（合法/非法 SQL、SQLSTATE/位置/消息、PG 与 IvorySQL Oracle 语法差异、无解析层构建回退）；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_redis.cc` 覆盖 RESP2 编解码/URI/协议边界、`INFO`/`COMMAND INFO` 解析与 arity/key 校验、全部 41 条命令的模型（含边界与错误顺序、二进制安全集合）、8 个 seed 的生成器/目录仿真以及 skip-filter 的 `command` 规则；`tests/test_redis_cli.py` 覆盖 Redis 静态帮助/选项拒绝/skip-file 错误检查，并在设置 `SQLSMITH_REDIS_TARGET=redis://...` 时执行真库随机/清理、跳过命令、`--pre-test=0` 以及超时重连重置代理测试；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。默认 `ctest` 套件共 12 个测试（10 个既有 SQL/单测/CLI 测试 + `redis_unit` + `redis_cli`）。
@@ -336,7 +337,7 @@ tests/      C++ 单元测试与 Python CLI/契约测试
 tools/      coverage_report.py 与 oracle_diff.py
 data/       SQL 日志 schema、已知错误列表与 XML 转换数据
 docs/       设计文档、报告、跳过清单与文档资源
-ci/         三模式真库矩阵与基线回归脚本
+ci/         四模式真库矩阵与基线回归脚本
 cmake/      CMake 查找模块与 Parser.cmake（Bison/Flex 解析层构建）
 src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 ```
@@ -348,6 +349,6 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 - [`src/live_pretest.*`](src/live_pretest.cc)、[`src/type_value.*`](src/type_value.cc)、[`src/live_verify.*`](src/live_verify.cc)、[`src/run_report.*`](src/run_report.cc)、[`src/sql_minimizer.*`](src/sql_minimizer.cc)、[`src/package_meta.*`](src/package_meta.cc)、[`src/query_depth.*`](src/query_depth.cc)、[`src/keyword_manifest.*`](src/keyword_manifest.cc)、[`tools/coverage_report.py`](tools/coverage_report.py)、[`docs/lifecycle-design.md`](docs/lifecycle-design.md)、[`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md)。
 - [`src/redis_protocol.hh`](src/redis_protocol.hh)、[`src/redis_client.hh`](src/redis_client.hh)、[`src/redis_catalog.hh`](src/redis_catalog.hh)、[`src/redis_model.hh`](src/redis_model.hh)、[`src/redis_generator.hh`](src/redis_generator.hh)、[`src/redis_fuzz.hh`](src/redis_fuzz.hh)、[`docs/redis-backend.md`](docs/redis-backend.md)：独立 RESP2 Redis/Valkey 后端、实时目录/模型/生成器、清理与证据及设计文档。
 - [`tests/`](tests/)、[`tools/`](tools/)、[`data/`](data/)、[`docs/`](docs/)：单元/CLI 测试、分析工具、运行数据与设计文档。
-- [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：三模式真库矩阵与基线回归对比。
+- [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：四模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。
 [四模式语法覆盖与独立语义 oracle 路线](docs/four-mode-coverage-roadmap.md) 记录 PostgreSQL、IvorySQL PG/Oracle、openGauss 的后续实现及真库验收清单；Oracle Database 差分暂后置。

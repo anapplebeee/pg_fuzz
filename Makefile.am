@@ -89,7 +89,7 @@ EXTRA_DIST = \
     tests/test_query_depth.py tests/test_live_cli.py \
     tests/test_live_pretest.cc tests/test_report_logic.cc \
     tests/test_generation_policy.cc tests/test_oracle_diff.py \
-    tests/test_coverage_report.py tests/test_compare_baseline.py \
+    tests/test_coverage_report.py tests/test_compare_baseline.py tests/test_live_matrix.py \
     tests/report_evidence_fixture.cc \
     tools/coverage_report.py tools/oracle_diff.py \
     data/known.txt data/known_re.txt data/boring_sqlstates.txt \
@@ -97,7 +97,7 @@ EXTRA_DIST = \
     docs/assets/ast.png docs/assets/logo.png \
     docs/skip-known-coredump.list docs/skip-filter-design.md \
     README.org TODO.org README.md README.zh-CN.md \
-    ci/run_live_matrix.sh ci/compare_baseline.py
+    ci/run_live_matrix.sh ci/compare_baseline.py ci/check_matrix_receipt.py
 
 gitrev.h: $(HEADERS) $(SOURCES)
 	-if git describe --exclude='debian*' --dirty --tags --always > /dev/null ; then \

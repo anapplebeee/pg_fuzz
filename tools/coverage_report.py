@@ -6,17 +6,16 @@ this tool consumes real evidence (`queries.jsonl`) and live catalog metadata to
 measure what actually executed successfully. It reports five dimensions:
 
   grammar  - top-level grammar productions/families/features observed in
-             verified SQL, plus curated clause/expression construct probes;
+             successfully executed SQL, plus curated clause/expression construct probes;
   functions- SQL-callable functions from the live pg_catalog/sys catalog;
   features - manifest feature groups whose live families were observed;
   packages - built-in package and package-member calls (IvorySQL Oracle only);
   types    - catalog types plus SQL type aliases observed in type contexts.
 
-By default an item is covered only when it appears in a query whose status is
-`ok` (executed without unexpected error; applicable result self-checks passed).
-A secondary `accepted` tier counts
-queries that the server accepted without a syntax error (`ok`,
-`expected_error`, `result_mismatch`); it never replaces the verified tier.
+Lexical coverage means appearance in an explicitly executed successful query,
+not that a function ran or that its result was correct. Execution, performed
+checks, matching checks and supported independent host relations are separate.
+An accepted tier adds executed expected errors and result mismatches.
 """
 
 import argparse
@@ -29,11 +28,33 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-REPORT_FORMAT = "sqlsmith-coverage-report-v1"
+REPORT_FORMAT = "sqlsmith-coverage-report-v2"
 CATALOG_FORMAT = "sqlsmith-catalog-snapshot-v1"
-VERIFIED_STATUSES = {"ok"}
+EXECUTION_OK_STATUSES = {"ok"}
+INDEPENDENT_HOST_RELATIONS = {"norec_count_pair", "tlp_count_pair"}
 ACCEPTED_STATUSES = {"ok", "expected_error", "result_mismatch"}
 SCHEMA_NAMES = {"pg_catalog", "sys", "public"}
+
+def executed(rec):
+    # Missing/false flags cannot prove actual execution. Parser/skipped evidence
+    # is not live SQL even if a legacy producer used an inconsistent flag.
+    return rec.get("executed") is True and rec.get("status") not in {
+        "skipped", "parser_ok", "parser_error"}
+
+
+def checked(rec):
+    return (executed(rec) and rec.get("result_checked") is True
+            and rec.get("status") in {"ok", "result_mismatch"}
+            and rec.get("check_kind") not in (None, "", "none", "execution_only"))
+
+
+def matched(rec):
+    return checked(rec) and rec.get("status") == "ok"
+
+
+def independent_relation(rec):
+    return matched(rec) and rec.get("check_kind") in INDEPENDENT_HOST_RELATIONS
+
 
 # ---------------------------------------------------------------------------
 # SQL tokenizer (comments and literals are never treated as SQL identifiers)
@@ -1020,10 +1041,10 @@ def compute_report(dialect, generator, records, manifest, snapshot):
         status = str(rec.get("status", "unknown"))
         status_counts[status] += 1
         sql = rec.get("sql") or ""
-        if status not in ACCEPTED_STATUSES or not sql:
+        if not executed(rec) or status not in ACCEPTED_STATUSES or not sql:
             continue
         accepted_records += 1
-        is_verified = status in VERIFIED_STATUSES
+        is_verified = status in EXECUTION_OK_STATUSES
         if is_verified:
             verified_records += 1
         funcs, pkgs, members, types, constructs = analyze(sql)
@@ -1101,8 +1122,8 @@ def compute_report(dialect, generator, records, manifest, snapshot):
             else "live_emittable fallback (manifest lacks schedule metadata)"),
         "excluded_from_default_schedule": excluded_scheduled_families,
         "syntax_only_families": syntax_only_families,
-        "unattributed_verified_records": unattributed_verified,
-        "out_of_scope_families_verified": sorted(verified_families - set(gen_families)),
+        "unattributed_executed_ok_records": unattributed_verified,
+        "out_of_scope_families_executed_ok": sorted(verified_families - set(gen_families)),
     }
 
     feature_base = scheduled_families if has_schedule_meta else live_families
@@ -1152,7 +1173,7 @@ def compute_report(dialect, generator, records, manifest, snapshot):
     })
     construct_cov = _coverage(app_constructs, v_constructs, a_constructs)
     construct_detail = {
-        "scope": "curated clause/expression probes over normalized verified SQL; "
+        "scope": "curated clause/expression probes over normalized successfully executed SQL; "
                  "top-level statement grammar is measured separately",
         "covered": construct_cov["covered"],
         "denominator": construct_cov["denominator"],
@@ -1263,12 +1284,17 @@ def compute_report(dialect, generator, records, manifest, snapshot):
         "dialect": dialect,
         "generator": generator,
         "semantics": {
-            "verified_statuses": sorted(VERIFIED_STATUSES),
+            "execution_ok_statuses": sorted(EXECUTION_OK_STATUSES),
+            "independent_host_relation_kinds": sorted(INDEPENDENT_HOST_RELATIONS),
             "accepted_statuses": sorted(ACCEPTED_STATUSES),
-            "primary_definition": "covered means the item was observed in at "
-                                  "least one query with status ok; accepted_* "
-                                  "additionally includes expected_error and "
-                                  "result_mismatch records",
+            "primary_definition": "lexical covered means observed in a SQL "
+                                  "record explicitly executed with status ok; "
+                                  "accepted adds executed expected_error and "
+                                  "result_mismatch. Neither proves actual "
+                                  "subexpression evaluation or semantic correctness.",
+            "independent_definition": "verified_records is an alias for "
+                                      "independent_host_relation_pass_records; "
+                                      "no token-based independent attribution.",
             "function_matching": "case-normalized call identifiers / catalog "
                                  "distinct names",
             "type_matching": "type contexts only (::, CAST, typed literals, "
@@ -1276,14 +1302,22 @@ def compute_report(dialect, generator, records, manifest, snapshot):
             "package_matching": "pkg.member calls against parsed pkg_package "
                                 "declarations",
             "grammar_matching": "manifest family -> grammar_rule observed in "
-                                "verified query records; constructs are curated "
+                                "successfully executed SQL; constructs are curated "
                                 "clause/expression probes",
         },
         "queries": {
             "records": len(records),
             "status_counts": dict(sorted(status_counts.items())),
             "accepted_records": accepted_records,
-            "verified_records": verified_records,
+            "executed_records": sum(executed(r) for r in records),
+            "executed_ok_records": verified_records,
+            "checked_records": sum(checked(r) for r in records),
+            "matched_records": sum(matched(r) for r in records),
+            "independent_host_relation_pass_records": sum(
+                independent_relation(r) for r in records),
+            "verified_records": sum(independent_relation(r) for r in records),
+            "execution_flag_missing_records": sum(
+                "executed" not in r for r in records),
         },
         "summary": summary,
         "dimensions": {
@@ -1298,15 +1332,21 @@ def compute_report(dialect, generator, records, manifest, snapshot):
                 },
                 "syntax_constructs": construct_detail,
             },
-            "functions": func_detail,
-            "types": type_detail,
-            "packages": packages_detail,
+            "functions": {**func_detail,
+                "measurement": "lexical_occurrence_in_successful_sql",
+                "independent_signature_verification": "NOT_MEASURED"},
+            "types": {**type_detail,
+                "measurement": "lexical_type_context_in_successful_sql",
+                "independent_semantic_verification": "NOT_MEASURED"},
+            "packages": {**packages_detail,
+                "measurement": "lexical_occurrence_in_successful_sql",
+                "independent_member_verification": "NOT_MEASURED"},
         },
     }
 
 
 INVENTORY_FORMAT = "sqlsmith-builtin-inventory-v1"
-INVENTORY_REPORT_FORMAT = "sqlsmith-builtin-coverage-v1"
+INVENTORY_REPORT_FORMAT = "sqlsmith-builtin-coverage-v2"
 ORDINARY_FUNCTION_KINDS = (
     "function", "aggregate", "window_function", "set_returning")
 PACKAGE_FUNCTION_KIND = "package_function"
@@ -1330,12 +1370,17 @@ def load_inventory(path):
     return data
 
 
-def _target_cov(targets, executed, verified):
+def _target_cov(targets, executed, matched_ids, checked_ids):
     ids = {t["id"] for t in targets}
     ex = ids & executed
-    ver = ids & verified
+    ver = ids & matched_ids
+    ch = ids & checked_ids
     return {
         "covered": len(ver),
+        "matched_covered": len(ver),
+        "checked_covered": len(ch),
+        "independent_verified_covered": None,
+        "independent_verification": "NOT_MEASURED",
         "denominator": len(ids),
         "rate": _rate(len(ver), len(ids)),
         "executed_covered": len(ex),
@@ -1343,7 +1388,8 @@ def _target_cov(targets, executed, verified):
         "covered_names": sorted(ver),
         "executed_names": sorted(ex),
         "missing": sorted(ids - ver),
-        "executed_unverified": sorted(ex - ver),
+        "executed_unmatched": sorted(ex - ver),
+        "executed_unverified": sorted(ex),  # no attributable independent oracle
     }
 
 
@@ -1365,16 +1411,19 @@ def _target_brief(t):
 def inventory_coverage(inventory, records):
     """Measure built-in coverage strictly from evidence target_ids.
 
-    status ok + result_checked + a meaningful check_kind counts as verified;
-    any executed record carrying the target id counts as execution coverage.
-    SQL token matches are intentionally not used as evidence here.
+    A target ID proves intended invocation in an executed statement, not
+    which overload the server resolved. Checked and matched contracts are
+    tracked separately. Current query-level evidence does not independently
+    attribute semantic correctness to each target.
     """
     targets = inventory.get("targets", [])
     by_id = {t["id"]: t for t in targets}
-    executed = set()
-    verified = set()
+    executed_ids = set()
+    checked_ids = set()
+    matched_ids = set()
     target_statuses = defaultdict(Counter)
     target_check_kinds = defaultdict(set)
+    target_matched_kinds = defaultdict(set)
     target_records = Counter()
     unknown_ids = set()
 
@@ -1384,10 +1433,7 @@ def inventory_coverage(inventory, records):
             continue
         status = str(rec.get("status", "unknown"))
         check_kind = str(rec.get("check_kind", "") or "")
-        executed_flag = rec.get("executed", True) is not False and \
-            status != "skipped"
-        checked = bool(rec.get("result_checked", False))
-        meaningful_check = check_kind not in ("", "none", "execution_only")
+        executed_flag = executed(rec)
         for tid in ids:
             if tid not in by_id:
                 unknown_ids.add(tid)
@@ -1396,11 +1442,14 @@ def inventory_coverage(inventory, records):
             target_statuses[tid][status] += 1
             if not executed_flag:
                 continue
-            executed.add(tid)
+            executed_ids.add(tid)
             if check_kind:
                 target_check_kinds[tid].add(check_kind)
-            if status == "ok" and checked and meaningful_check:
-                verified.add(tid)
+            if checked(rec):
+                checked_ids.add(tid)
+            if matched(rec):
+                matched_ids.add(tid)
+                target_matched_kinds[tid].add(check_kind)
 
     def group(kinds=None, package=None):
         selected = []
@@ -1442,8 +1491,10 @@ def inventory_coverage(inventory, records):
             "label": RISK_LABELS.get(risk, "?"),
             "catalog": len(all_r),
             "targetable": len(tar_r),
-            "executed": len({t["id"] for t in tar_r} & executed),
-            "verified": len({t["id"] for t in tar_r} & verified),
+            "executed": len({t["id"] for t in tar_r} & executed_ids),
+            "matched": len({t["id"] for t in tar_r} & matched_ids),
+            "checked": len({t["id"] for t in tar_r} & checked_ids),
+            "verified": None,
         }
 
     package_names = sorted({t.get("package") or ""
@@ -1455,9 +1506,9 @@ def inventory_coverage(inventory, records):
     for pkg in package_names:
         members = [t for t in pkg_members_all if t.get("package") == pkg]
         members_t = [t for t in members if t.get("targetable", True)]
-        m_cov = _target_cov(members_t, executed, verified)
-        pkg_ver_ids = {t["id"] for t in members_t} & verified
-        pkg_ex_ids = {t["id"] for t in members_t} & executed
+        m_cov = _target_cov(members_t, executed_ids, matched_ids, checked_ids)
+        pkg_ver_ids = {t["id"] for t in members_t} & matched_ids
+        pkg_ex_ids = {t["id"] for t in members_t} & executed_ids
         covered = bool(pkg_ver_ids)
         if covered:
             verified_packages += 1
@@ -1469,11 +1520,14 @@ def inventory_coverage(inventory, records):
         by_package[pkg] = {
             "covered": covered,
             "executed": bool(pkg_ex_ids),
-            "fully_verified": bool(members_t and len(pkg_ver_ids) == len(members_t)),
+            "fully_matched": bool(members_t and len(pkg_ver_ids) == len(members_t)),
+            "fully_verified": None,
             "members_total": len(members),
             "members_targetable": len(members_t),
             "members_executed": len(pkg_ex_ids),
-            "members_verified": len(pkg_ver_ids),
+            "members_matched": len(pkg_ver_ids),
+            "members_checked": len({t["id"] for t in members_t} & checked_ids),
+            "members_verified": None,
             "members_missing": m_cov["missing"],
             "members_executed_unverified": m_cov["executed_unverified"],
             "non_targetable": [_target_brief(t) for t in filtered],
@@ -1482,33 +1536,33 @@ def inventory_coverage(inventory, records):
                 for t in filtered).items())),
             "package_functions": _target_cov(
                 [t for t in members_t if t.get("kind") == PACKAGE_FUNCTION_KIND],
-                executed, verified),
+                executed_ids, matched_ids, checked_ids),
             "package_procedures": _target_cov(
                 [t for t in members_t if t.get("kind") == PACKAGE_PROCEDURE_KIND],
-                executed, verified),
+                executed_ids, matched_ids, checked_ids),
         }
 
     all_targetable = [t for t in targets if t.get("targetable", True)]
     missing_targetable = [
-        _target_brief(t) for t in all_targetable if t["id"] not in verified]
+        _target_brief(t) for t in all_targetable if t["id"] not in matched_ids]
     executed_unverified = [
         _target_brief(t) for t in all_targetable
-        if t["id"] in executed and t["id"] not in verified]
+        if t["id"] in executed_ids and t["id"] not in matched_ids]
     non_targetable_detail = []
     for t in non_targetable:
         brief = _target_brief(t)
         non_targetable_detail.append(brief)
 
     check_kind_counts = Counter()
-    for tid in verified:
-        for ck in target_check_kinds.get(tid, set()):
+    for tid in matched_ids:
+        for ck in target_matched_kinds.get(tid, set()):
             check_kind_counts[ck] += 1
 
-    ordinary_cov = _target_cov(ordinary_targetable, executed, verified)
-    pkg_func_cov = _target_cov(pkg_func_targetable, executed, verified)
-    pkg_proc_cov = _target_cov(pkg_proc_targetable, executed, verified)
-    pkg_members_cov = _target_cov(pkg_members_targetable, executed, verified)
-    standalone_cov = _target_cov(standalone_targetable, executed, verified)
+    ordinary_cov = _target_cov(ordinary_targetable, executed_ids, matched_ids, checked_ids)
+    pkg_func_cov = _target_cov(pkg_func_targetable, executed_ids, matched_ids, checked_ids)
+    pkg_proc_cov = _target_cov(pkg_proc_targetable, executed_ids, matched_ids, checked_ids)
+    pkg_members_cov = _target_cov(pkg_members_targetable, executed_ids, matched_ids, checked_ids)
+    standalone_cov = _target_cov(standalone_targetable, executed_ids, matched_ids, checked_ids)
 
     catalog_surface = {
         "total_targets": len(targets),
@@ -1545,13 +1599,15 @@ def inventory_coverage(inventory, records):
             "rate": _rate(verified_packages, len(package_names)),
             "executed_covered": executed_packages,
             "executed_rate": _rate(executed_packages, len(package_names)),
-            "fully_verified": fully_verified_packages,
-            "fully_verified_rate": _rate(fully_verified_packages,
-                                         len(package_names)),
+            "fully_matched": fully_verified_packages,
+            "fully_verified": None,
+            "fully_matched_rate": _rate(fully_verified_packages, len(package_names)),
+            "fully_verified_rate": None,
             "covered_names": sorted(p for p, d in by_package.items() if d["covered"]),
             "executed_names": sorted(p for p, d in by_package.items() if d["executed"]),
-            "fully_verified_names": sorted(
-                p for p, d in by_package.items() if d["fully_verified"]),
+            "fully_matched_names": sorted(
+                p for p, d in by_package.items() if d["fully_matched"]),
+            "fully_verified_names": [],
             "missing": sorted(p for p, d in by_package.items()
                               if not d["covered"]),
             "by_package": by_package,
@@ -1559,7 +1615,10 @@ def inventory_coverage(inventory, records):
         "risk_classes": risk_summary,
         "check_kinds": dict(sorted(check_kind_counts.items())),
         "missing_targetable": missing_targetable,
-        "executed_unverified": executed_unverified,
+        "executed_unmatched": executed_unverified,
+        "executed_unverified": [_target_brief(t) for t in all_targetable
+                                if t["id"] in executed_ids],
+        "independent_target_verification": "NOT_MEASURED",
         "non_targetable": non_targetable_detail,
         "non_targetable_reasons": dict(sorted(non_targetable_reasons.items())),
         "non_targetable_by_kind": [
@@ -1577,6 +1636,9 @@ def _group_summary(cov):
         "rate": cov["rate"],
         "executed_covered": cov["executed_covered"],
         "executed_rate": cov["executed_rate"],
+        "checked_covered": cov.get("checked_covered"),
+        "matched_covered": cov.get("matched_covered"),
+        "independent_verified_covered": cov.get("independent_verified_covered"),
     }
 
 
@@ -1597,9 +1659,8 @@ def attach_inventory(report, inventory, records):
         "executed_unverified": fm["executed_unverified"],
         "non_targetable": fm["non_targetable"],
         "tokenizer_measurement": old_functions,
-        "scope_note": "inventory target ids are matched against executed "
-                      "evidence; verified requires status=ok, result_checked "
-                      "and a meaningful check_kind",
+        "scope_note": "target IDs are intended invocations. Covered means "
+                      "matched result contract, not independent verification.",
     }
 
     old_packages = report["dimensions"].get("packages", {})
@@ -1608,14 +1669,16 @@ def attach_inventory(report, inventory, records):
         "supported": pkg["supported"],
         "measurement": "inventory_target_evidence",
         "scope": "built-in sys.pg_package members from the live inventory; "
-                 "verified requires status=ok + result_checked + check_kind",
+                 "matched requires an executed successful result check",
         "packages": {
             "covered": pkg["covered"],
             "denominator": pkg["denominator"],
             "rate": pkg["rate"],
             "executed_covered": pkg["executed_covered"],
             "executed_rate": pkg["executed_rate"],
+            "fully_matched": pkg["fully_matched"],
             "fully_verified": pkg["fully_verified"],
+            "fully_matched_rate": pkg["fully_matched_rate"],
             "fully_verified_rate": pkg["fully_verified_rate"],
             "covered_names": pkg["covered_names"],
             "executed_names": pkg["executed_names"],
@@ -1659,6 +1722,7 @@ def attach_inventory(report, inventory, records):
             "denominator": pkg["denominator"],
             "rate": pkg["rate"],
             "executed_covered": pkg["executed_covered"],
+            "fully_matched": pkg["fully_matched"],
             "fully_verified": pkg["fully_verified"],
         },
         "members": {
@@ -1672,22 +1736,22 @@ def attach_inventory(report, inventory, records):
     semantics = report.setdefault("semantics", {})
     semantics["builtin_target_matching"] = (
         "evidence records carry target_ids from the live built-in inventory; "
-        "executed means any executed record references the id; verified means "
-        "status=ok with result_checked=true and check_kind not in "
-        "none/execution_only")
+        "executed means an explicitly executed record references the intended ID; "
+        "matched means an actual result contract passed. Resolved overload and "
+        "independent per-target correctness are NOT_MEASURED.")
     semantics["legacy_function_matching"] = (
         "tokenizer-based identifier coverage is preserved under "
         "dimensions.functions.tokenizer_measurement")
-    semantics["inventory_verified_check_kinds"] = sorted(ic["check_kinds"])
+    semantics["inventory_matched_check_kinds"] = sorted(ic["check_kinds"])
 
-    report["queries"]["executed_target_ids"] = len({
-        tid for rec in records for tid in (rec.get("target_ids") or [])
-        if rec.get("status") != "skipped" and rec.get("executed", True) is not False})
-    report["queries"]["verified_target_ids"] = len({
-        tid for rec in records for tid in (rec.get("target_ids") or [])
-        if rec.get("status") == "ok" and rec.get("result_checked")
-        and str(rec.get("check_kind", "") or "") not in ("", "none",
-                                                         "execution_only")})
+    for name, pred in (("executed_target_ids", executed),
+                       ("checked_target_ids", checked),
+                       ("matched_target_ids", matched)):
+        report["queries"][name] = len({
+            tid for rec in records for tid in (rec.get("target_ids") or [])
+            if pred(rec)})
+    report["queries"]["verified_target_ids"] = None
+    report["queries"]["independent_target_verification"] = "NOT_MEASURED"
     report["inputs"] = report.get("inputs", {})
     report["inputs"]["inventory_format"] = inventory.get("format")
     report["inputs"]["inventory_counts"] = ic["catalog_surface"]
@@ -1699,7 +1763,11 @@ def format_summary(report):
     lines = [
         f"Dialect: {report['dialect']} (generator {report['generator']})",
         f"Queries: {report['queries']['records']} records, "
-        f"verified={report['queries']['verified_records']}, "
+        f"executed={report['queries']['executed_records']}, "
+        f"ok={report['queries']['executed_ok_records']}, "
+        f"checked={report['queries']['checked_records']}, "
+        f"matched={report['queries']['matched_records']}, "
+        f"independent host relations={report['queries']['verified_records']}, "
         f"accepted={report['queries']['accepted_records']}",
     ]
     gp = s["grammar"]["statement_productions"]
@@ -1712,8 +1780,9 @@ def format_summary(report):
         f"({gf.get('default_scheduled_covered')}/"
         f"{gf.get('default_scheduled_denominator')} default-scheduled), "
         f"constructs {gc['covered']}/{gc['denominator']}")
-    for key, label in (("functions", "Functions"), ("features", "Features"),
-                       ("types", "Types")):
+    for key, label in (("functions", "Function occurrence/contract"),
+                       ("features", "Feature occurrence"),
+                       ("types", "Type occurrence")):
         d = s[key]
         rate = "n/a" if d["rate"] is None else f"{d['rate'] * 100:.2f}%"
         lines.append(f"{label}: {d['covered']}/{d['denominator']} ({rate})")
@@ -1732,27 +1801,28 @@ def format_summary(report):
         lines.append(
             f"Built-in catalog: {cs['targetable']}/{cs['total_targets']} "
             f"targetable ({cs['non_targetable']} filtered); "
-            f"function matrix verified={fm['covered']}/{fm['denominator']}, "
+            f"function matrix contract-matched={fm['covered']}/{fm['denominator']}, "
             f"executed={fm['executed_covered']}/{fm['denominator']}")
         pf = bc["package_functions"]
         pp = bc["package_procedures"]
         lines.append(
-            f"Built-in package calls: functions verified={pf['covered']}/"
+            f"Built-in package calls: functions contract-matched={pf['covered']}/"
             f"{pf['denominator']} executed={pf['executed_covered']}/"
-            f"{pf['denominator']}; procedures verified={pp['covered']}/"
+            f"{pf['denominator']}; procedures contract-matched={pp['covered']}/"
             f"{pp['denominator']} executed={pp['executed_covered']}/"
             f"{pp['denominator']}")
         if bc["risk_classes"]:
             parts = []
             for risk, d in sorted(bc["risk_classes"].items()):
                 parts.append(
-                    f"{d['label']}={risk}: verified {d['verified']}/"
+                    f"{d['label']}={risk}: contract-matched {d['matched']}/"
                     f"{d['targetable']} (executed {d['executed']})")
             lines.append("Risk classes: " + "; ".join(parts))
-        if bc.get("executed_unverified"):
+        if bc.get("executed_unmatched"):
             lines.append(
-                f"Executed but unverified targetable entries: "
-                f"{len(bc['executed_unverified'])}")
+                f"Executed without a matched result contract: "
+                f"{len(bc['executed_unmatched'])}")
+        lines.append("Independent per-signature correctness: NOT_MEASURED")
         if bc.get("unknown_target_ids"):
             lines.append(
                 f"Unknown target ids in evidence: "

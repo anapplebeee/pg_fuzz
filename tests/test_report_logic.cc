@@ -138,6 +138,7 @@ try {
   cfg.target_sanitized = "postgresql://fixture:secret@localhost/example";
   cfg.database_name = "pg_fuzz_test";
   cfg.server_version = "16.4";
+  cfg.server_banner = "PostgreSQL 16.4 fixture";
   cfg.generator_version = "pg16";
   cfg.evidence_root = root;
   cfg.fail_on_unexpected = true;
@@ -225,6 +226,9 @@ try {
   require(contains(summary, "\"unexpected_errors\": 4"), "summary unexpected");
   require(contains(summary, "\"generator_version\": \"pg16\""),
           "summary generator version");
+  require(contains(summary, "PostgreSQL 16.4 fixture") &&
+          contains(slurp(rep.run_dir() + "/manifest.json"), "PostgreSQL 16.4 fixture"),
+          "original server banner preserved in summary and manifest");
   require(contains(summary, "\"unique_errors\": 4"), "summary unique errors");
   require(contains(summary, "\"classification\": \"parser_error\""),
           "parser error classification");

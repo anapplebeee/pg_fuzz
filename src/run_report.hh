@@ -97,6 +97,7 @@ struct run_config {
   std::string target_sanitized; ///< redacted connection identifier
   std::string database_name;
   std::string server_version;
+  std::string server_banner;    ///< original SELECT version() vendor identity
   std::string compatible_mode;
   std::string generator_version; ///< selected versioned generator label
   long max_queries = -1;

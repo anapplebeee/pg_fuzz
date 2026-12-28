@@ -853,6 +853,7 @@ int main(int argc, char *argv[])
       rcfg.target_sanitized = options.count("target") ? options["target"] : "";
       rcfg.database_name = db_name;
       rcfg.server_version = server_version;
+      rcfg.server_banner = schema->version;
       rcfg.generator_version =
           schema->generator ? schema->generator->version_tag() : "";
       rcfg.compatible_mode = compat_mode;

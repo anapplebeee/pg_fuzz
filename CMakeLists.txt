@@ -223,6 +223,8 @@ if (BUILD_TESTING)
         add_test(NAME redis_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_redis_cli.py"
             "$<TARGET_FILE:sqlsmith>")
+        add_test(NAME live_matrix_gate_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_matrix.py")
         add_test(NAME baseline_evidence_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_compare_baseline.py"
             "$<TARGET_FILE:report_evidence_fixture>")

@@ -326,9 +326,10 @@ cmake -S . -B build -DBUILD_TESTING=ON \
 PG_TARGET="host=/tmp/sock_pg16 port=55432 user=rjdb dbname=pg_fuzz_test" \
 IVORY_PG_TARGET="host=/tmp/sock_ivpg port=55433 user=rjdb dbname=pg_fuzz_test" \
 IVORY_ORACLE_TARGET="host=/tmp/sock_ivora port=55435 user=rjdb dbname=pg_fuzz_test" \
+OPENGAUSS_TARGET="host=/tmp/sock_og port=55436 user=rjdb dbname=pg_fuzz_test" \
 SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 
-python3 ci/compare_baseline.py live-evidence/ivory-oracle-report.json baseline.json
+python3 ci/compare_baseline.py live-evidence/matrix-ABCD1234/ivory-oracle-report.json baseline.json
 ```
 
 `tests/test_live_cli.py` runs static contract checks always and adds live dry-run evidence/unique-directory/safe-only/`--require-test-db` checks when `SQLSMITH_TARGET` is set in the environment. `tests/test_report_logic.cc` covers error classification, fingerprint dedup, conninfo redaction, JSON/evidence writing, result-check reporting, parser-error classification/reporting, RNG/repro evidence and minimizer tokenization/delta debugging. `tests/test_parser_layer.cc` covers the abstract `base_parser` factory and both Bison/Flex dialect parsers (valid/invalid SQL, SQLSTATE/position/message, PG vs IvorySQL Oracle grammar differences, and the no-parser build fallback). `tests/test_live_pretest.cc` covers package parsing, type normalization/value domains, deterministic fixture plans including TPC-C/random tables, schema override and CLI detection. `tests/test_redis.cc` covers RESP2 codec/URI/client protocol edges, live `INFO`/`COMMAND INFO` parsing and arity/key validation, all 41 model commands including boundary/error ordering and binary-safe collections, generator/catalog simulation across 8 seeds, and skip-filter `command` rules. `tests/test_redis_cli.py` covers static Redis help/option rejection/skip-file errors and, with `SQLSMITH_REDIS_TARGET=redis://...`, live random/cleanup, skip-command, `--pre-test=0` and timeout-reconnect-reset proxy checks. `tests/test_keyword_manifest.py`, `tests/test_query_depth.py`, `tests/test_native_grammar.py`, `tests/test_oracle_diff.py` and `tests/test_coverage_report.py` cover keyword catalogues, subquery depth validation, grammar coverage metadata, Oracle differential filtering/parsing/normalization, and execution-backed coverage tokenization/detection/report semantics. The default `ctest` suite contains 12 tests (10 SQL/unit/CLI tests + `redis_unit` + `redis_cli`).
@@ -341,7 +342,7 @@ tests/      C++ unit tests and Python CLI/contract tests
 tools/      coverage_report.py and oracle_diff.py
 data/       SQL log schema, known-error lists and XML transform data
 docs/       design documents, reports, skip lists and documentation assets
-ci/         live three-mode matrix and baseline comparison
+ci/         live four-mode matrix and baseline comparison
 cmake/      CMake find modules and Parser.cmake (Bison/Flex parser layer build)
 src/parser/ base_parser + pg_parser + ivory_oracle_parser + standalone runtime shim
 ```
@@ -353,6 +354,6 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + standalone runtime s
 - [`src/live_pretest.*`](src/live_pretest.cc), [`src/type_value.*`](src/type_value.cc), [`src/live_verify.*`](src/live_verify.cc), [`src/run_report.*`](src/run_report.cc), [`src/sql_minimizer.*`](src/sql_minimizer.cc), [`src/package_meta.*`](src/package_meta.cc), [`src/query_depth.*`](src/query_depth.cc), [`src/keyword_manifest.*`](src/keyword_manifest.cc), [`tools/coverage_report.py`](tools/coverage_report.py), [`docs/lifecycle-design.md`](docs/lifecycle-design.md), [`docs/coverage-measurement-design.md`](docs/coverage-measurement-design.md).
 - [`src/redis_protocol.hh`](src/redis_protocol.hh), [`src/redis_client.hh`](src/redis_client.hh), [`src/redis_catalog.hh`](src/redis_catalog.hh), [`src/redis_model.hh`](src/redis_model.hh), [`src/redis_generator.hh`](src/redis_generator.hh), [`src/redis_fuzz.hh`](src/redis_fuzz.hh), [`docs/redis-backend.md`](docs/redis-backend.md): standalone RESP2 Redis/Valkey backend, live catalog/model/generator, cleanup/evidence and design document.
 - [`tests/`](tests/), [`tools/`](tools/), [`data/`](data/), [`docs/`](docs/): unit/CLI tests, analysis tools, runtime data and design documentation.
-- [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live three-mode matrix and baseline regression comparison.
+- [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live four-mode matrix and baseline regression comparison.
 - [`README.org`](README.org) retains upstream SQLsmith build instructions, authors and cautions. SQLsmith was created by Andreas Seltenreich; this repository retains the [GPLv3 license](COPYING).
 The [four-mode coverage and semantic-oracle roadmap](docs/four-mode-coverage-roadmap.md) tracks remaining implementation and runtime acceptance for PostgreSQL, IvorySQL PG/Oracle and openGauss; Oracle Database differential validation is deferred.

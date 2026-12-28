@@ -26,7 +26,7 @@
 - [ ] catalog 限定 run-owned schema，禁止用未授权既有用户对象作为写目标；真实功能/版本识别和准入依据不能只靠库名判断。Oracle 差分清理全 schema 问题需后续独立处理。
 - [ ] search_path/timeout/角色/GUC 每次会话恢复及重连重新验证；状态恢复或 metadata 刷新失败须结束该 lane，不能在半恢复状态继续。
 - [ ] 清理台账覆盖 schema、role/db/tablespace、扩展、配置、连接、外部对象；对比前后基准状态并在失败时保留证据。
-- [ ] 矩阵脚本缺目标、提前中断、无回执、fixture/reset 失败时标 INCOMPLETE，禁止以 exit 0 伪装全绿。
+- [x] 四模式 CI 矩阵先做全部元数据 preflight，缺/错模式拒绝执行，截断或缺失回执、夹具/清理/验证失败返回非零；每轮唯一目录。仅 fake runner 验收，实际四库待测。
 - [ ] 每轮独立目录存储二进制 SHA、source commit、manifest SHA、grammar SHA、版本模式、功能配置、seed 及选项、skip 规则哈希、生成顺序、SQLSTATE/耗时/实际结果、真实 exit code。只对同一环境语义和可比较 workload 作回归判断。
 
 P0 回归：C++ fake DUT 检查碰撞、超长标识符、部分创建、重连/恢复失败、证据不可写、错误指纹变化及合成口令；随后在四个一次性数据库实例验证，不连接生产库。当前两轮修复仅通过 CPU/CLI 回归，不代表四库实际通过。
@@ -66,6 +66,32 @@ P2 验收：对抽取 rule/alternative、递归最小展开、人工插入的缺
 - 并发从随机线程 probes 升级为可回放的有限会话时序图：事务隔离、快照、SAVEPOINT、阻塞/死锁、并发 DML/DDL、锁与回滚。根据数据库声明的隔离级别建立允许状态集合，实际结果不在集合才标候选缺陷。保存调度时序，而不是只有随机seed。
 
 P3验收：每个程序/对象/时序模型含正常、错误、边界和人为错结果注入；真库执行必须使用独立实例、清理验证与完整回执，不涉及共享库。
+
+## 内核模块覆盖清单（不是 SQL 文本覆盖率）
+
+下面的“现有触达”只表示已审到生成器/执行器入口，或项目文档存在历史回执；没有本轮真实内核函数/branch 覆盖。优先补模块行为 oracle，而非仅凭语法关键词宣称模块全部测到。
+
+| 模块 | 当前可触达的生成路径 | 主要变量/场景缺口、验证机制 | 优先级 |
+| --- | --- | --- | --- |
+| Lexer / parser / PL parser | 原生 AST、手写 grammar_tree；PG/Ivory/openGauss 可选本地 parser | 全 grammar alternative/产生式 trace，关键字、引用、注释、Unicode、边界标识符、匿名块/嵌套；解析接受/拒绝及错误位置对照，独立语义另计 | P1 |
+| Analyze / 类型推断 / 函数解析 | pg_type/proc/operator/cast、expr/value_expr、内置轮转 | polymorphic、重载、隐式/显式cast、UNKNOWN/NULL、typmod、collation、作用域与可见性；记录实际 resolved overload，针对非法双胞胎的SQLSTATE和合法值域 oracle | P1 |
+| Rewrite / view / rules / RLS | CREATE VIEW/RULE/POLICY、依赖生命周期 | nested view、规则递归、可更新性、RLS USING/WITH CHECK、多角色；视图展开等价/受限角色可见行模型 | P1 |
+| Planner / optimizer | SELECT/CTE/JOIN/EXISTS/子链接/集合/分组/窗口 | 多表组合、参数化计划、统计倾斜、prepared/custom/general plan、索引选择、外连接NULL；TLP/NoREC/PQS/DQP（真实计划不同） | P1 |
+| Executor / 表达式 / 聚合 | AST谓词、内置矩阵、两列计数关系 | 排序/bag、重复/NULL、grouping sets、window frames、SRF、哈希/排序聚合、并行/溢盘；三值逻辑/行袋/独立小数据模型 | P1 |
+| Heap / page / buffer / access methods | 表/数据/UPDATE/DELETE、ANALYZE/VACUUM 等家族 | 多页、大对象、HOT、free space、TOAST/ustore、不同页分布/索引AM；一次性实例上逻辑状态指纹、catalog检查、正式完整性工具 | P2 |
+| 索引 / 约束 | PK/FK/check、索引创建、DML生命周期 | unique与NULL、partial/expression、多列、GIN/GiST/BRIN及目标支持的AM、约束延迟、排他、冲突目标；逻辑行集等价及错误后状态无变化 | P1 |
+| Trigger / rule / 分区路由 | CREATE TRIGGER、表/分区相关家族 | BEFORE/AFTER/INSTEAD OF、行/语句级、递归、OLD/NEW、级联、分区触发/附加/拆卸/裁剪；记录触发计数、目标表状态及路由结果 | P1 |
+| 存储过程 / PL-iSQL / 包 | DO/CREATE FUNCTION/PROCEDURE、Ivory与openGauss package 家族 | 结构化程序 AST、变量/作用域、游标、OUT/INOUT、默认/命名重载、异常、动态SQL、package状态；有限解释/状态模型对照 | P1 |
+| DDL / catalog / 依赖 | CREATE/ALTER/DROP 多家族、定期目录刷新 | 整个依赖图、rollback、CASCADE/RESTRICT、rename/owner、类型/函数/索引/约束交叉变化；catalog前后图 diff 及每步断言 | P1 |
+| DCL / permissions / security | 角色、GRANT/REVOKE、SET等家族 | 最小权限、继承/role切换、default privileges、search_path、schema access；授权矩阵允许/拒绝和状态回执；只用一次性实例 | P2 |
+| TM / MVCC / lock / 并发 | BEGIN/ROLLBACK、SAVEPOINT、并发 probes | barrier可复放时序、读写快照、锁/死锁、序列化、DDL与DML并发；同隔离级别允许结果集合/无丢失更新，恢复事务 | P1 |
+| WAL / checkpointer / crash recovery / replication | 部分维护、publication/subscription家族 | 独立一次性实例故障场景、检查点前后、已提交/未提交事务恢复、重放/逻辑复制；持久化状态模型及恢复完整性，不能攻击共享实例 | P2 |
+| 分区 / FDW / extension | 分区、外表/FDW、extension家族 | 路由/裁剪和分区键边界、跨源类型/NULL/错误传播、extension安装升级卸载；本地合成外部数据源及独立状态对照，版本配置逐项标明 | P2 |
+| Protocol / Session / driver | libpq连接、PREPARE/EXECUTE、session语句；Redis独立RESP2 | PostgreSQL协议扩展查询、bind格式、cursor/portal、COPY、断连重连、cancel、错误后恢复、连接池；协议轨迹与状态机模型，禁止连接未经授权目标 | P2 |
+
+### 可选内核反馈驱动（独立编译环境）
+
+只在合法授权的独立数据库源码构建上启用 GCC gcov 或 LLVM source-based coverage，按 engine/version/build_config 建立模块、函数、行及 branch 分母；运行前建立基线，按固定种子和隔离 lane 单独收集 `.gcda` / `.profraw`，merge时仅合并同一源码和构建。SQL生成证据关联覆盖增量，不将其他版本或模式的覆盖合并成一个百分比。跟踪“第一次新增内核branch”的SQL组，以增量覆盖/真实错误为优先调度反馈，保留随机和边界探测。覆盖仪表化本身需要干净、可溯源的测试构建，不改现有运行库，也不是语义 correctness oracle。本轮未取得任何数据库内核 gcov/LLVM 数据，全部真实模块覆盖为 NOT_MEASURED。
 
 ## P4：候选缺陷最小化和回归
 

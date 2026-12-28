@@ -234,5 +234,17 @@ if (BUILD_TESTING)
             "$<TARGET_FILE:report_evidence_fixture>")
         add_test(NAME coverage_report_unit COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_coverage_report.py")
+        add_test(NAME grammar_rhs_manifest_unit COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grammar_rhs_manifest.py"
+            GrammarRhsManifestTest)
+        set(PGFUZZ_RHS_SOURCE_DIR "" CACHE PATH
+            "Directory containing exact locked upstream Bison .y source files (optional)")
+        if (PGFUZZ_RHS_SOURCE_DIR)
+            add_test(NAME grammar_rhs_official_sources COMMAND "${CMAKE_COMMAND}" -E env
+                "PGFUZZ_RHS_SOURCE_DIR=${PGFUZZ_RHS_SOURCE_DIR}"
+                "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grammar_rhs_manifest.py"
+                OfficialSourceInventoryTest)
+        endif ()
     endif ()
 endif ()

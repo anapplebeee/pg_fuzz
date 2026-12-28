@@ -327,14 +327,14 @@ SQLSMITH_SAFE_ONLY=1 SQLSMITH_QUERIES=300 ./ci/run_live_matrix.sh
 python3 ci/compare_baseline.py live-evidence/matrix-ABCD1234/ivory-oracle-report.json baseline.json
 ```
 
-`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、parser_error 统计与报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_parser_layer.cc` 覆盖 `base_parser` 工厂与两个 Bison/Flex 方言解析器（合法/非法 SQL、SQLSTATE/位置/消息、PG 与 IvorySQL Oracle 语法差异、无解析层构建回退）；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_redis.cc` 覆盖 RESP2 编解码/URI/协议边界、`INFO`/`COMMAND INFO` 解析与 arity/key 校验、全部 41 条命令的模型（含边界与错误顺序、二进制安全集合）、8 个 seed 的生成器/目录仿真以及 skip-filter 的 `command` 规则；`tests/test_redis_cli.py` 覆盖 Redis 静态帮助/选项拒绝/skip-file 错误检查，并在设置 `SQLSMITH_REDIS_TARGET=redis://...` 时执行真库随机/清理、跳过命令、`--pre-test=0` 以及超时重连重置代理测试；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。默认 `ctest` 套件共 12 个测试（10 个既有 SQL/单测/CLI 测试 + `redis_unit` + `redis_cli`）。
+`tests/test_live_cli.py` 始终运行静态契约检查；在环境中设置 `SQLSMITH_TARGET` 后增加真库 dry-run 证据、证据目录唯一性、safe-only 过滤和 `--require-test-db` 门禁测试。`tests/test_report_logic.cc` 覆盖错误分类、指纹去重、连接串脱敏、JSON/证据写入、返回值校验报告、parser_error 统计与报告、RNG/复现文件以及最小化词法与 delta-debugging；`tests/test_parser_layer.cc` 覆盖 `base_parser` 工厂与两个 Bison/Flex 方言解析器（合法/非法 SQL、SQLSTATE/位置/消息、PG 与 IvorySQL Oracle 语法差异、无解析层构建回退）；`tests/test_live_pretest.cc` 覆盖 package 源解析、类型规范化与值域、TPC-C/随机夹具的确定性计划、schema 覆盖与 CLI 识别；`tests/test_redis.cc` 覆盖 RESP2 编解码/URI/协议边界、`INFO`/`COMMAND INFO` 解析与 arity/key 校验、全部 41 条命令的模型（含边界与错误顺序、二进制安全集合）、8 个 seed 的生成器/目录仿真以及 skip-filter 的 `command` 规则；`tests/test_redis_cli.py` 覆盖 Redis 静态帮助/选项拒绝/skip-file 错误检查，并在设置 `SQLSMITH_REDIS_TARGET=redis://...` 时执行真库随机/清理、跳过命令、`--pre-test=0` 以及超时重连重置代理测试；`tests/test_keyword_manifest.py`、`tests/test_query_depth.py`、`tests/test_native_grammar.py`、`tests/test_oracle_diff.py` 与 `tests/test_coverage_report.py` 覆盖关键字清单、子查询深度校验、语法覆盖元数据、Oracle 差分过滤/解析/归一化，以及执行覆盖率的词法识别与报告语义。默认 `ctest` 套件共 16 个测试；配置 `PGFUZZ_RHS_SOURCE_DIR` 时增加第 17 个锁定上游文法源码校验。真库测试与 parser 启用态测试仍取决于实际环境配置。
 
 ## 目录结构与许可
 
 ```text
 src/        生产 C++ 源代码与头文件
 tests/      C++ 单元测试与 Python CLI/契约测试
-tools/      coverage_report.py 与 oracle_diff.py
+tools/      覆盖率、Oracle 差分与 Bison 文法清单工具
 data/       SQL 日志 schema、已知错误列表与 XML 转换数据
 docs/       设计文档、报告、跳过清单与文档资源
 ci/         四模式真库矩阵与基线回归脚本
@@ -354,3 +354,5 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 [四模式语法覆盖与独立语义 oracle 路线](docs/four-mode-coverage-roadmap.md) 记录 PostgreSQL、IvorySQL PG/Oracle、openGauss 的后续实现及真库验收清单；Oracle Database 差分暂后置。
 
 - `--branch-balance`：可选的细粒度生成器分支补缺调度，覆盖最终语法树 choice/optional/repeat 与已instrument的原生 AST WHERE/LIMIT，保留随机探索。逐条 `syntax_selected`/`syntax_candidates` 及 `generator_decision_coverage` 分列可发现、生成、执行、成功和检查，**不是**官方 grammar RHS 全分母。默认不改变随机流，仍记录踪迹。
+
+- [锁定版本的 Bison RHS 分支清单](docs/grammar-rhs-inventory.md)：四模式八份 SQL/过程文法源码的真实分支分母、可复算稳定 ID 与未映射清单；真实 parser/内核覆盖仍为 NOT_MEASURED。这是元数据工具，不是第二套生成器。

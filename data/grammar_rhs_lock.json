@@ -1,0 +1,173 @@
+{
+  "format": "pgfuzz-bison-rhs-v1",
+  "sources": [
+    {
+      "id": "pg-sql",
+      "engine": "PostgreSQL",
+      "mode": "pg",
+      "component": "sql",
+      "repository": "postgres/postgres",
+      "tag": "REL_16_4",
+      "commit": "2caa85f4aae689e6f6721d7363b4c66a2a6417d6",
+      "path": "src/backend/parser/gram.y",
+      "start": "parse_toplevel",
+      "sha256": "9b4f446df6c663a1716acff311f755ecbca5b2057e58f878cbfc119291efb4ad",
+      "counts": {
+        "rules": 705,
+        "alternatives": 3282,
+        "reachable_alternatives": 3282,
+        "empty_alternatives": 187,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 3282
+      },
+      "inventory_sha256": "a4238cb35279ec3547fc4ba29d8dd20ecabe97d78109f4fd57e3b27f3c6ad13e"
+    },
+    {
+      "id": "pg-pl",
+      "engine": "PostgreSQL",
+      "mode": "pg",
+      "component": "plpgsql",
+      "repository": "postgres/postgres",
+      "tag": "REL_16_4",
+      "commit": "2caa85f4aae689e6f6721d7363b4c66a2a6417d6",
+      "path": "src/pl/plpgsql/src/pl_gram.y",
+      "start": "pl_function",
+      "sha256": "103c396a7f559b636e09a090d7819569c5f201a6e4334ec3b16d7604b6ae93f8",
+      "counts": {
+        "rules": 84,
+        "alternatives": 250,
+        "reachable_alternatives": 250,
+        "empty_alternatives": 26,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 250
+      },
+      "inventory_sha256": "1f876e178dd84520bdf3991e63404bda3ee1e6dff7fefb9181ecc3ecb889be03"
+    },
+    {
+      "id": "ivory-pg-sql",
+      "engine": "IvorySQL",
+      "mode": "pg",
+      "component": "sql",
+      "repository": "IvorySQL/IvorySQL",
+      "tag": "IvorySQL_6.0",
+      "commit": "2269591ea327cbf99e7db6f518ec6ecf67cdadee",
+      "path": "src/backend/parser/gram.y",
+      "start": "parse_toplevel",
+      "sha256": "2853d3628de2e35894d7232d5bb887b72f8bf270008a340722bbde388baaa24c",
+      "counts": {
+        "rules": 743,
+        "alternatives": 3476,
+        "reachable_alternatives": 3476,
+        "empty_alternatives": 203,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 3476
+      },
+      "inventory_sha256": "848d1cc1cee7d1bfeea4f6e9a46e0a7ce0ce7bd41866659b69dbb4aac90376e2"
+    },
+    {
+      "id": "ivory-pg-pl",
+      "engine": "IvorySQL",
+      "mode": "pg",
+      "component": "plpgsql",
+      "repository": "IvorySQL/IvorySQL",
+      "tag": "IvorySQL_6.0",
+      "commit": "2269591ea327cbf99e7db6f518ec6ecf67cdadee",
+      "path": "src/pl/plpgsql/src/pl_gram.y",
+      "start": "pl_function",
+      "sha256": "8463fc9fb68a17c5198e604bc21cc4f4b41926afa71254337d692e6b42cb6fdc",
+      "counts": {
+        "rules": 84,
+        "alternatives": 252,
+        "reachable_alternatives": 252,
+        "empty_alternatives": 26,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 252
+      },
+      "inventory_sha256": "3d2f2f5372c27197bc63eb8ef4131ac23a53f3d72f7c60bc30970949ae5fa047"
+    },
+    {
+      "id": "ivory-ora-sql",
+      "engine": "IvorySQL",
+      "mode": "oracle",
+      "component": "sql",
+      "repository": "IvorySQL/IvorySQL",
+      "tag": "IvorySQL_6.0",
+      "commit": "2269591ea327cbf99e7db6f518ec6ecf67cdadee",
+      "path": "src/backend/oracle_parser/ora_gram.y",
+      "start": "parse_toplevel",
+      "sha256": "5854b37650aafa2b87bf52d74cd87ec8ed5c4dc61d077f5e4126ece7c9be4b3b",
+      "counts": {
+        "rules": 842,
+        "alternatives": 4012,
+        "reachable_alternatives": 4012,
+        "empty_alternatives": 230,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 4012
+      },
+      "inventory_sha256": "86671602f3653c77cc4ca940993136822259087aa535c7da7e67dcda52f7ab32"
+    },
+    {
+      "id": "ivory-ora-pl",
+      "engine": "IvorySQL",
+      "mode": "oracle",
+      "component": "plisql",
+      "repository": "IvorySQL/IvorySQL",
+      "tag": "IvorySQL_6.0",
+      "commit": "2269591ea327cbf99e7db6f518ec6ecf67cdadee",
+      "path": "src/pl/plisql/src/pl_gram.y",
+      "start": "pl_function",
+      "sha256": "9b81e1e481b7cd85f60dd75a66bb1ac455aae8271c19321c64c134fbe014402d",
+      "counts": {
+        "rules": 122,
+        "alternatives": 467,
+        "reachable_alternatives": 467,
+        "empty_alternatives": 36,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 467
+      },
+      "inventory_sha256": "feec7216fc99306607824b54e15b30627eb5c31b5ca52920ccce28cfa5627356"
+    },
+    {
+      "id": "og-sql",
+      "engine": "openGauss",
+      "mode": "upstream-grammar",
+      "component": "sql",
+      "repository": "opengauss-mirror/openGauss-server",
+      "tag": "5.0.0",
+      "commit": "08fdae524a5dba3bed624e69646ca222c8c85860",
+      "path": "src/common/backend/parser/gram.y",
+      "start": "stmtblock",
+      "sha256": "58daadc8a2445bcd8c356569e20aded46d3e6edab9665c0039f1053dfa4d3632",
+      "counts": {
+        "rules": 1134,
+        "alternatives": 4412,
+        "reachable_alternatives": 4412,
+        "empty_alternatives": 318,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 4412
+      },
+      "inventory_sha256": "8a00f580cd5f2547a31cd608fa07a11317d8a4690fcd97bc52bae1ec8d989245"
+    },
+    {
+      "id": "og-pl",
+      "engine": "openGauss",
+      "mode": "upstream-grammar",
+      "component": "plpgsql",
+      "repository": "opengauss-mirror/openGauss-server",
+      "tag": "5.0.0",
+      "commit": "08fdae524a5dba3bed624e69646ca222c8c85860",
+      "path": "src/common/pl/plpgsql/src/gram.y",
+      "start": "pl_body",
+      "sha256": "ec1d2a7feebdf1965b25f051f5b8dfdff9efba75e197b6a0005ea32224bd7671",
+      "counts": {
+        "rules": 130,
+        "alternatives": 415,
+        "reachable_alternatives": 415,
+        "empty_alternatives": 39,
+        "mapped_alternatives": 0,
+        "unmapped_alternatives": 415
+      },
+      "inventory_sha256": "293ba99976f16d61cf125e3d9a4397d2ca338b0453c2a452b38a95f499dfaebe"
+    }
+  ]
+}

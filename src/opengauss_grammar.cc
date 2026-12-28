@@ -375,7 +375,7 @@ struct og_stmt : prod {
   og_stmt(prod *p, struct scope *s, gt::node_ptr tree) : prod(p)
   {
     scope = s;
-    text = gt::render(tree);
+    text = render_grammar(tree);
   }
   void out(std::ostream &o) override { o << text; }
 };

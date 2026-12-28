@@ -117,6 +117,21 @@ std::string normalize_message(const std::string &message)
   return out;
 }
 
+template <class Items>
+std::string string_array(const Items &items)
+{
+  std::ostringstream out;
+  out << "[";
+  bool first = true;
+  for (const auto &item : items) {
+    if (!first) out << ",";
+    first = false;
+    out << json_escape(item);
+  }
+  out << "]";
+  return out.str();
+}
+
 std::string opt(const std::string &name, const std::string &value)
 {
   return "  \"" + name + "\": " + value;
@@ -315,6 +330,12 @@ void reporter::begin(const run_config &config)
   total_elapsed_ms_ = 0;
   families_.clear();
   errors_.clear();
+  syntax_candidates_.clear();
+  syntax_generated_.clear();
+  syntax_executed_.clear();
+  syntax_executed_ok_.clear();
+  syntax_checked_.clear();
+  syntax_traced_queries_ = 0;
   verification_lines_.clear();
   verification_records_.clear();
   verification_total_ = verification_passed_ = 0;
@@ -367,6 +388,18 @@ void reporter::query(const query_record &record)
   statuses_[record.status]++;
   family_count &fc = families_[record.family];
   ++fc.generated;
+  if (!record.syntax_selected.empty())
+    ++syntax_traced_queries_;
+  syntax_candidates_.insert(record.syntax_candidates.begin(), record.syntax_candidates.end());
+  syntax_generated_.insert(record.syntax_selected.begin(), record.syntax_selected.end());
+  if (record.executed) {
+    syntax_executed_.insert(record.syntax_selected.begin(), record.syntax_selected.end());
+    if (record.status == "ok")
+      syntax_executed_ok_.insert(record.syntax_selected.begin(), record.syntax_selected.end());
+    if (record.result_checked &&
+        (record.status == "ok" || record.status == "result_mismatch"))
+      syntax_checked_.insert(record.syntax_selected.begin(), record.syntax_selected.end());
+  }
   if (queries_out_.is_open()) {
     queries_out_ << "{\"index\": " << record.index
                  << ", \"family\": " << json_escape(record.family)
@@ -389,7 +422,9 @@ void reporter::query(const query_record &record)
         queries_out_ << ", ";
       queries_out_ << json_escape(record.target_ids[ti]);
     }
-    queries_out_ << "], \"check_kind\": "
+    queries_out_ << "], \"syntax_selected\": " << string_array(record.syntax_selected)
+                 << ", \"syntax_candidates\": " << string_array(record.syntax_candidates)
+                 << ", \"check_kind\": "
                  << json_escape(record.check_kind)
                  << ", \"sweep\": " << (record.sweep ? "true" : "false")
                  << ", \"sql\": " << json_escape(record.sql);
@@ -535,6 +570,7 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << ", \"subquery_depth\": " << cfg_.subquery_depth
       << ", \"pre_test\": " << (cfg_.pre_test ? "true" : "false")
       << ", \"safe_only\": " << (cfg_.safe_only ? "true" : "false")
+      << ", \"branch_balance\": " << (cfg_.branch_balance ? "true" : "false")
       << ", \"verify\": " << (cfg_.verify ? "true" : "false")
       << ", \"fail_on_unexpected\": "
       << (cfg_.fail_on_unexpected ? "true" : "false") << "},\n";
@@ -560,6 +596,21 @@ std::string reporter::summary_json(const std::string &extra_members) const
       << json_escape("runtime counts are per generated statement family; "
                      "grammar sub-rule coverage is NOT_MEASURED and keyword "
                      "grammar coverage is NOT_MEASURED") << ",\n";
+  std::vector<std::string> missing_branches;
+  for (const auto &id : syntax_candidates_)
+    if (!syntax_generated_.count(id))
+      missing_branches.push_back(id);
+  out << "  \"generator_decision_coverage\": {"
+      << "\"scope\": " << json_escape("instrumented emitted grammar-tree and visited AST choices on retained generated statements; not official grammar RHS coverage")
+      << ", \"official_grammar_branch_denominator\": " << json_escape("NOT_MEASURED")
+      << ", \"balanced\": " << (cfg_.branch_balance ? "true" : "false")
+      << ", \"traced_queries\": " << syntax_traced_queries_
+      << ", \"discovered_candidates\": " << syntax_candidates_.size()
+      << ", \"generated\": " << syntax_generated_.size()
+      << ", \"executed\": " << syntax_executed_.size()
+      << ", \"executed_ok\": " << syntax_executed_ok_.size()
+      << ", \"checked_query_outcomes\": " << syntax_checked_.size()
+      << ", \"missing_candidates\": " << string_array(missing_branches) << "},\n";
   out << "  \"families\": {\n";
   size_t fi = 0;
   for (const auto &kv : families_) {

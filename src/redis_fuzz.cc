@@ -354,7 +354,7 @@ int run_redis_impl(const std::map<std::string, std::string> &options)
 
   static const std::set<std::string> unsupported_options = {
       "sqlite", "monetdb", "log-to", "dump-all-graphs", "dry-run",
-      "exclude-catalog", "subquery-depth", "pre-test-schema", "verify",
+      "exclude-catalog", "subquery-depth", "pre-test-schema", "verify", "branch-balance",
       "require-test-db", "allow-database", "minimize",
       "skip-ivory-unsupported", "include-ivory-unsupported",
       "legacy-self-check", "builtin-sweep", "builtin-inventory",

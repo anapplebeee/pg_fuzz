@@ -357,3 +357,5 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + standalone runtime s
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh), [`ci/compare_baseline.py`](ci/compare_baseline.py): live four-mode matrix and baseline regression comparison.
 - [`README.org`](README.org) retains upstream SQLsmith build instructions, authors and cautions. SQLsmith was created by Andreas Seltenreich; this repository retains the [GPLv3 license](COPYING).
 The [four-mode coverage and semantic-oracle roadmap](docs/four-mode-coverage-roadmap.md) tracks remaining implementation and runtime acceptance for PostgreSQL, IvorySQL PG/Oracle and openGauss; Oracle Database differential validation is deferred.
+
+- `--branch-balance`: optionally prioritize underused instrumented emitted grammar-tree and typed WHERE/LIMIT AST decisions, with random exploration. Per-query `syntax_selected`/`syntax_candidates` and summary `generator_decision_coverage` distinguish discovered/generated/executed/successful/checked; this is **not** the official gram.y RHS denominator. Default off preserves the original sampling stream while collecting traces.

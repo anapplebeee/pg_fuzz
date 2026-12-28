@@ -895,7 +895,7 @@ struct oracle_package_stmt : prod {
     }
     parts.push_back(oracle_check_tree(
         name + ".f() = " + std::to_string(k)));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -950,7 +950,7 @@ struct oracle_package_body_stmt : prod {
       parts.push_back(oracle_check_tree(
           name + ".f() = " + std::to_string(expected)));
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -985,7 +985,7 @@ struct alter_package_stmt : prod {
       gt::text(";"),
       oracle_check_tree(name + ".f() = " + std::to_string(k)),
     };
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -1042,7 +1042,7 @@ struct oracle_type_body_stmt : prod {
           name + "(" + std::to_string(k) + ").f() = " +
           std::to_string(k)));
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2367,7 +2367,7 @@ struct oracle_package_call_stmt : prod {
       parts.push_back(oracle_check_tree(
           pkg + ".f_state_get() = " + std::to_string(state_value)));
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return checked; }
   virtual void out(ostream &out) { out << text; }
@@ -2526,7 +2526,7 @@ struct oracle_plsql_block_stmt : prod {
     decls.push_back(gt::text(std::to_string(expected)));
     decls.push_back(gt::text(" then raise e; end if; end;"));
     decls.push_back(oracle_select_one_tree());
-    text = gt::render(gt::seq(std::move(decls)));
+    text = render_grammar(gt::seq(std::move(decls)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2588,7 +2588,7 @@ struct oracle_plsql_cursor_stmt : prod {
     vector<gt::node_ptr> branches = { branch0, branch1, branch2 };
     if (oracle_type_available(s, "sys_refcursor"))
       branches.push_back(branch3);
-    text = gt::render(gt::choice(std::move(branches)));
+    text = render_grammar(gt::choice(std::move(branches)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2652,7 +2652,7 @@ struct oracle_function_stmt : prod {
           name + "(" + std::to_string(x) + ", " +
           std::to_string(y) + ") = " + std::to_string(expected)));
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2716,7 +2716,7 @@ struct oracle_procedure_stmt : prod {
       gt::seq(std::move(value_nodes)), gt::text(");"),
       oracle_select_one_tree(),
     };
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2760,7 +2760,7 @@ struct oracle_package_overload_stmt : prod {
           std::to_string(expected) + " and " + name + ".f(" +
           sarg_sql + ") = " + sarg_sql),
     };
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -2851,7 +2851,7 @@ struct oracle_select_into_stmt : prod {
       }));
       parts.push_back(oracle_select_one_tree());
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3012,7 +3012,7 @@ struct oracle_package_block_stmt : prod {
     } else {
       parts.push_back(oracle_select_one_tree());
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   bool result_checked() const override { return checked; }
   virtual void out(ostream &out) { out << text; }
@@ -3328,7 +3328,7 @@ struct oracle_pkg_safe_call_stmt : prod {
     gt::node_ptr block_sql = gt::seq({
       gt::text("begin "), chosen, gt::text("; end;"), oracle_select_one_tree(),
     });
-    text = gt::render(gt::choice({ call_sql, block_sql }));
+    text = render_grammar(gt::choice({ call_sql, block_sql }));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3417,7 +3417,7 @@ struct oracle_pkg_state_block_stmt : prod {
       gt::text("declare dummy number := "), gt::text(gt::int_literal(0, 99)),
       gt::text("; begin null; end; "), oracle_select_one_tree(),
     }));
-    text = gt::render(gt::choice(std::move(variants)));
+    text = render_grammar(gt::choice(std::move(variants)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -3905,7 +3905,7 @@ struct oracle_pct_type_stmt : prod {
                " if v <> 'X' or r.dummy <> 'X' then raise e; end if; end;"),
     };
     gt::node_ptr block_choice = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare dummy number := "), gt::text(gt::int_literal(0, 99)),
@@ -3970,7 +3970,7 @@ struct oracle_record_type_stmt : prod {
         gt::text(toks), gt::text(" then raise e; end if; end;"),
       }),
     };
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::choice(std::move(blocks)), gt::text(" "),
       oracle_select_one_tree(),
     }));
@@ -4032,7 +4032,7 @@ struct oracle_exception_block_stmt : prod {
       }),
     };
     gt::node_ptr block_choice = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare dummy number := "), gt::text(gt::int_literal(0, 99)),
@@ -4085,7 +4085,7 @@ struct oracle_plsql_control_stmt : prod {
       }),
     };
     gt::node_ptr block_choice = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare side number := "), gt::text(gt::int_literal(-9, 9)),
@@ -4109,7 +4109,7 @@ struct oracle_plsql_reverse_loop_stmt : prod {
       gt::text(" loop cnt := cnt + 1; end loop; if cnt <> "),
       gt::text(std::to_string(n)), gt::text(" then raise e; end if; end;"),
     });
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare side number := "), gt::text(gt::int_literal(-9, 9)),
@@ -4428,7 +4428,7 @@ struct oracle_outer_join_stmt : prod {
                     to_string(count_rv));
     conds.push_back("(select coalesce(sum(coalesce(lv, 0) + coalesce(rv, 0)), 0) from " +
                     cte + ") = " + to_string(sum_join));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
       oracle_condition_tree(conds),
     }));
@@ -4495,7 +4495,7 @@ struct oracle_package_state_stmt : prod {
         gt::text("; end; end; "), cond_for(ks),
       }),
     };
-    text = gt::render(gt::choice(std::move(variants)));
+    text = render_grammar(gt::choice(std::move(variants)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -4549,7 +4549,7 @@ struct oracle_connect_by_stmt : prod {
         "(select coalesce(sum(v), 0) from " + cte + ") = " +
             to_string(sumv)
       };
-      text = gt::render(gt::seq({
+      text = render_grammar(gt::seq({
         gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
         oracle_condition_tree(conds),
       }));
@@ -4665,7 +4665,7 @@ struct oracle_connect_by_stmt : prod {
     if (!max_path.empty())
       conds.push_back("(select max(path) from " + cte + ") = " +
                       oracle_sql_string(max_path));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("with " + cte + " as ("), gt::text(hq), gt::text(") "),
       oracle_condition_tree(conds),
     }));
@@ -4872,7 +4872,7 @@ struct oracle_minus_stmt : prod {
       gt::seq({ gt::text("select * from ("), base_check,
                 gt::text(") chk") }),
     }));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
       gt::text(check),
     }));
@@ -4902,7 +4902,7 @@ struct oracle_create_synonym_stmt : prod {
       }),
     };
     vector<string> conds = { "(select dummy from " + name + ") = 'X'" };
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::choice(std::move(creates)), oracle_condition_tree(conds),
     }));
   }
@@ -5000,7 +5000,7 @@ struct oracle_insert_all_stmt : prod {
         gt::text("'; exception when others then null; end; raise; end;"),
       }),
     };
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::choice(std::move(blocks)), gt::text(" "), oracle_select_one_tree(),
     }));
   }
@@ -5043,7 +5043,7 @@ struct oracle_bulk_collect_stmt : prod {
       gt::text("(1) <> "), gt::text(std::to_string(num)),
       gt::text(" then raise e; end if; end;"),
     });
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare prefix number := "), gt::text(gt::int_literal(0, 9)),
@@ -5110,7 +5110,7 @@ struct oracle_forall_stmt : prod {
       gt::text(tbl),
       gt::text("'; exception when others then null; end; raise; end;"),
     });
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ ddl, gt::text(" "), body, gt::text(" "),
                 oracle_select_one_tree() }),
       gt::seq({
@@ -5157,7 +5157,7 @@ struct oracle_varray_stmt : prod {
       gt::text(".count <> "), gt::text(std::to_string(m)), gt::text(" or "),
       gt::seq(std::move(checks)), gt::text(" then raise e; end if; end;"),
     });
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
@@ -5216,7 +5216,7 @@ struct oracle_nested_table_stmt : prod {
         gt::text(" then raise e; end if; end;"),
       }));
     gt::node_ptr block_choice = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block_choice, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
@@ -5273,7 +5273,7 @@ struct oracle_execute_immediate_stmt : prod {
       }),
     };
     gt::node_ptr block = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
@@ -5318,7 +5318,7 @@ struct oracle_goto_stmt : prod {
       }),
     };
     gt::node_ptr block = gt::choice(std::move(blocks));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::choice({
         block,
         gt::seq({
@@ -5354,7 +5354,7 @@ struct oracle_autonomous_tx_stmt : prod {
       gt::seq({ gt::text("begin "), gt::text(name), gt::text("(); end;") }),
       gt::seq({ gt::text("call "), gt::text(name), gt::text(";") }),
     };
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       proc, gt::text(" "), gt::choice(std::move(calls)), gt::text(" "),
       oracle_select_one_tree(),
     }));
@@ -5403,7 +5403,7 @@ struct oracle_raise_exception_using_stmt : prod {
       }),
     };
     gt::node_ptr block = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare v number := "), gt::text(gt::int_literal(0, 999)),
@@ -5478,7 +5478,7 @@ struct oracle_predefined_exceptions_stmt : prod {
       }),
     };
     gt::node_ptr block = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare pad number := "), gt::text(gt::int_literal(0, 9)),
@@ -5534,7 +5534,7 @@ struct oracle_raise_application_error_stmt : prod {
       }),
     };
     gt::node_ptr block = gt::choice(std::move(blocks));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("declare pad number := "), gt::text(gt::int_literal(0, 999)),
@@ -5593,7 +5593,7 @@ struct oracle_object_constructor_stmt : prod {
     };
     string query_sql = oracle_vary_select(
         gt::render(queries[static_cast<size_t>(kind)]));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(ddl), gt::text(query_sql),
     }));
   }
@@ -5627,7 +5627,7 @@ struct oracle_dbms_transaction_savepoint_stmt : prod {
       }),
     };
     gt::node_ptr body = gt::choice(std::move(bodies));
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ body, gt::text(" "), oracle_select_one_tree() }),
       gt::seq({
         gt::text("begin savepoint "), gt::text(name), gt::text("; end; "),
@@ -5731,7 +5731,7 @@ struct oracle_pivot_stmt : prod {
       for (auto &e : expected)
         conds.push_back("(select " + e.first + " from " + cte + ") = " +
                         to_string(e.second));
-      text = gt::render(gt::seq({
+      text = render_grammar(gt::seq({
         gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
         oracle_condition_tree(conds),
       }));
@@ -5784,7 +5784,7 @@ struct oracle_pivot_stmt : prod {
                       to_string(sum));
       conds.push_back("(select max(v) from " + cte + ") = " + to_string(mx));
       conds.push_back("(select min(v) from " + cte + ") = " + to_string(mn));
-      text = gt::render(gt::seq({
+      text = render_grammar(gt::seq({
         gt::text("with " + cte + " as ("), gt::text(q), gt::text(") "),
         oracle_condition_tree(conds),
       }));
@@ -6693,7 +6693,7 @@ struct oracle_failure_input_stmt : prod {
         gt::choice(std::move(checks)), gt::text(" "), oracle_select_one_tree(),
       }));
     }
-    text = gt::render(gt::choice(std::move(variants)));
+    text = render_grammar(gt::choice(std::move(variants)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }
@@ -8165,7 +8165,7 @@ struct oracle_datatype_declarations_stmt : prod {
         oracle_select_one_tree(),
       }),
     };
-    text = gt::render(gt::choice(std::move(wrappers)));
+    text = render_grammar(gt::choice(std::move(wrappers)));
   }
   bool result_checked() const override { return true; }
   virtual void out(ostream &out) { out << text; }

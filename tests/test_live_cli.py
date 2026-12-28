@@ -36,7 +36,7 @@ class StaticChecks(unittest.TestCase):
         proc = run("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         help_text = proc.stdout + proc.stderr
-        for flag in ("--pre-test", "--pre-test-schema=NAME", "--evidence-dir", "--report", "--verify",
+        for flag in ("--pre-test", "--pre-test-schema=NAME", "--branch-balance", "--evidence-dir", "--report", "--verify",
                      "--fail-on-unexpected", "--safe-only",
                      "--require-test-db", "--allow-database",
                      "--statement-timeout-ms", "--minimize", "--max-seconds",

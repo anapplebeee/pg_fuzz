@@ -1,3 +1,4 @@
+#include <set>
 /// @file
 /// @brief Base class for grammar productions
 #include <typeinfo>
@@ -45,4 +46,20 @@ void prod::fail(const char *reason)
 {
   impedance::fail(this);
   throw std::runtime_error(reason);
+}
+
+
+grammar_tree::branch_trace collect_syntax_decisions(prod &root)
+{
+  struct visitor : prod_visitor {
+    std::set<prod *> seen;
+    grammar_tree::branch_trace trace;
+    void visit(prod *p) override {
+      if (!p || !seen.insert(p).second)
+        return;
+      trace.insert(trace.end(), p->syntax_decisions.begin(), p->syntax_decisions.end());
+    }
+  } v;
+  root.accept(&v);
+  return v.trace;
 }

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <iostream>
+#include "grammar_tree.hh"
 
 #ifndef PROD_HH
 #define PROD_HH
@@ -22,6 +23,12 @@ enum class result_contract_kind {
 
 /// Base class for AST nodes
 struct prod {
+  /// Decisions taken in this production's final rendered grammar tree.
+  /// Intermediate string fragments and uninstrumented AST nodes are excluded.
+  grammar_tree::branch_trace syntax_decisions;
+  std::string render_grammar(const grammar_tree::node_ptr &root) {
+    return grammar_tree::render_traced(root, syntax_decisions);
+  }
   /// Parent production that instanciated this one.  May be NULL for
   /// top-level productions.
   struct prod *pprod;
@@ -72,6 +79,10 @@ struct prod {
   /// is exceeded.
   void retry();
 };
+
+/// Aggregates instrumented decisions from visited nodes of the retained AST.
+/// Legacy visitors that do not expose a child remain an explicit trace gap.
+grammar_tree::branch_trace collect_syntax_decisions(prod &root);
 
 inline std::ostream& operator<<(std::ostream& s, prod& p)
 {

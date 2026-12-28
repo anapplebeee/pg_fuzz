@@ -225,7 +225,7 @@ struct official_grammar_stmt : prod {
                         bool result_checked = false)
       : prod(p), tree(std::move(root)), checked(result_checked) {
     scope = s;
-    text = gt::render(tree);
+    text = render_grammar(tree);
   }
   bool result_checked() const override { return checked; }
   virtual void out(ostream &out) { out << text; }

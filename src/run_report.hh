@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,8 @@ struct query_record {
   std::string result_preview;
   /// Built-in catalog target ids covered by this execution (if any).
   std::vector<std::string> target_ids;
+  std::vector<std::string> syntax_selected;
+  std::vector<std::string> syntax_candidates;
   /// Result check category (determinism/domain/binary_exact/state/...).
   std::string check_kind;
   /// True when this query came from the target-directed built-in sweep.
@@ -105,6 +108,7 @@ struct run_config {
   int subquery_depth = 3;
   bool pre_test = false;
   bool safe_only = false;
+  bool branch_balance = false;
   bool verify = false;
   bool fail_on_unexpected = false;
   std::string evidence_root;
@@ -164,6 +168,12 @@ private:
   std::ofstream queries_out_;
   std::map<std::string, family_count> families_;
   std::map<std::string, error_group> errors_;
+  std::set<std::string> syntax_candidates_;
+  std::set<std::string> syntax_generated_;
+  std::set<std::string> syntax_executed_;
+  std::set<std::string> syntax_executed_ok_;
+  std::set<std::string> syntax_checked_;
+  long syntax_traced_queries_ = 0;
   std::vector<std::string> verification_lines_;
   std::vector<std::string> verification_records_;
   long verification_total_ = 0;

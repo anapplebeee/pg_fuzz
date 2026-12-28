@@ -620,34 +620,45 @@ query_spec::query_spec(prod *p, struct scope *s, bool lateral,
     }
   }
 
-  if (d6() > 1)
+  const string depth_tag = "query_spec/depth=" + to_string(scope->subquery_depth);
+  int where_choice = grammar_tree::choose_ast_branch(
+      depth_tag + "/where", {"omitted", "included"}, d6() > 1 ? 1 : 0,
+      syntax_decisions);
+  if (where_choice == 1)
     search = bool_expr::factory(this);
   else
     search = nullptr;
 
-  if (d6() > 2) {
+  int has_limit = grammar_tree::choose_ast_branch(
+      depth_tag + "/limit", {"omitted", "included"}, d6() > 2 ? 1 : 0,
+      syntax_decisions);
+  if (has_limit == 1) {
     ostringstream cons;
-    int choice = d6();
-    if (choice == 1) {
+    int old_choice = d6() - 1;
+    bool allow_ties = !order_by.empty() && set_quantifier != "distinct";
+    if (allow_ties && scope && scope->schema && scope->schema->generator)
+      allow_ties = scope->schema->generator->allow_fetch_with_ties();
+    vector<string> forms = {"limit", "limit_offset", "offset_rows", "fetch_only", "offset_fetch"};
+    if (allow_ties)
+      forms.push_back("fetch_with_ties");
+    if (old_choice == 5 && !allow_ties)
+      old_choice = 0;
+    int choice = grammar_tree::choose_ast_branch(
+        depth_tag + "/limit_form", forms, old_choice, syntax_decisions);
+    if (choice == 0) {
       cons << "limit " << d100() + d100();
-    } else if (choice == 2) {
+    } else if (choice == 1) {
       cons << "limit " << d100() + d100() << " offset " << (d6() % 10);
-    } else if (choice == 3) {
+    } else if (choice == 2) {
       cons << "offset " << (d6() % 10) << " rows";
-    } else if (choice == 4) {
+    } else if (choice == 3) {
       cons << "fetch first " << (1 + d6() % 10) << " "
            << ((d6() > 3) ? "rows" : "row") << " only";
-    } else if (choice == 5) {
+    } else if (choice == 4) {
       cons << "offset " << (d6() % 5) << " rows fetch next "
            << (1 + d6() % 10) << " rows only";
     } else {
-      bool allow_ties = !order_by.empty() && set_quantifier != "distinct";
-      if (allow_ties && scope && scope->schema && scope->schema->generator)
-        allow_ties = scope->schema->generator->allow_fetch_with_ties();
-      if (allow_ties)
-        cons << "fetch first " << (1 + d6() % 10) << " rows with ties";
-      else
-        cons << "limit " << d100() + d100();
+      cons << "fetch first " << (1 + d6() % 10) << " rows with ties";
     }
     limit_clause = cons.str();
   }

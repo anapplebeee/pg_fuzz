@@ -280,7 +280,7 @@ struct agg_having_pred : bool_expr {
   agg_having_pred(prod *p, shared_ptr<value_expr> l, op *o,
                   shared_ptr<value_expr> r)
     : bool_expr(p), lhs(l), rhs(r), oper(o) {
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("("), gt::text(render_prod(*lhs)), gt::text(" "),
       gt::text(oper->name),
       gt::text(" "), gt::text(render_prod(*rhs)), gt::text(")"),
@@ -618,7 +618,7 @@ grouped_select::grouped_select(prod *p, struct scope *s) : prod(p), myscope(s)
     parts.push_back(gt::text(limit_clause));
   }
   gt::node_ptr base = gt::seq(std::move(parts));
-  text = gt::render(gt::choice({
+  text = render_grammar(gt::choice({
     base,
     gt::seq({ gt::text("select * from ("), base,
               gt::text(") grp_") }),
@@ -685,7 +685,7 @@ set_query::set_query(prod *p, struct scope *s) : prod(p)
     parts.push_back(gt::text(tail));
   }
   gt::node_ptr base = gt::seq(std::move(parts));
-  text = gt::render(gt::choice({
+  text = render_grammar(gt::choice({
     base,
     gt::seq({ gt::text("select * from ("), base, gt::text(") sq") }),
     gt::seq({ gt::text("select * from (select * from ("), base,
@@ -733,7 +733,7 @@ recursive_cte_stmt::recursive_cte_stmt(prod *p, struct scope *s)
     gt::text(std::to_string(bound)), gt::text(") "),
     gt::text(render_prod(*query)),
   });
-  text = gt::render(gt::choice({
+  text = render_grammar(gt::choice({
     cte,
     gt::seq({ gt::text("select * from ("), cte, gt::text(") recq") }),
   }));
@@ -797,7 +797,7 @@ values_stmt::values_stmt(prod *p, struct scope *s) : prod(p)
     base_parts.push_back(gt::text(tail));
   }
   gt::node_ptr base = gt::seq(std::move(base_parts));
-  text = gt::render(gt::choice({
+  text = render_grammar(gt::choice({
     base,
     gt::seq({ gt::text("select * from ("), base, gt::text(") vrows") }),
   }));
@@ -891,7 +891,7 @@ insert_select_stmt::insert_select_stmt(prod *p, struct scope *s, table *v)
   };
   if (returning)
     parts.push_back(gt::text(" returning *"));
-  text = gt::render(gt::seq(std::move(parts)));
+  text = render_grammar(gt::seq(std::move(parts)));
 }
 
 struct insert_default_stmt : insert_stmt {
@@ -965,7 +965,7 @@ delete_using_stmt::delete_using_stmt(prod *p, struct scope *s, table *v)
   parts.push_back(gt::text(" where "));
   parts.push_back(gt::text(render_prod(*search)));
   gt::node_ptr base = gt::seq(std::move(parts));
-  text = gt::render(gt::choice({
+  text = render_grammar(gt::choice({
     base,
     gt::seq({ gt::text("with target as (select 1 as k) "), base }),
   }));
@@ -996,7 +996,7 @@ truncate_stmt::truncate_stmt(prod *p, struct scope *s, table *v)
     parts.push_back(gt::text(" restart identity"));
   if (cascade)
     parts.push_back(gt::text(" cascade"));
-  text = gt::render(gt::seq(std::move(parts)));
+  text = render_grammar(gt::seq(std::move(parts)));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1295,17 +1295,17 @@ drop_stmt::drop_stmt(prod *p, struct scope *s) : prod(p)
     string name = gt::identifier("sqlsmith_drop");
     string col = gt::identifier("c");
     if (kind == 0) {
-      text = gt::render(prefixed_drop("table", name,
+      text = render_grammar(prefixed_drop("table", name,
         "create table " + name + " (" + col + " integer)"));
     } else {
-      text = gt::render(prefixed_drop("view", name,
+      text = render_grammar(prefixed_drop("view", name,
         "create view " + name + " as select 1 as " + col));
     }
   } else if (kind == 2) {
     random_ddl_table tab = make_random_ddl_table(this, 1, 2,
                                                   "sqlsmith_drop_tbl");
     string idx = gt::identifier("sqlsmith_drop_idx");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(tab.create_sql), gt::text("; create index "), gt::text(idx),
       gt::text(" on "), gt::text(tab.name), gt::text(" ("),
       gt::text(s->schema->generator->render_column_name(tab.columns[0])),
@@ -1317,14 +1317,14 @@ drop_stmt::drop_stmt(prod *p, struct scope *s) : prod(p)
   } else {
     string name = gt::identifier("sqlsmith_drop");
     if (kind == 3) {
-      text = gt::render(prefixed_drop("sequence", name,
+      text = render_grammar(prefixed_drop("sequence", name,
         "create sequence " + name));
     } else if (kind == 4) {
-      text = gt::render(prefixed_drop("schema", name,
+      text = render_grammar(prefixed_drop("schema", name,
         "create schema " + name));
     } else {
       string label = gt::identifier("v");
-      text = gt::render(prefixed_drop("type", name,
+      text = render_grammar(prefixed_drop("type", name,
         "create type " + name + " as enum ('" + label + "')"));
     }
   }
@@ -1339,7 +1339,7 @@ struct create_sequence_stmt : prod {
 create_sequence_stmt::create_sequence_stmt(prod *p, struct scope *s) : prod(p)
 {
   scope = s;
-  text = gt::render(gt::seq({
+  text = render_grammar(gt::seq({
     gt::text("create sequence "), gt::text(gt::identifier("sqlsmith_seq")),
     gt::optional(gt::seq({ gt::text(" start with "),
                            gt::text(gt::int_literal(1, 500)) }), 70),
@@ -1359,7 +1359,7 @@ struct create_schema_stmt : prod {
   string text;
   create_schema_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create schema "), gt::text(gt::identifier("sqlsmith_schema")),
       gt::optional(gt::seq({
         gt::text(" authorization "),
@@ -1386,7 +1386,7 @@ struct create_enum_stmt : prod {
         labels.push_back(gt::text(", "));
       labels.push_back(gt::text(gt::quoted_text(1, 8, false)));
     }
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create type "), gt::text(gt::identifier("sqlsmith_enum")),
       gt::text(" as enum ("), gt::seq(std::move(labels)), gt::text(")"),
     }));
@@ -1414,7 +1414,7 @@ comment_stmt::comment_stmt(prod *p, struct scope *s) : prod(p)
     targets.push_back(gt::seq({ gt::text("column "), gt::text(tab->ident()),
                                 gt::text("."), gt::text(col.name) }));
   }
-  text = gt::render(gt::seq({
+  text = render_grammar(gt::seq({
     gt::text("comment on "), gt::choice(std::move(targets)),
     gt::text(" is "),
     gt::choice({ gt::text(gt::quoted_text(0, 24, true)),
@@ -1448,7 +1448,7 @@ explain_stmt::explain_stmt(prod *p, struct scope *s) : prod(p)
     gt::text("explain (costs off) "),
   }));
   query = make_shared<query_spec>(this, s);
-  text = gt::render(gt::choice({
+  text = render_grammar(gt::choice({
     gt::seq({ gt::text(prefix), gt::text(render_prod(*query)) }),
     gt::seq({ gt::text("explain (format yaml) "),
               gt::text(render_prod(*query)) }),
@@ -1488,7 +1488,7 @@ do_stmt::do_stmt(prod *p, struct scope *s) : prod(p)
     forms.push_back(gt::seq({
       gt::text("do language plpgsql $$ "), gt::choice(bodies), gt::text(" $$"),
     }));
-  text = gt::render(gt::choice(std::move(forms)));
+  text = render_grammar(gt::choice(std::move(forms)));
 }
 
 struct create_function_stmt : prod {
@@ -1513,7 +1513,7 @@ create_function_stmt::create_function_stmt(prod *p, struct scope *s) : prod(p)
     bodies.push_back(gt::text("language plpgsql as $$ begin return x; end; $$"));
     bodies.push_back(gt::text("language plpgsql immutable as $$ begin return x; end; $$"));
   }
-  text = gt::render(gt::seq({
+  text = render_grammar(gt::seq({
     gt::text("create "), gt::optional(gt::text("or replace "), 45),
     gt::text("function "), gt::text(name),
     gt::text("("), gt::text("x "), gt::text(tname),
@@ -1552,7 +1552,7 @@ struct set_local_stmt : prod {
       value = (string(pick.value) == "public")
           ? picked_schema : ("pg_catalog, " + picked_schema);
     }
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("set local "), gt::text(pick.name), gt::text(" "),
       gt::choice({ gt::text("to "), gt::text("= ") }),
       gt::text(value),
@@ -1577,7 +1577,7 @@ struct show_stmt : prod {
     };
     if (d6() > 4 && string(p1) != "all")
       parts.push_back(gt::seq({ gt::text("; show "), gt::text(p1) }));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1587,7 +1587,7 @@ struct lock_stmt : prod {
   lock_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     table *tab = pick_user_base_table(s);
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("lock table "),
       gt::optional(gt::text("only "), 35),
       gt::text(tab->ident()),
@@ -1622,7 +1622,7 @@ struct analyze_stmt : prod {
       parts.push_back(gt::text(") "));
     }
     parts.push_back(gt::text(tab->ident()));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1648,7 +1648,7 @@ struct vacuum_stmt : prod {
       parts.push_back(gt::text(") "));
     }
     parts.push_back(gt::text(tab->ident()));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1673,7 +1673,7 @@ struct privilege_stmt : prod {
     };
     if (grant && target != "public" && gt::probability(20))
       parts.push_back(gt::text(" with grant option"));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1689,7 +1689,7 @@ struct listen_stmt : prod {
     string chan = gt::identifier("sqlsmith_chan");
     bool oracle = s && s->schema && s->schema->generator &&
                   s->schema->generator->oracle_mode();
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("listen "), gt::text(chan),
       gt::optional(gt::seq({ gt::text("; notify "), gt::text(chan),
                              gt::optional(gt::seq({
@@ -1707,7 +1707,7 @@ struct unlisten_stmt : prod {
   unlisten_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string chan = gt::identifier("sqlsmith_chan");
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ gt::text("unlisten "), gt::text(chan) }),
       gt::seq({ gt::text("unlisten *") }),
       gt::seq({ gt::text("listen "), gt::text(chan),
@@ -1724,7 +1724,7 @@ struct notify_stmt : prod {
     string chan = gt::identifier("sqlsmith_chan");
     bool oracle = s && s->schema && s->schema->generator &&
                   s->schema->generator->oracle_mode();
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::optional(gt::seq({ gt::text("listen "), gt::text(chan),
                              gt::text("; ") }), 35),
       gt::text("notify "), gt::text(chan),
@@ -1741,7 +1741,7 @@ struct deallocate_stmt : prod {
   deallocate_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string name = gt::identifier("sqlsmith_prep");
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::text("deallocate all"),
       gt::text("deallocate prepare all"),
       gt::seq({ gt::text("prepare "), gt::text(name),
@@ -1770,7 +1770,7 @@ struct discard_stmt : prod {
     choices.push_back(gt::text("temp"));
     if (!sequences_ok)
       choices.push_back(gt::text("all"));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("discard "),
       gt::choice(std::move(choices)),
     }));
@@ -1788,7 +1788,7 @@ struct variable_reset_stmt : prod {
       "all", "search_path", "client_min_messages"
     };
     string p1 = params[d6() % 9];
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("reset "), gt::text(p1),
       gt::optional(gt::seq({ gt::text("; show "), gt::text(p1) }), 35),
     }));
@@ -1808,7 +1808,7 @@ struct constraints_set_stmt : prod {
         gt::choice({ gt::text("deferred"), gt::text("immediate") }),
       });
     };
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       one(),
       gt::seq({ one(), gt::text("; "), one() }),
       gt::seq({ one(), gt::text("; "), one(), gt::text("; "), one() }),
@@ -1821,7 +1821,7 @@ struct create_domain_stmt : prod {
   string text;
   create_domain_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create domain "), gt::text(gt::identifier("sqlsmith_dom")),
       gt::text(" as "),
       gt::choice({ gt::text("integer"), gt::text("bigint"),
@@ -1892,7 +1892,7 @@ struct create_policy_stmt : prod {
         parts.push_back(gt::text(")"));
       }
     }
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1949,7 +1949,7 @@ struct refresh_matview_stmt : prod {
       gt::text(name),
       refresh_clause,
     };
-    text = gt::render(gt::seq(std::move(body)));
+    text = render_grammar(gt::seq(std::move(body)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -1963,7 +1963,7 @@ struct create_stats_stmt : prod {
     int ncol = static_cast<int>(tab.columns.size());
     int c0 = d6() % ncol;
     int c1 = (c0 + 1 + (d6() % (ncol - 1))) % ncol;
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(tab.create_sql + "; create statistics "),
       gt::optional(gt::text("if not exists "), 40),
       gt::text(gt::identifier("sqlsmith_stats")), gt::text(" "),
@@ -1999,7 +1999,7 @@ struct create_trigger_stmt : prod {
     bool allow_or_replace =
         !(s && s->schema && s->schema->generator) ||
         s->schema->generator->allow_trigger_or_replace();
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(tab.create_sql + "; create "),
       gt::optional(gt::text("or replace "), allow_or_replace ? 45 : 0),
       gt::text("function "), gt::text(fn),
@@ -2076,7 +2076,7 @@ struct call_stmt : prod {
     parts.push_back(gt::text("; call "));
     parts.push_back(gt::text(fn));
     parts.push_back(gt::text("()"));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -2089,7 +2089,7 @@ struct reindex_stmt : prod {
                                                   "sqlsmith_idx_re_tbl");
     string idx = gt::identifier("sqlsmith_idx_re");
     string col = s->schema->generator->render_column_name(tab.columns[0]);
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(tab.create_sql + "; create "),
       gt::optional(gt::text("unique "), 30),
       gt::text("index "), gt::text(idx), gt::text(" on "),
@@ -2131,7 +2131,7 @@ struct alter_sequence_stmt : prod {
           gt::seq({ gt::text("cache "),
                     gt::text(std::to_string(gt::random_int(2, 50))) }),
         });
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create sequence "), gt::text(seq),
       gt::optional(gt::seq({
         gt::text(" start with "), gt::text(std::to_string(gt::random_int(1, 50))),
@@ -2151,7 +2151,7 @@ struct transaction_stmt : prod {
   transaction_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string sp = gt::identifier("sqlsmith_sp");
-    text = gt::render(gt::choice({
+    text = render_grammar(gt::choice({
       gt::seq({ gt::text("savepoint "), gt::text(sp) }),
       gt::seq({ gt::text("savepoint "), gt::text(sp),
                 gt::text("; release savepoint "), gt::text(sp) }),
@@ -2279,7 +2279,7 @@ struct rename_stmt : prod {
     string col_b = gt::identifier("b");
     string col_a2 = gt::identifier("a2");
     string col_b2 = gt::identifier("b2");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create table "), gt::text(old_name), gt::text(" ("),
       gt::text(col_a), gt::text(" "),
       gt::choice({ gt::text("integer"), gt::text("bigint"),
@@ -2309,7 +2309,7 @@ struct alter_domain_stmt : prod {
     string base = gt::render(gt::choice({
       gt::text("integer"), gt::text("bigint"), gt::text("numeric(10,2)"),
     }));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create domain "), gt::text(dom), gt::text(" as "),
       gt::text(base),
       gt::optional(gt::text(" check (value > -1000000)"), 45),
@@ -2342,7 +2342,7 @@ struct alter_enum_stmt : prod {
     string v1 = gt::identifier("v");
     string v2 = gt::identifier("v");
     string v3 = gt::identifier("v");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create type "), gt::text(en), gt::text(" as enum ('"),
       gt::text(v1), gt::text("', '"), gt::text(v2), gt::text("');"),
       gt::text(" alter type "), gt::text(en), gt::text(" "),
@@ -2366,7 +2366,7 @@ struct alter_composite_type_stmt : prod {
     string t = gt::identifier("sqlsmith_comp_alt");
     string a = gt::identifier("a");
     string b = gt::identifier("b");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create type "), gt::text(t), gt::text(" as ("),
       gt::text(a), gt::text(" "),
       gt::choice({ gt::text("integer"), gt::text("text"),
@@ -2392,7 +2392,7 @@ struct alter_function_stmt : prod {
   alter_function_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string fn = gt::identifier("sqlsmith_fn_alt");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create function "), gt::text(fn),
       gt::text("(x integer) returns integer language sql as $$ select x $$;"),
       gt::text(" alter function "), gt::text(fn), gt::text("(integer) "),
@@ -2412,7 +2412,7 @@ struct drop_function_stmt : prod {
   drop_function_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string fn = gt::identifier("sqlsmith_fn_drop");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create function "), gt::text(fn),
       gt::text("(x integer) returns integer language sql as $$ select x $$;"),
       gt::text(" drop function "), gt::text(fn), gt::text("(integer)"),
@@ -2431,7 +2431,7 @@ struct drop_aggregate_stmt : prod {
     string ty = gt::render(gt::choice({
       gt::text("integer"), gt::text("bigint"), gt::text("numeric"),
     }));
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create function "), gt::text(sf),
       gt::text("(x "), gt::text(ty), gt::text(", y "), gt::text(ty),
       gt::text(") returns "), gt::text(ty),
@@ -2456,7 +2456,7 @@ struct create_rule_stmt : prod {
     random_ddl_table tab = make_random_ddl_table(this, 1, 2,
                                                   "sqlsmith_rule_tbl");
     string rule = gt::identifier("sqlsmith_rule");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(tab.create_sql + "; create rule "), gt::text(rule),
       gt::text(" as on "),
       gt::choice({ gt::text("insert"), gt::text("update"),
@@ -2539,7 +2539,7 @@ struct alter_policy_stmt : prod {
     parts.push_back(gt::text(pol));
     parts.push_back(gt::text(" on "));
     parts.push_back(gt::text(ident));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -2558,7 +2558,7 @@ struct alter_statistics_stmt : prod {
         tab.columns[static_cast<size_t>(c0)]);
     string c1name = s->schema->generator->render_column_name(
         tab.columns[static_cast<size_t>(c1)]);
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text(tab.create_sql + "; create statistics "), gt::text(st),
       gt::text(" ("),
       gt::choice({ gt::text("ndistinct"), gt::text("dependencies"),
@@ -2581,7 +2581,7 @@ struct alter_owner_stmt : prod {
     scope = s;
     string obj = gt::identifier("sqlsmith_owner");
     string col = gt::identifier("c");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create table "), gt::text(obj), gt::text(" ("),
       gt::text(col), gt::text(" "),
       gt::choice({ gt::text("integer"), gt::text("text"),
@@ -2601,7 +2601,7 @@ struct alter_object_schema_stmt : prod {
     string s2 = gt::identifier("sqlsmith_ns2");
     string tbl = gt::identifier("sqlsmith_nst");
     string col = gt::identifier("c");
-    text = gt::render(gt::seq({
+    text = render_grammar(gt::seq({
       gt::text("create schema "), gt::text(s1),
       gt::text("; create schema "), gt::text(s2),
       gt::text("; create table "), gt::text(s1), gt::text("."),
@@ -2670,7 +2670,7 @@ struct alter_default_privileges_stmt : prod {
     parts.push_back(gt::text(target));
     if (grant && target != "public" && gt::probability(25))
       parts.push_back(gt::text(" with grant option"));
-    text = gt::render(gt::seq(std::move(parts)));
+    text = render_grammar(gt::seq(std::move(parts)));
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -2681,7 +2681,7 @@ struct grammar_stmt : prod {
   grammar_stmt(prod *p, struct scope *s, gt::node_ptr root)
     : prod(p), tree(std::move(root)) {
     scope = s;
-    text = gt::render(tree);
+    text = render_grammar(tree);
   }
   virtual void out(ostream &out) { out << text; }
 };
@@ -5521,6 +5521,7 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       continue;
     const statement_family *chosen = it->second;
     try {
+      grammar_tree::family_scope trace_scope(chosen->name);
       oracle_set_active_scope(s);
       shared_ptr<prod> generated = chosen->make(s);
       ostringstream rendered;
@@ -5549,6 +5550,8 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       last_family_autocommit = family_autocommit(chosen->name) ||
                                generated->requires_autocommit();
       last_family_safe = family_safe_only(chosen->name);
+      generated->syntax_decisions = collect_syntax_decisions(*generated);
+      grammar_tree::commit_rendered_branches(generated->syntax_decisions);
       return generated;
     } catch (runtime_error &e) {
       sched.record_generation_failure(chosen->name);

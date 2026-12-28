@@ -171,6 +171,10 @@ if (BUILD_TESTING)
         tests/test_report_logic.cc src/run_report.cc src/sql_minimizer.cc)
     add_test(NAME report_minimizer_unit COMMAND test_report_logic)
 
+    sqlsmith_add_unit_test(test_grammar_trace
+        tests/test_grammar_trace.cc src/grammar_tree.cc src/random.cc)
+    add_test(NAME grammar_trace_unit COMMAND test_grammar_trace)
+
     sqlsmith_add_unit_test(test_generation_policy
         tests/test_generation_policy.cc
         src/query_budget.cc src/sql_shape.cc src/family_scheduler.cc

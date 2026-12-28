@@ -153,6 +153,8 @@ try {
   ok.status = "ok";
   ok.rows = 1;
   ok.elapsed_ms = 0.5;
+  ok.syntax_candidates = {"where/omitted", "where/included", "limit/included"};
+  ok.syntax_selected = {"where/included"};
   rep.query(ok);
   for (int i = 0; i < 2; ++i) {
     query_record bad;
@@ -180,6 +182,8 @@ try {
   skipped.sql = "select 2";
   skipped.status = "skipped";
   skipped.executed = false;
+  skipped.syntax_selected = {"where/omitted"};
+  skipped.syntax_candidates = {"where/omitted", "where/included"};
   rep.query(skipped);
   query_record checked_ok;
   checked_ok.index = 6;
@@ -230,6 +234,11 @@ try {
           contains(slurp(rep.run_dir() + "/manifest.json"), "PostgreSQL 16.4 fixture"),
           "original server banner preserved in summary and manifest");
   require(contains(summary, "\"unique_errors\": 4"), "summary unique errors");
+  require(contains(summary, "\"generator_decision_coverage\":") &&
+          contains(summary, "\"discovered_candidates\": 3") &&
+          contains(summary, "\"missing_candidates\": [\"limit/included\"]"),
+          "branch evidence distinguishes missing and selected candidates");
+
   require(contains(summary, "\"classification\": \"parser_error\""),
           "parser error classification");
   require(contains(summary, "\"result_checked\": 2"), "summary result checked");

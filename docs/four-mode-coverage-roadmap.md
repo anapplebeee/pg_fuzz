@@ -50,7 +50,7 @@ P1 回归：每种 oracle 至少有一个正常和一个人为制造错误的夹
 文件：`grammar_manifest.hh`、`grammar_tree.*`、`prod.*`、`expr.*`、`grammar.*`、`grammar_ext.*`、`oracle_grammar.cc`、`opengauss_grammar.cc`、`family_scheduler.*`、`query_budget.*`。
 
 1. 从锁定版本 PG gram.y/PLpgSQL grammar、Ivory ora_gram.y/pl_gram.y、openGauss gram.y及对应过程 grammar 抽取 rule、alternative、可选/重复、递归边及源文件版本哈希；构建静态可达性图，标不可达原因。grammar 文件中的语义动作不直接执行。
-2. 给现有 C++ prod/grammar_tree 节点绑定稳定 rule+alternative ID，并在实际选择处记 coverage trace（不是扫描输出关键词）；目标分支选中后以现有 scope/类型/依赖对象求解，再由原生节点渲染。无法产生合法实例列明阻塞。先覆盖 SELECT表达式、JOIN、子查询、集合操作，接着 DDL/DML/DCL、过程体。旧家族无需一夜重写。
+2. 初始实现：`--branch-balance` 在已保留 SQL 的最终 grammar_tree choice/optional/repeat 及 typed AST WHERE/LIMIT 分支中记录实际可选和命中ID，使用先探索不足分支、保留20%随机探索的调度。默认关闭调度改变、仍记录踪迹，保持原始随机数流。中间字符串片段及未暴露的AST节点不计踪迹；可发现分支不是完整语法文件分母。后续给现有 C++ prod/grammar_tree 节点绑定稳定 rule+alternative ID，并在实际选择处记 coverage trace（不是扫描输出关键词）；目标分支选中后以现有 scope/类型/依赖对象求解，再由原生节点渲染。无法产生合法实例列明阻塞。先覆盖 SELECT表达式、JOIN、子查询、集合操作，接着 DDL/DML/DCL、过程体。旧家族无需一夜重写。
 3. 按未命中 branch/类型签名/交互组合进行加权，保留一部分纯随机和故意非法场景。重复形状、失败次数、耗时分别约束；预算达到时报告 INCOMPLETE，不得把高失败族永久静默掩盖。
 4. 从 pg_proc/proargtypes/proallargtypes/proargmodes/proargdefaults/variadic、pg_cast、pg_operator、pg_type、pg_enum、pg_range、复合类型等建立目标签名和有效实参 contract；区别同名不同 schema/overload、实际函数解析与生成意图。参数覆盖 NULL/非NULL、默认/具名/IN/OUT/INOUT、variadic空/单/多、polymorphic 实例化、域、数组/范围/复合值、typmod、字符与自定义类型。
 5. 从 `type_value.*` 升级值域覆盖桶：整数溢出邻域、decimal 精度/scale 极值、浮点非有限值、字符Unicode与collation、空串/NULL/长文本、时间闰年/DST/时区、JSON嵌套、数组上下界、domain/check/enum/range/LOB。失败用例只改变一个约束，声明期望 SQLSTATE，避免把任何22/23错误都预设成正确。

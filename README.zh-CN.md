@@ -352,3 +352,5 @@ src/parser/ base_parser + pg_parser + ivory_oracle_parser + 独立运行期 shim
 - [`ci/run_live_matrix.sh`](ci/run_live_matrix.sh)、[`ci/compare_baseline.py`](ci/compare_baseline.py)：四模式真库矩阵与基线回归对比。
 - [`README.org`](README.org) 保留上游 SQLsmith 构建说明、作者与注意事项。SQLsmith 原作者为 Andreas Seltenreich；本仓库保留 [GPLv3 许可](COPYING)。
 [四模式语法覆盖与独立语义 oracle 路线](docs/four-mode-coverage-roadmap.md) 记录 PostgreSQL、IvorySQL PG/Oracle、openGauss 的后续实现及真库验收清单；Oracle Database 差分暂后置。
+
+- `--branch-balance`：可选的细粒度生成器分支补缺调度，覆盖最终语法树 choice/optional/repeat 与已instrument的原生 AST WHERE/LIMIT，保留随机探索。逐条 `syntax_selected`/`syntax_candidates` 及 `generator_decision_coverage` 分列可发现、生成、执行、成功和检查，**不是**官方 grammar RHS 全分母。默认不改变随机流，仍记录踪迹。

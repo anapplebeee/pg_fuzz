@@ -26,6 +26,7 @@ using boost::regex_match;
 #include "random.hh"
 #include "grammar.hh"
 #include "grammar_ext.hh"
+#include "grammar_tree.hh"
 #include "query_depth.hh"
 #include "query_budget.hh"
 #include "family_scheduler.hh"
@@ -226,6 +227,17 @@ int run_minimize_mode(const string &target, const string &sql_file,
   return out.minimized ? 0 : 1;
 }
 
+void attach_syntax_decisions(run_report::query_record &rec, const prod &gen)
+{
+  std::set<std::string> selected, candidates;
+  for (const auto &event : gen.syntax_decisions) {
+    selected.insert(event.selected);
+    candidates.insert(event.candidates.begin(), event.candidates.end());
+  }
+  rec.syntax_selected.assign(selected.begin(), selected.end());
+  rec.syntax_candidates.assign(candidates.begin(), candidates.end());
+}
+
 void collect_database_metadata(shared_ptr<schema> schema, string &db_name,
                                string &server_version, string &compat_mode)
 {
@@ -355,7 +367,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|redis-key-prefix)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|branch-balance|redis-key-prefix)(?:=((?:.|\n)*))?");
   
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
     smatch match;
@@ -406,6 +418,7 @@ int main(int argc, char *argv[])
       "    --include-ivory-unsupported with --generator=ivorysql_oracle, also emit known-unsupported families for probing" << endl <<
       "    --legacy-self-check  re-enable fixed-expectation self-check families (disabled by default)" << endl <<
       "    --target-rotate=0|1  rotate builtin catalog targets by least-use (default 1)" << endl <<
+      "    --branch-balance    prioritize underused rendered grammar-tree decisions" << endl <<
       "    --skip-file=PATH     load skip rules (function/package_function/proc/feature/command, one per line)" << endl <<
       "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (PostgreSQL and Oracle-compatible modes)" << endl <<
       "    --builtin-inventory=PATH write the live built-in catalog inventory JSON to PATH" << endl <<
@@ -697,6 +710,18 @@ int main(int argc, char *argv[])
   }
   if (options.count("safe-only"))
     set_safe_only(true);
+  bool branch_balance = false;
+  if (options.count("branch-balance")) {
+    const string &value = options["branch-balance"];
+    if (value.empty() || value == "1" || value == "on" || value == "true")
+      branch_balance = true;
+    else if (value != "0" && value != "off" && value != "false") {
+      cerr << "invalid --branch-balance (expected on/off)" << endl;
+      return 1;
+    }
+  }
+  grammar_tree::configure_branch_balance(branch_balance);
+
 
   long max_queries = -1;
   long max_seconds = -1;
@@ -862,6 +887,7 @@ int main(int argc, char *argv[])
       rcfg.subquery_depth = query_depth::max();
       rcfg.pre_test = pre_test_enabled;
       rcfg.safe_only = options.count("safe-only") != 0;
+      rcfg.branch_balance = branch_balance;
       rcfg.verify = options.count("verify") != 0;
       rcfg.fail_on_unexpected = options.count("fail-on-unexpected") != 0;
       rcfg.evidence_root = options.count("evidence-dir") ? options["evidence-dir"] : "";
@@ -1278,6 +1304,7 @@ int main(int argc, char *argv[])
           rec.status = "skipped";
           rec.result_checked = false;
           rec.target_ids = gen->coverage_target_ids();
+          attach_syntax_decisions(rec, *gen);
           if (syntax_parser) {
             string parser_sqlstate, parser_message;
             if (!validate_sql(sql_text, parser_sqlstate, parser_message)) {
@@ -1338,6 +1365,7 @@ int main(int argc, char *argv[])
           rec.message = parser_message;
           rec.result_checked = false;
           rec.target_ids = gen->coverage_target_ids();
+          attach_syntax_decisions(rec, *gen);
           rec.check_kind = "parser_syntax";
           rec.sweep = sweep;
           ostringstream rng_out;
@@ -1365,6 +1393,7 @@ int main(int argc, char *argv[])
         rec.result_digest = result.digest;
         rec.result_preview = result.first_row;
         rec.target_ids = gen->coverage_target_ids();
+        attach_syntax_decisions(rec, *gen);
         rec.check_kind = gen->check_kind();
         rec.sweep = sweep;
 
@@ -1578,6 +1607,7 @@ int main(int argc, char *argv[])
           rec.sql = items[i].sql;
           rec.result_checked = false;
           rec.target_ids = items[i].gen->coverage_target_ids();
+          attach_syntax_decisions(rec, *items[i].gen);
           if (items[i].parser_invalid) {
             rec.executed = false;
             rec.status = "parser_error";

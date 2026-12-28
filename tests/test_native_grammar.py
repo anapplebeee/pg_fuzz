@@ -409,7 +409,8 @@ def main(argv):
     assert "struct pg17_generator : pg16_generator {" in dialect_h
     assert "struct pg18_generator : pg17_generator {" in dialect_h
     assert "struct pg19_generator : pg18_generator {" in dialect_h
-    assert "struct ivory_oracle_generator : pg_generator {" in ivory_h
+    assert "struct ivory6_oracle_generator : pg19_generator {" in ivory_h
+    assert "struct ivory_oracle_generator" not in ivory_h
     assert "struct oracle_official_generator : meta_generator {" in oracle_h
     assert "struct oracle_official_generator : pg_generator" not in oracle_h
     postgres_cc = (SRC / "postgres.cc").read_text(encoding="utf-8")

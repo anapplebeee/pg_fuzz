@@ -1,5 +1,5 @@
 /// @file
-/// @brief Oracle-only statement families, appended by ivory_oracle_generator.
+/// @brief Oracle-only statement families, appended by ivory6_oracle_generator.
 
 #include "grammar_ext.hh"
 

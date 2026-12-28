@@ -3,16 +3,19 @@
 ///
 /// Generator ownership hierarchy:
 ///   meta_generator
-///     ├── pg_generator ── ivory_oracle_generator
+///     ├── pg_generator
 ///     │     └── pg16_generator
 ///     │           └── pg17_generator
 ///     │                 └── pg18_generator
 ///     │                       └── pg19_generator
+///     │                             └── ivory6_oracle_generator
 ///     └── oracle_official_generator
 ///
 /// Higher PostgreSQL versions inherit from lower versions because newer
 /// releases keep older syntax; they override only version-specific behavior.
-/// Selection uses the server version parsed from `select version()`.
+/// IvorySQL 6.0 is based on PostgreSQL 19, so ivory6_oracle_generator derives
+/// from pg19_generator.  Selection uses the server version parsed from
+/// `select version()`.
 ///
 /// meta_generator owns only cross-dialect plumbing (catalog binding, cast
 /// policy dispatch and conservative defaults).  PostgreSQL policy lives in

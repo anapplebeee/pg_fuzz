@@ -130,7 +130,8 @@ q = "select " + a + " from dual minus select " + b + " from dual";
   `make_generator(kind, version)` 选择：16.x → `pg16`、17.x → `pg17`、18.x → `pg18`、
   ≥19 → `pg19`，更低或未知版本回退到 `pg16`/通用基类；高版本类继承低版本策略，
   只覆盖或扩展自身版本差异，低版本基础策略自动被所有更高版本复用；
-- `ivory_oracle_generator` 继承 `pg_generator`，只覆盖 IvorySQL Oracle 兼容差异，
+- `ivory6_oracle_generator` 因 IvorySQL 6.0 基于 PostgreSQL 19 而继承
+  `pg19_generator`，只覆盖 IvorySQL Oracle 兼容差异，
   `version_tag()` 带上解析到的 IvorySQL 版本（如 `ivorysql_oracle_6.0`）；
   `oracle_official_generator` 直接继承 `meta_generator`，不继承 PostgreSQL 策略。
 
@@ -165,7 +166,8 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - 验证 datatype 声明、结构化查询等复杂家族保留随机场景；
 - 验证生成器继承关系为 `pg19_generator -> pg18_generator -> pg17_generator
   -> pg16_generator -> pg_generator -> meta_generator`，以及
-  `ivory_oracle_generator -> pg_generator -> meta_generator` 与
+  `ivory6_oracle_generator -> pg19_generator -> pg18_generator -> pg17_generator
+  -> pg16_generator -> pg_generator -> meta_generator` 与
   `oracle_official_generator -> meta_generator`；
 - 验证 `schema_pqxx` 通过 `select version()` 解析版本（不存在 `SHOW
   server_version_num`）并按解析结果调用 `make_generator(selected_kind,

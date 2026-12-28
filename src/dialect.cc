@@ -18,8 +18,8 @@ static_assert(std::is_base_of_v<pg17_generator, pg18_generator>,
               "pg18_generator must derive from pg17_generator");
 static_assert(std::is_base_of_v<pg18_generator, pg19_generator>,
               "pg19_generator must derive from pg18_generator");
-static_assert(std::is_base_of_v<pg_generator, ivory_oracle_generator>,
-              "ivory_oracle_generator must derive from pg_generator");
+static_assert(std::is_base_of_v<pg19_generator, ivory6_oracle_generator>,
+              "ivory6_oracle_generator must derive from pg19_generator");
 static_assert(std::is_base_of_v<meta_generator, oracle_official_generator>,
               "oracle_official_generator must derive from meta_generator");
 static_assert(!std::is_base_of_v<pg_generator, oracle_official_generator>,
@@ -63,7 +63,7 @@ std::shared_ptr<meta_generator> make_generator(generator_kind kind,
     }
     break;
   case generator_kind::ivorysql_oracle:
-    generator = std::make_shared<ivory_oracle_generator>();
+    generator = std::make_shared<ivory6_oracle_generator>();
     break;
   case generator_kind::oracle:
     generator = std::make_shared<oracle_official_generator>();

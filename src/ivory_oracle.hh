@@ -1,12 +1,13 @@
 /// @file
-/// @brief IvorySQL Oracle compatibility generator, derived from pg_generator.
+/// @brief IvorySQL 6.0 Oracle compatibility generator, derived from
+/// pg19_generator (IvorySQL 6.0 is based on PostgreSQL 19).
 
 #ifndef IVORY_ORACLE_HH
 #define IVORY_ORACLE_HH
 
 #include "dialect.hh"
 
-struct ivory_oracle_generator : pg_generator {
+struct ivory6_oracle_generator : pg19_generator {
   generator_kind kind() const override { return generator_kind::ivorysql_oracle; }
   std::string version_tag() const override {
     const auto &v = server_version();

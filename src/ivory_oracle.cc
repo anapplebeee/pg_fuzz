@@ -1,6 +1,7 @@
 /// @file
 /// @brief IvorySQL Oracle compatibility policy.  Only overrides dialect
-/// differences; statement generation and AST are shared with pg_generator.
+/// differences; statement generation and AST are shared with the PostgreSQL
+/// generator chain (pg19_generator base for IvorySQL 6.0 on PostgreSQL 19).
 
 #include "ivory_oracle.hh"
 
@@ -20,12 +21,12 @@ bool is_textual(sqltype *t)
 
 } // namespace
 
-bool ivory_oracle_generator::allow_cast(sqltype *from, sqltype *to) const
+bool ivory6_oracle_generator::allow_cast(sqltype *from, sqltype *to) const
 {
   return cast_allowed_from_catalog(from, to, true);
 }
 
-bool ivory_oracle_generator::allow_coalesce(sqltype *type) const
+bool ivory6_oracle_generator::allow_coalesce(sqltype *type) const
 {
   if (!type)
     return true;
@@ -33,7 +34,7 @@ bool ivory_oracle_generator::allow_coalesce(sqltype *type) const
   return !(nm == "oid8" || nm == "money" || nm.compare(0, 3, "reg") == 0);
 }
 
-bool ivory_oracle_generator::allow_operator(const op &o) const
+bool ivory6_oracle_generator::allow_operator(const op &o) const
 {
   if (o.name != "-")
     return true;
@@ -42,7 +43,7 @@ bool ivory_oracle_generator::allow_operator(const op &o) const
   return !is_textual(o.left) && !is_textual(o.right);
 }
 
-std::string ivory_oracle_generator::render_column_name(const std::string &name) const
+std::string ivory6_oracle_generator::render_column_name(const std::string &name) const
 {
   std::string quoted = "\"";
   for (char ch : name) {
@@ -54,7 +55,7 @@ std::string ivory_oracle_generator::render_column_name(const std::string &name) 
   return quoted;
 }
 
-std::string ivory_oracle_generator::type_load_query() const
+std::string ivory6_oracle_generator::type_load_query() const
 {
   // Oracle-compatible identifiers are case-folded and reject quoted
   // lower-case catalog names, so load type names unquoted.
@@ -64,7 +65,7 @@ std::string ivory_oracle_generator::type_load_query() const
          "from pg_type ";
 }
 
-std::string ivory_oracle_generator::routine_filter_sql() const
+std::string ivory6_oracle_generator::routine_filter_sql() const
 {
   return "and not (pronamespace = (select oid from pg_namespace where nspname = 'sys') "
          "and (proname ~ '^regexp_' or proname in ('from_tz', 'timezone', "

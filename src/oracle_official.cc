@@ -1,7 +1,7 @@
 /// @file
 /// @brief Oracle Database official-syntax generator policy.
 ///
-/// This class is independent from ivory_oracle_generator so Oracle official
+/// This class is independent from ivory6_oracle_generator so Oracle official
 /// syntax generation and IvorySQL Oracle compatibility generation can evolve
 /// and be maintained in separate translation units.
 

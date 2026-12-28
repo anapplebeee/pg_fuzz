@@ -4,15 +4,16 @@
 /// Statement productions stay shared.  Dialect-specific policy is expressed
 /// through the meta_generator hierarchy:
 ///   meta_generator -> pg_generator -> pg16_generator -> pg17_generator
-///     -> pg18_generator -> pg19_generator
-///   meta_generator -> pg_generator -> ivory_oracle_generator
+///     -> pg18_generator -> pg19_generator -> ivory6_oracle_generator
 ///   meta_generator -> oracle_official_generator
 ///
 /// PostgreSQL generation is the base dialect implementation.  Higher server
 /// versions inherit from lower version generators because newer PostgreSQL
 /// releases support the older syntax; a higher version overrides only the
-/// behavior it needs to change or extend.  IvorySQL Oracle compatibility only
-/// overrides the points where its grammar or runtime semantics differ.
+/// behavior it needs to change or extend.  IvorySQL 6.0 is based on
+/// PostgreSQL 19, so ivory6_oracle_generator derives from pg19_generator and
+/// only overrides the points where its Oracle compatibility grammar or
+/// runtime semantics differ.
 
 #ifndef DIALECT_HH
 #define DIALECT_HH

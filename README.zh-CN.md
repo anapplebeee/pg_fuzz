@@ -267,6 +267,24 @@ IvorySQL PG 模式默认 `pre_test` 路径在构造 `CREATE FUNCTION ... LANGUAG
 
 openGauss 静态验证（2026-12-28）：远端完整构建通过，`ctest --output-on-failure` 10/10 通过；`--grammar-coverage` 报告 openGauss 分母 `197`、支持产生式 `111`（可执行 `108`）、注册家族 `129`（可执行/默认调度 `126`）；`--generator=opengauss --parser=only` 在连接目标库前直接拒绝。验证环境没有可用的 openGauss 真库实例，因此不报告 openGauss 真库执行结果。
 
+## 已发现并提交上游的 Issue
+
+以下问题由 `pg_fuzz` 随机/差分测试及 Oracle 21c 复核发现，并已由维护者提交到 IvorySQL 上游：
+
+| Issue | 摘要 |
+| --- | --- |
+| [#4689](https://github.com/IvorySQL/IvorySQL/issues/4689) | Oracle 模式：`LENGTH(RAW)` 返回字节数而不是每字节两个十六进制字符 |
+| [#4662](https://github.com/IvorySQL/IvorySQL/issues/4662) | Oracle 模式：`LPAD`/`RPAD` 对多字节字符串按字符数而不是显示宽度计算 |
+| [#4612](https://github.com/IvorySQL/IvorySQL/issues/4612) | `TO_BLOB(varchar2)` 将文本直接转成 BLOB，而不是按十六进制解码 |
+| [#4608](https://github.com/IvorySQL/IvorySQL/issues/4608) | 异常处理器中再次抛出异常后 PL/iSQL 后端段错误（`exception_handling_estate` 悬空指针） |
+| [#4569](https://github.com/IvorySQL/IvorySQL/issues/4569) | `TO_MULTI_BYTE` 将反引号映射为 U+2018 而不是全角重音符 U+FF40 |
+| [#4567](https://github.com/IvorySQL/IvorySQL/issues/4567) | `UTL_URL.ESCAPE` 总是转义 `[` 和 `]`，未将其视为保留字符 |
+| [#4565](https://github.com/IvorySQL/IvorySQL/issues/4565) | `UTL_ENCODE.BASE64_ENCODE` 在最后一行末尾多输出换行 |
+| [#4543](https://github.com/IvorySQL/IvorySQL/issues/4543) | `DBMS_SCHEDULER` `FREQ=WEEKLY` 的 `INTERVAL` 窗口按 `start_date` 星期锚定而不是周一 |
+| [#4541](https://github.com/IvorySQL/IvorySQL/issues/4541) | Oracle 模式：`LOWER`/`UPPER`/`INITCAP`/`TRANSLATE` 拒绝 `NUMBER` 参数，未做隐式 `VARCHAR2` 转换 |
+
+重复提交的 [#4564](https://github.com/IvorySQL/IvorySQL/issues/4564)（对应 #4565）和 [#4607](https://github.com/IvorySQL/IvorySQL/issues/4607)（对应 #4608）未在表中单列。
+
 ## CI 矩阵、测试与基线对比
 
 ```sh

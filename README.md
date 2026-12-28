@@ -272,6 +272,24 @@ The IvorySQL PG-mode default `pre_test` path hit a backend segmentation fault du
 
 openGauss static verification (2026-12-28): remote full build succeeded and `ctest --output-on-failure` passed 10/10; `--grammar-coverage` reports the openGauss denominator `197` with `111` supported productions (`108` live-emittable) and `129` registered / `126` live/default-scheduled families; `--generator=opengauss --parser=only` is rejected before opening a target connection. No live openGauss instance was available, so no openGauss live execution result is reported.
 
+## Bugs found and reported upstream
+
+The following IvorySQL issues were found during `pg_fuzz` random/differential testing and Oracle 21c verification, and have been filed upstream by the maintainer:
+
+| Issue | Summary |
+| --- | --- |
+| [#4689](https://github.com/IvorySQL/IvorySQL/issues/4689) | Oracle mode: `LENGTH(RAW)` returns byte count instead of two hex characters per byte |
+| [#4662](https://github.com/IvorySQL/IvorySQL/issues/4662) | Oracle mode: `LPAD`/`RPAD` measure length in characters instead of display width for multibyte strings |
+| [#4612](https://github.com/IvorySQL/IvorySQL/issues/4612) | `TO_BLOB(varchar2)` casts text to BLOB instead of decoding hexadecimal |
+| [#4608](https://github.com/IvorySQL/IvorySQL/issues/4608) | PL/iSQL backend SIGSEGV after an exception handler raises an error (stale `exception_handling_estate` pointer) |
+| [#4569](https://github.com/IvorySQL/IvorySQL/issues/4569) | `TO_MULTI_BYTE` maps backtick to U+2018 instead of fullwidth grave accent U+FF40 |
+| [#4567](https://github.com/IvorySQL/IvorySQL/issues/4567) | `UTL_URL.ESCAPE` always escapes `[` and `]` instead of treating them as reserved characters |
+| [#4565](https://github.com/IvorySQL/IvorySQL/issues/4565) | `UTL_ENCODE.BASE64_ENCODE` appends a trailing line break after the final line |
+| [#4543](https://github.com/IvorySQL/IvorySQL/issues/4543) | `DBMS_SCHEDULER` `FREQ=WEEKLY` anchors `INTERVAL` windows at `start_date` weekday instead of Monday |
+| [#4541](https://github.com/IvorySQL/IvorySQL/issues/4541) | Oracle mode: `LOWER`/`UPPER`/`INITCAP`/`TRANSLATE` reject `NUMBER` arguments instead of implicit `VARCHAR2` conversion |
+
+Duplicate submissions [#4564](https://github.com/IvorySQL/IvorySQL/issues/4564) (for #4565) and [#4607](https://github.com/IvorySQL/IvorySQL/issues/4607) (for #4608) are omitted from the table.
+
 ## CI matrix, tests and baseline comparison
 
 ```sh

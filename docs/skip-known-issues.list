@@ -1,0 +1,15 @@
+# Combined baseline skip list for IvorySQL 6.0 Oracle-mode verification.
+#
+# 1) Known coredump path (same as docs/skip-known-coredump.list):
+#    PL/iSQL exception handler rethrows -> dangling exception_handling_estate.
+function sys.ora_format_error_stack
+function sys.ora_format_error_backtrace
+package_function dbms_utility.format_error_stack
+package_function dbms_utility.format_error_backtrace
+#
+# 2) Known IvorySQL 6.0 Oracle compatibility defects already recorded in
+#    docs/candidate-bug-report-20261227.md.  They remain enabled by default as
+#    real bug signals; pass this file to --skip-file only when collecting a
+#    clean baseline for generator/parser noise verification.
+feature oracle_predefined_exceptions
+feature oracle_plsql_reverse_loop

@@ -27,7 +27,9 @@
 #include "keyword_manifest.hh"
 #include "schema.hh"
 #include "expr.hh"
+#include "pg_builtin.hh"
 #include "prod.hh"
+#include "scenario_prods.hh"
 #include "skip_filter.hh"
 #include "query_budget.hh"
 #include "family_scheduler.hh"
@@ -1632,12 +1634,15 @@ struct listen_stmt : prod {
   listen_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string chan = gt::identifier("sqlsmith_chan");
+    bool oracle = s && s->schema && s->schema->generator &&
+                  s->schema->generator->oracle_mode();
     text = gt::render(gt::seq({
       gt::text("listen "), gt::text(chan),
       gt::optional(gt::seq({ gt::text("; notify "), gt::text(chan),
                              gt::optional(gt::seq({
                                gt::text(", "),
-                               gt::text(gt::quoted_text(0, 12, true)),
+                               gt::text(gt::quoted_text(oracle ? 1 : 0, 12,
+                                                         !oracle)),
                              }), 5) }), 45),
     }));
   }
@@ -1664,12 +1669,14 @@ struct notify_stmt : prod {
   notify_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string chan = gt::identifier("sqlsmith_chan");
+    bool oracle = s && s->schema && s->schema->generator &&
+                  s->schema->generator->oracle_mode();
     text = gt::render(gt::seq({
       gt::optional(gt::seq({ gt::text("listen "), gt::text(chan),
                              gt::text("; ") }), 35),
       gt::text("notify "), gt::text(chan),
       gt::optional(gt::seq({
-        gt::text(", "), gt::text(gt::quoted_text(0, 20, true)),
+        gt::text(", "), gt::text(gt::quoted_text(oracle ? 1 : 0, 20, !oracle)),
       }), 65),
     }));
   }
@@ -4569,6 +4576,8 @@ const vector<statement_family> &base_family_table()
       [](struct scope *s) -> shared_ptr<prod> {
         query_spec q((prod *)0, s);
         string query = render_prod(q);
+        bool oracle = s && s->schema && s->schema->generator &&
+                      s->schema->generator->oracle_mode();
         return make_grammar_stmt(s, gt::seq({
           gt::text("copy ("), gt::text(query), gt::text(") to stdout"),
           gt::choice({
@@ -4578,7 +4587,9 @@ const vector<statement_family> &base_family_table()
             gt::text(" with (format csv, header true)"),
             gt::text(" with (format csv, header false, delimiter ',', quote '\"')"),
             gt::text(" with (format text, null 'NULL')"),
-            gt::text(" with (format csv, null '', delimiter ';')"),
+            gt::text(oracle
+                         ? " with (format csv, null 'NULL', delimiter ';')"
+                         : " with (format csv, null '', delimiter ';')"),
           }),
         }));
       } },
@@ -4779,6 +4790,45 @@ const vector<statement_family> &base_family_table()
       [](struct scope *s) -> shared_ptr<prod> {
         return make_rls_lifecycle_prod(s);
       } },
+    { "pg_builtin_function", "SelectStmt",
+      "Target-driven PostgreSQL built-in function/aggregate/window/SRF call "
+      "with typed arguments, result assertion and fair target rotation",
+      3, false,
+      [](struct scope *s) -> bool {
+        return pg_builtin::available(s, (1 << 0) | (1 << 1) | (1 << 2) |
+                                            (1 << 3));
+      },
+      [](struct scope *s) -> shared_ptr<prod> {
+        const builtin_catalog::target *t = pg_builtin::pick(
+            s, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3));
+        if (!t)
+          throw runtime_error("no PostgreSQL built-in target available");
+        return make_builtin_target_production(s, *t, true);
+      } },
+    { "select_typed_literal", "SelectStmt",
+      "Typed date/timestamp/time literal equality over ISO literals",
+      2, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return scenario_prods::make_select_typed_literal(s);
+      } },
+    { "select_array_constructor", "SelectStmt",
+      "ARRAY[...] / ARRAY(SELECT ...) constructor length/cardinality checks",
+      2, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return scenario_prods::make_select_array_constructor(s);
+      } },
+    { "do_plpgsql_lifecycle", "DoStmt",
+      "DO block with dynamic EXECUTE and randomized exception handler",
+      2, false, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return scenario_prods::make_do_plpgsql_lifecycle(s);
+      } },
+    { "create_dependency_lifecycle", "CreateTableStmt",
+      "Dependency lifecycle: table/index/view/insert/update/count/drop",
+      2, true, available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return scenario_prods::make_create_dependency_lifecycle(s);
+      } },
   };
   return families;
 }
@@ -4895,6 +4945,8 @@ const char *family_feature(const char *name)
     return "misc";
   if (starts_with(name, "oracle_"))
     return "oracle";
+  if (strcmp(name, "pg_builtin_function") == 0)
+    return "builtin";
   if (strcmp(name, "repack") == 0 || strcmp(name, "wait") == 0)
     return "ivory";
   if (starts_with(name, "select_") || starts_with(name, "values_") ||
@@ -4909,7 +4961,8 @@ const char *family_feature(const char *name)
       strcmp(name, "deallocate") == 0 || strcmp(name, "listen") == 0 ||
       starts_with(name, "set_") || strcmp(name, "reset") == 0)
     return "session_control";
-  if (strcmp(name, "do") == 0 || strcmp(name, "call") == 0 ||
+  if (strcmp(name, "do") == 0 || strcmp(name, "do_plpgsql_lifecycle") == 0 ||
+      strcmp(name, "call") == 0 ||
       starts_with(name, "create_function") ||
       starts_with(name, "alter_function") ||
       starts_with(name, "drop_function") ||
@@ -5188,7 +5241,8 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       }
       query_budget::note_accepted_size(sql.size());
       last_family_name = chosen->name;
-      last_family_autocommit = family_autocommit(chosen->name);
+      last_family_autocommit = family_autocommit(chosen->name) ||
+                               generated->requires_autocommit();
       last_family_safe = family_safe_only(chosen->name);
       return generated;
     } catch (runtime_error &e) {
@@ -5303,16 +5357,43 @@ void dump_grammar_coverage(ostream &out)
     return rules.size();
   };
 
+  auto count_ivory_unsupported = [](const vector<statement_family> &src) {
+    size_t n = 0;
+    for (auto &f : src)
+      if (f.available != available_syntax_only &&
+          !oracle_family_ivorysql_supported(f.name))
+        ++n;
+    return n;
+  };
+  auto count_ivory_legacy = [](const vector<statement_family> &src) {
+    size_t n = 0;
+    for (auto &f : src)
+      if (f.available != available_syntax_only &&
+          oracle_family_ivorysql_supported(f.name) &&
+          oracle_family_legacy_selfcheck(f.name))
+        ++n;
+    return n;
+  };
   auto emit_grammar_generator = [&](const char *name, const char *source,
                                     const char *denom_key, size_t denominator,
                                     const vector<statement_family> &src,
                                     const set<string> &denom_rules) {
+    size_t live = live_count(src);
+    size_t unsupported = strcmp(name, "ivorysql_oracle") == 0
+                             ? count_ivory_unsupported(src) : 0;
+    size_t legacy = strcmp(name, "ivorysql_oracle") == 0
+                        ? count_ivory_legacy(src) : 0;
+    size_t default_scheduled = live > unsupported + legacy
+                                   ? live - unsupported - legacy : 0;
     out << "    \"" << name << "\": {\n";
     out << "      \"source_grammar\": \"" << source << "\",\n";
     out << "      \"denominator_key\": \"" << denom_key << "\",\n";
     out << "      \"statement_production_denominator\": " << denominator << ",\n";
     out << "      \"registered_families\": " << src.size() << ",\n";
-    out << "      \"live_emittable_families\": " << live_count(src) << ",\n";
+    out << "      \"live_emittable_families\": " << live << ",\n";
+    out << "      \"matrix_unsupported_families\": " << unsupported << ",\n";
+    out << "      \"legacy_self_check_disabled_families\": " << legacy << ",\n";
+    out << "      \"default_scheduled_families\": " << default_scheduled << ",\n";
     out << "      \"supported_statement_productions\": "
         << count_rules(src, denom_rules, false) << ",\n";
     out << "      \"live_emittable_statement_productions\": "
@@ -5462,6 +5543,22 @@ void dump_grammar_coverage(ostream &out)
       first_gen = false;
     }
     out << "]";
+    if (pg_names.count(f.name))
+      out << ", \"default_scheduled_pg\": "
+          << (f.available != available_syntax_only ? "true" : "false");
+    if (ivory_names.count(f.name)) {
+      bool sup = oracle_family_ivorysql_supported(f.name);
+      bool live = f.available != available_syntax_only;
+      out << ", \"ivory_supported\": " << (sup ? "true" : "false")
+          << ", \"ivory_legacy_self_check\": "
+          << (oracle_family_legacy_selfcheck(f.name) ? "true" : "false")
+          << ", \"default_scheduled_ivorysql_oracle\": "
+          << (live && sup && !oracle_family_legacy_selfcheck(f.name)
+                  ? "true" : "false");
+    }
+    if (oracle_names.count(f.name))
+      out << ", \"default_scheduled_oracle\": "
+          << (f.available != available_syntax_only ? "true" : "false");
     if (oracle_names.count(f.name))
       out << ", \"oracle_skip_ivory_unsupported\": "
           << (oracle_skip_names.count(f.name) ? "true" : "false");

@@ -164,7 +164,8 @@ const std::unordered_set<std::string> &volatile_words()
       "current_time", "localtime", "localtimestamp",
       "nextval", "currval", "setval", "lastval",
       "gen_random_uuid", "gen_random_bytes", "uuid_generate_v1",
-      "uuid_generate_v4", "uuidv4", "txid_current", "txid_current_snapshot",
+      "uuid_generate_v1mc", "uuid_generate_v4", "uuidv4", "uuidv7",
+      "txid_current", "txid_current_snapshot",
       "txid_current_if_assigned",
       "pg_current_xact_id", "pg_current_xact_id_if_assigned",
       "pg_current_snapshot", "pg_snapshot_xmin", "pg_snapshot_xmax",
@@ -276,9 +277,10 @@ const char *check_kind_for(statement_kind kind)
   }
 }
 
-statement_kind classify_statement(const std::string &sql)
+namespace {
+
+statement_kind classify_tokens(const std::vector<token> &tokens)
 {
-  std::vector<token> tokens = lex_sql(sql);
   // Skip leading parenthesis-free keywords; comments/whitespace already gone.
   if (tokens.empty())
     return statement_kind::other;
@@ -320,9 +322,8 @@ statement_kind classify_statement(const std::string &sql)
   return statement_kind::other;
 }
 
-bool is_single_statement(const std::string &sql)
+bool is_single_statement_tokens(const std::vector<token> &tokens)
 {
-  std::vector<token> tokens = lex_sql(sql);
   int semicolons = 0;
   for (const auto &t : tokens) {
     if (!t.word && t.text == ";")
@@ -340,14 +341,14 @@ bool is_single_statement(const std::string &sql)
   return last_non_semicolon + 1 == tokens.size();
 }
 
-bool contains_volatile_construct(const std::string &sql)
+bool contains_volatile_tokens(const std::string &sql,
+                              const std::vector<token> &tokens)
 {
   // Oracle dynamic performance views (V$SESSION, ...) change continuously;
   // the lexer splits V$SESSION into several tokens, so check the raw text.
   std::string lowered = lower_ascii(sql);
   if (lowered.find("v$") != std::string::npos)
     return true;
-  std::vector<token> tokens = lex_sql(sql);
   const auto &volatile_set = volatile_words();
   for (std::size_t i = 0; i < tokens.size(); ++i) {
     const token &t = tokens[i];
@@ -394,6 +395,23 @@ bool contains_volatile_construct(const std::string &sql)
   return false;
 }
 
+} // namespace
+
+statement_kind classify_statement(const std::string &sql)
+{
+  return classify_tokens(lex_sql(sql));
+}
+
+bool is_single_statement(const std::string &sql)
+{
+  return is_single_statement_tokens(lex_sql(sql));
+}
+
+bool contains_volatile_construct(const std::string &sql)
+{
+  return contains_volatile_tokens(sql, lex_sql(sql));
+}
+
 bool repeatability_eligible(const std::string &family, const std::string &sql,
                             bool autocommit, bool already_result_checked,
                             check_mode mode, statement_kind *kind_out)
@@ -409,20 +427,20 @@ bool repeatability_eligible(const std::string &family, const std::string &sql,
   std::string trimmed = trim(sql);
   if (trimmed.empty())
     return false;
-  if (!is_single_statement(trimmed))
-    return false;
   std::vector<token> tokens = lex_sql(trimmed);
   if (tokens.empty())
+    return false;
+  if (!is_single_statement_tokens(tokens))
     return false;
   if (tokens[0].text == "explain" &&
       !is_explain_without_runtime_counters(tokens))
     return false;
-  statement_kind kind = classify_statement(trimmed);
+  statement_kind kind = classify_tokens(tokens);
   if (kind != statement_kind::query && kind != statement_kind::dml)
     return false;
   // DDL can hide in writable CTEs; classification already rejects non-DML
   // heads, and any top-level statement with multiple statements was rejected.
-  if (contains_volatile_construct(trimmed))
+  if (contains_volatile_tokens(trimmed, tokens))
     return false;
   if (kind_out)
     *kind_out = kind;
@@ -468,8 +486,6 @@ bool results_match(const dut_exec_result &first,
     detail = msg.str();
     return false;
   }
-  if (first.ok && first.rows < 0 && first.has_result_set)
-    return true;
   return true;
 }
 

@@ -243,6 +243,10 @@ void test_result_verify()
   assert(result_verify::contains_volatile_construct(
       "select pg_catalog.uuidv4()"));
   assert(result_verify::contains_volatile_construct(
+      "select sys.uuid_generate_v1mc()"));
+  assert(result_verify::contains_volatile_construct(
+      "select pg_catalog.uuidv7()"));
+  assert(result_verify::contains_volatile_construct(
       "select pg_catalog.txid_current_if_assigned()"));
   assert(result_verify::contains_volatile_construct(
       "select pg_catalog.pg_log_standby_snapshot()"));

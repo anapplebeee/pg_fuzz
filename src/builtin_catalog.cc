@@ -239,6 +239,7 @@ void write_inventory_json(std::ostream &out, const catalog &cat,
         << ", \"restype\": " << json_escape(t.restype)
         << ", \"risk\": " << json_escape(risk_name(t.risk_class))
         << ", \"targetable\": " << (t.targetable ? "true" : "false")
+        << ", \"deterministic\": " << (t.deterministic ? "true" : "false")
         << ", \"filter_reason\": " << json_escape(t.filter_reason)
         << ", \"overload_index\": " << t.overload_index
         << ", \"family\": " << json_escape(t.family)

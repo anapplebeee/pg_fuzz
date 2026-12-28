@@ -20,7 +20,9 @@ queries that the server accepted without a syntax error (`ok`,
 """
 
 import argparse
+import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -622,7 +624,7 @@ CONSTRUCT_PROBES = [
     ("plsql_block", r"\b(?:declare|begin)\b|\bdo\s+'str'", False),
     ("exception_handler", r"\bexception\s+when\b", False),
     ("cursor_operation", r"\b(?:declare\s+[a-z_][a-z0-9_$]*\s+cursor|cursor\s+[a-z_][a-z0-9_$]*|open\s+[a-z_][a-z0-9_$]*|fetch\s+[a-z_][a-z0-9_$]*|close\s+[a-z_][a-z0-9_$]*)\b", False),
-    ("dynamic_sql", r"\bexecute\s+immediate\b", False),
+    ("dynamic_sql", r"\bexecute\s+(?:immediate\b|'|[a-z_])", False),
     ("transaction_control", r"\b(?:commit|rollback|savepoint)\b|\bbegin\s*;", False),
     ("ddl_statement", r"\bcreate\s+(?:or\s+replace\s+)?(?:table|view|index|sequence|type|function|procedure|package|trigger|domain|schema|role|user)\b", False),
     ("dml_statement", r"\b(?:insert\s+into|update\s+[a-z_]|delete\s+from|merge\s+into)\b", False),
@@ -649,14 +651,54 @@ def compiled_construct_probes(dialect):
     return out
 
 
-def detect_constructs(tokens, probes):
+DOLLAR_BODY_CONSTRUCTS = ("dynamic_sql", "exception_handler")
+
+
+def detect_constructs(sql, tokens, probes):
     text = normalized_sql(tokens)
-    return {key for key, rx in probes.items() if rx.search(text)}
+    found = {key for key, rx in probes.items() if rx.search(text)}
+    # PostgreSQL DO bodies are dollar-quoted and the tokenizer folds the whole
+    # body to 'str'; inspect the raw body for constructs that live inside it.
+    if "$" in sql:
+        raw = sql.lower()
+        for key in DOLLAR_BODY_CONSTRUCTS:
+            rx = probes.get(key)
+            if rx is not None and rx.search(raw):
+                found.add(key)
+    return found
 
 
 # ---------------------------------------------------------------------------
 # Evidence and catalog loading
 # ---------------------------------------------------------------------------
+
+def _detect_git_commit():
+    try:
+        root = Path(__file__).resolve().parent.parent
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True).strip()
+        return out or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _load_run_summary(query_files, explicit_path=None):
+    candidates = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    else:
+        for qf in query_files:
+            candidates.append(qf.parent / "summary.json")
+            candidates.append(qf.parent.parent / "summary.json")
+    for path in candidates:
+        if path.is_file():
+            try:
+                return str(path), json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+    return None, None
+
 
 def resolve_query_files(raw_paths):
     files = []
@@ -909,6 +951,26 @@ def compute_report(dialect, generator, records, manifest, snapshot):
     live_families = {name: f for name, f in gen_families.items()
                      if not f.get("syntax_only")}
     syntax_only_families = sorted(set(gen_families) - set(live_families))
+    schedule_key = "default_scheduled_" + generator
+    has_schedule_meta = any(schedule_key in f for f in live_families.values())
+    if has_schedule_meta:
+        scheduled_families = {
+            name: f for name, f in live_families.items()
+            if f.get(schedule_key, True)}
+    else:
+        scheduled_families = dict(live_families)
+    excluded_scheduled_families = {}
+    for name in sorted(set(live_families) - set(scheduled_families)):
+        f = live_families[name]
+        if not has_schedule_meta:
+            reason = "syntax_only"
+        elif f.get("ivory_supported") is False:
+            reason = "matrix_unsupported"
+        elif f.get("ivory_legacy_self_check"):
+            reason = "legacy_self_check"
+        else:
+            reason = "manifest_disabled"
+        excluded_scheduled_families[name] = reason
     prod_flag = "postgresql16" if dialect == "pg" else "ivorysql6_oracle"
     rules_total = set()
     rules_live = set()
@@ -948,7 +1010,7 @@ def compute_report(dialect, generator, records, manifest, snapshot):
             funcs, pkgs, members = detect_calls(toks, fn_names, package_members,
                                                 package_members)
             types = detect_types(toks, type_aliases)
-            constructs = detect_constructs(toks, probes)
+            constructs = detect_constructs(sql, toks, probes)
             analyze_cache[sql] = (funcs, pkgs, members, types, constructs)
         return analyze_cache[sql]
 
@@ -996,6 +1058,8 @@ def compute_report(dialect, generator, records, manifest, snapshot):
     a_in_gen = accepted_families & set(gen_families)
     v_live = v_in_gen & set(live_families)
     a_live = a_in_gen & set(live_families)
+    v_scheduled = v_in_gen & set(scheduled_families)
+    a_scheduled = a_in_gen & set(scheduled_families)
     v_rules = {gen_families[name]["grammar_rule"] for name in v_in_gen}
     a_rules = {gen_families[name]["grammar_rule"] for name in a_in_gen}
 
@@ -1021,6 +1085,7 @@ def compute_report(dialect, generator, records, manifest, snapshot):
         "accepted_missing": sorted(rules_total - a_rules),
     }
     fam_cov = _coverage(set(live_families), v_live, a_live)
+    sched_cov = _coverage(set(scheduled_families), v_scheduled, a_scheduled)
     fam_detail = {
         "registered": len(gen_families),
         "live_denominator": len(live_families),
@@ -1030,25 +1095,42 @@ def compute_report(dialect, generator, records, manifest, snapshot):
         "accepted_rate": fam_cov["accepted_rate"],
         "missing": sorted(set(live_families) - v_live),
         "accepted_missing": sorted(set(live_families) - a_live),
+        "default_scheduled_denominator": len(scheduled_families),
+        "default_scheduled_covered": sched_cov["covered"],
+        "default_scheduled_rate": sched_cov["rate"],
+        "default_scheduled_accepted_covered": sched_cov["accepted_covered"],
+        "default_scheduled_accepted_rate": sched_cov["accepted_rate"],
+        "default_scheduled_missing": sorted(
+            set(scheduled_families) - v_scheduled),
+        "default_scheduled_accepted_missing": sorted(
+            set(scheduled_families) - a_scheduled),
+        "default_scheduled_basis": (
+            "manifest " + schedule_key if has_schedule_meta
+            else "live_emittable fallback (manifest lacks schedule metadata)"),
+        "excluded_from_default_schedule": excluded_scheduled_families,
         "syntax_only_families": syntax_only_families,
         "unattributed_verified_records": unattributed_verified,
         "out_of_scope_families_verified": sorted(verified_families - set(gen_families)),
     }
 
-    features = sorted({f.get("feature") for f in live_families.values()
+    feature_base = scheduled_families if has_schedule_meta else live_families
+    features = sorted({f.get("feature") for f in feature_base.values()
                        if f.get("feature")})
     by_feature = {}
-    v_features = {family_by_name[n].get("feature") for n in v_live}
-    a_features = {family_by_name[n].get("feature") for n in a_live}
+    v_features = {family_by_name[n].get("feature") for n in
+                  (v_scheduled if has_schedule_meta else v_live)}
+    a_features = {family_by_name[n].get("feature") for n in
+                  (a_scheduled if has_schedule_meta else a_live)}
     for feat in features:
-        fam_names = sorted(n for n, f in live_families.items()
+        fam_names = sorted(n for n, f in feature_base.items()
                            if f.get("feature") == feat)
-        covered_names = sorted(n for n in fam_names if n in v_live)
+        covered_names = sorted(n for n in fam_names if n in v_scheduled)
         by_feature[feat] = {
             "families_total": len(fam_names),
             "families_covered": len(covered_names),
             "covered": len(covered_names) > 0,
-            "families_missing": [n for n in fam_names if n not in v_live],
+            "families_missing": [n for n in fam_names
+                                 if n not in v_scheduled],
         }
     feature_cov = _coverage(features, v_features, a_features)
 
@@ -1149,6 +1231,12 @@ def compute_report(dialect, generator, records, manifest, snapshot):
                 "covered": fam_detail["covered"],
                 "denominator": fam_detail["live_denominator"],
                 "rate": fam_detail["rate"],
+                "default_scheduled_covered":
+                    fam_detail["default_scheduled_covered"],
+                "default_scheduled_denominator":
+                    fam_detail["default_scheduled_denominator"],
+                "default_scheduled_rate":
+                    fam_detail["default_scheduled_rate"],
             },
             "syntax_constructs": {
                 "covered": construct_detail["covered"],
@@ -1628,7 +1716,9 @@ def format_summary(report):
     lines.append(
         f"Grammar: productions {gp['live_covered']}/{gp['live_denominator']} "
         f"live ({gp['covered']}/{gp['denominator']} total), "
-        f"families {gf['covered']}/{gf['denominator']}, "
+        f"families {gf['covered']}/{gf['denominator']} live "
+        f"({gf.get('default_scheduled_covered')}/"
+        f"{gf.get('default_scheduled_denominator')} default-scheduled), "
         f"constructs {gc['covered']}/{gc['denominator']}")
     for key, label in (("functions", "Functions"), ("features", "Features"),
                        ("types", "Types")):
@@ -1696,6 +1786,10 @@ def main(argv=None):
                     help="builtin_inventory.json emitted by sqlsmith; "
                          "auto-detected beside queries.jsonl when omitted")
     ap.add_argument("--report", help="write full JSON report to this path")
+    ap.add_argument("--commit", help="git commit recorded in report metadata "
+                                     "(defaults to git HEAD or env)")
+    ap.add_argument("--run-summary", help="sqlsmith summary.json for run "
+                                          "metadata (auto-detected beside queries)")
     ap.add_argument("--quiet", action="store_true", help="suppress summary stdout")
     args = ap.parse_args(argv)
 
@@ -1734,12 +1828,37 @@ def main(argv=None):
         catalog_source = "live_psql (" + redact_conninfo(args.target) + ")"
 
     report = compute_report(args.dialect, generator, records, manifest, snapshot)
+    summary_path, run_summary = _load_run_summary(query_files, args.run_summary)
+    commit = (args.commit or os.environ.get("PGFUZZ_COMMIT")
+              or _detect_git_commit())
+    run_meta = None
+    if run_summary is not None:
+        run_meta = {
+            "path": summary_path,
+            "format": run_summary.get("format"),
+            "version": run_summary.get("version"),
+            "started_at": run_summary.get("started_at"),
+            "finished_at": run_summary.get("finished_at"),
+            "duration_ms": run_summary.get("duration_ms"),
+            "seed": run_summary.get("seed"),
+            "dialect": run_summary.get("dialect"),
+            "options": run_summary.get("options"),
+            "parser": run_summary.get("parser"),
+            "result_verification": run_summary.get("result_verification"),
+        }
     report["inputs"] = {
+        "git_commit": commit,
+        "report_generated_at": datetime.datetime.now(
+            datetime.timezone.utc).isoformat(),
+        "dialect": args.dialect,
+        "generator": generator,
         "query_files": [str(p) for p in query_files],
         "manifest": manifest_source,
         "manifest_format": manifest.get("format"),
         "manifest_runtime_measured": manifest.get("coverage_semantics", {}).get(
             "runtime_measured", None),
+        "manifest_generator_summary": manifest.get("generators", {}).get(
+            generator, {}),
         "catalog": catalog_source,
         "catalog_server_version": snapshot.get("server_version"),
         "catalog_compatible_mode": snapshot.get("compatible_mode"),
@@ -1749,6 +1868,7 @@ def main(argv=None):
             "packages": len(snapshot.get("packages", [])),
         },
         "inventory": inventory_source,
+        "run": run_meta,
     }
     if inventory is not None:
         attach_inventory(report, inventory, records)

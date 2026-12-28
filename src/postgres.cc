@@ -651,7 +651,10 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "and proname !~ '^pg_(stat_reset|advisory_|replication_origin_|replication_slot_)' "
 	     "and proname !~ '^pg_create_(physical|logical)_replication_slot$' "
 	     "and proname not in ('pg_get_acl', 'pg_read_file', 'pg_read_binary_file', "
-	     "'pg_stat_file') "
+	     "'pg_stat_file', 'pg_describe_object', 'pg_identify_object', "
+	     "'pg_identify_object_as_address', 'xpath', 'xpath_exists', "
+	     "'xmlexists', 'bpchar', 'pg_xact_commit_timestamp', "
+	     "'pg_xact_commit_timestamp_origin', 'pg_collation_actual_version') "
 	     "and not (proname = 'random' and pg_get_function_identity_arguments(oid) <> '') "
 	     "and proname !~ '^pg_ls_' "
 	     "and proname !~ 'wal_replay' "
@@ -659,7 +662,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "and proname !~ '^ri_fkey_' "
 	     "and proname !~ '^(get_byte|set_byte|get_bit|set_bit)$' "
 		     "and proname !~ '^has_.*_privilege$' "
-		     "and proname !~ '^(extract|date_part|date_trunc|timezone)$' "
+		     "and proname !~ 'equalimage' "
+	     "and proname !~ '^(extract|date_part|date_trunc|timezone)$' "
 		     "and proname !~ '^pg_tablespace_(size|location)$' "
 		     "and proname !~ '^(lo_.*|loread|lowrite)$' "
 		     "and proname !~ '^(int2|int4|int8)$' "
@@ -1025,6 +1029,34 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
            t == "opaque" || t == "record" || t == "event_trigger" ||
            t == "void" || t == "unknown";
   };
+  auto pg_unsafe_target = [](const std::string &n) {
+    static const std::set<std::string> exact = {
+      "set_config", "nextval", "currval", "setval", "lastval",
+      "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf",
+      "pg_rotate_logfile", "pg_sleep", "pg_sleep_for", "pg_sleep_until",
+      "pg_switch_wal", "pg_switch_xlog", "pg_start_backup",
+      "pg_stop_backup", "pg_backup_start", "pg_backup_stop",
+      "pg_export_snapshot", "pg_import_snapshot", "pg_notify",
+      "pg_replication_origin_advance", "pg_replication_origin_create",
+      "pg_replication_origin_drop", "pg_replication_origin_session_setup",
+      "pg_replication_origin_session_reset",
+      "pg_create_physical_replication_slot",
+      "pg_drop_replication_slot", "pg_log_backend_memory_contexts",
+      "brin_summarize_new_values", "brin_summarize_range",
+      "gin_clean_pending_list", "pg_import_system_collations",
+      "pg_promote", "pg_create_restore_point", "pg_stat_force_next_flush"
+    };
+    if (exact.count(n))
+      return true;
+    if (n.rfind("lo_", 0) == 0 || n.rfind("dblink", 0) == 0 ||
+        n.rfind("pg_advisory", 0) == 0 ||
+        n.find("stat_reset") != std::string::npos ||
+        n.find("replication_slot") != std::string::npos ||
+        n.find("stat_clear_snapshot") != std::string::npos)
+      return true;
+    return false;
+  };
+  bool pg_generator_mode = !(generator && generator->oracle_mode());
 
   auto col_text = [](const pqxx::field &f) -> std::string {
     return f.is_null() ? std::string() : f.as<std::string>();
@@ -1067,8 +1099,11 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
       t.target_kind = builtin_catalog::kind::scalar;
     t.schema = schema;
     t.name = name;
-    t.family = "oracle_builtin_function";
-    t.risk_class = builtin_catalog::risk::pure;
+    t.family = pg_generator_mode ? "pg_builtin_function"
+                                 : "oracle_builtin_function";
+    t.risk_class = (pg_generator_mode && !t.deterministic)
+                       ? builtin_catalog::risk::session_state
+                       : builtin_catalog::risk::pure;
     t.restype = restype;
     for (const auto &a : args) {
       builtin_catalog::param p;
@@ -1096,6 +1131,16 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
       t.targetable = false;
       t.filter_reason = "aggregate_kind:" + aggkind;
     }
+    if (t.targetable && pg_generator_mode &&
+        schema != "pg_catalog") {
+      t.targetable = false;
+      t.filter_reason = "non_pg_schema";
+    }
+    if (t.targetable && pg_generator_mode && pg_unsafe_target(name)) {
+      t.targetable = false;
+      t.filter_reason = "unsafe_side_effect";
+      t.risk_class = builtin_catalog::risk::resource;
+    }
     if (t.targetable && name == "xmlvalidate") {
       // PostgreSQL ships this stub as "xmlvalidate is not implemented".
       t.targetable = false;
@@ -1112,6 +1157,20 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
       // Requires track_commit_timestamp=on at server start.
       t.targetable = false;
       t.filter_reason = "requires_config:track_commit_timestamp";
+    }
+    if (t.targetable && pg_generator_mode) {
+      static const std::set<std::string> context_only = {
+        "currtid2", "pg_nextoid", "pg_sequence_last_value",
+        "pg_read_file", "pg_read_file_old", "int4_avg_combine"
+      };
+      if (context_only.count(name) ||
+          (name == "interval" && args.size() == 2)) {
+        // Needs a concrete relation/index/sequence/file argument or an
+        // aggregate combine context, or a valid interval typmod that is not
+        // expressible as a plain int4 literal.
+        t.targetable = false;
+        t.filter_reason = "requires_context";
+      }
     }
     if (t.targetable) {
       auto it = loaded_kinds.find(routine_key(schema, name, args));

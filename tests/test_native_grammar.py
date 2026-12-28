@@ -103,7 +103,10 @@ def main(argv):
         "create_assertion", "create_subscription", "create_tablespace",
         "create_transform", "createdb", "drop_subscription", "drop_tablespace",
         "drop_transform", "dropdb", "import_foreign_schema", "sec_label",
-        "repack", "wait",
+        "repack", "wait", "pg_builtin_function", "select_typed_literal",
+        "select_array_constructor", "do_plpgsql_lifecycle",
+        "create_dependency_lifecycle", "oracle_lob_raw_type_lifecycle",
+        "oracle_plsql_reverse_loop",
     ) + OFFICIAL_FAMILIES:
         assert required in names, required
     assert all(f["weight"] > 0 for f in families)
@@ -133,8 +136,18 @@ def main(argv):
     assert pg["live_emittable_statement_productions"] == 120
     assert iv["supported_statement_productions"] == 129
     assert iv["live_emittable_statement_productions"] == 125
-    for generator_data in (pg, iv):
-        assert generator_data["runtime_coverage"] == "NOT_MEASURED"
+    assert pg["registered_families"] == 144
+    assert pg["live_emittable_families"] == 140
+    assert pg["default_scheduled_families"] == 140
+    assert iv["registered_families"] == 202
+    assert iv["live_emittable_families"] == 198
+    assert iv["default_scheduled_families"] == 172
+    assert iv["matrix_unsupported_families"] == 21
+    assert iv["legacy_self_check_disabled_families"] == 5
+    assert ora["registered_families"] == 74
+    assert ora["live_emittable_families"] == 74
+    assert pg["runtime_coverage"] == "NOT_MEASURED"
+    assert iv["runtime_coverage"] == "NOT_MEASURED"
     assert ora["statement_production_coverage"] == \
         "NOT_MEASURED_NO_IN_TREE_ORACLE_GRAMMAR"
     assert ora["official_syntax_additions"] == len(OFFICIAL_FAMILIES)
@@ -152,7 +165,8 @@ def main(argv):
     assert ora["live_emittable_families"] == len(gen_names["oracle"] - syntax_only)
     # PostgreSQL-only families (partitioned tables/RLS lifecycle scenarios)
     # are intentionally absent from the Oracle-compatible registry.
-    pg_only = {"partitioned_table_lifecycle", "rls_policy_lifecycle"}
+    pg_only = {"partitioned_table_lifecycle", "rls_policy_lifecycle",
+               "pg_builtin_function", "do_plpgsql_lifecycle"}
     assert gen_names["pg"] - gen_names["ivorysql_oracle"] <= pg_only
     assert gen_names["pg"] - pg_only <= gen_names["ivorysql_oracle"]
     # The two Ivory-only families are exactly the ora_gram.y REPACK/WAIT extras.

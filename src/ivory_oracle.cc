@@ -72,7 +72,9 @@ std::string ivory_oracle_generator::routine_filter_sql() const
          "'to_number', 'numtoyminterval', 'numtodsinterval', "
          "'to_yminterval', 'to_dsinterval', 'next_day', 'new_time', 'trunc', "
          "'dbms_lock_request', 'ora_dbms_scheduler_evaluate_calendar_string', "
-         "'number_int2', 'yminterval') "
+         "'number_int2', 'yminterval', 'decompose', 'oravarcharchar', "
+         "'oravarcharbyte', 'oracharchar', 'oracharbyte', "
+         "'orachar_to_long_with_typmod', 'orabytea_to_raw_with_typmod') "
          "or proname ~ 'reg(class|proc|procedure|oper|operator|namespace|type|role|database|config|dictionary)$' "
          "or proname ~ '^(ora_utl_|utl_)')) ";
 }

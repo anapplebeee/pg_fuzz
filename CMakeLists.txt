@@ -26,6 +26,8 @@ target_sources(sqlsmith PRIVATE
         src/target_rotation.cc src/target_rotation.hh
         src/package_meta.cc src/package_meta.hh
         src/builtin_catalog.cc src/builtin_catalog.hh
+        src/pg_builtin.cc src/pg_builtin.hh
+        src/scenario_prods.cc src/scenario_prods.hh
         src/type_value.cc src/type_value.hh
         src/skip_filter.cc src/skip_filter.hh
         src/live_pretest.cc src/live_pretest.hh

@@ -53,6 +53,10 @@ struct prod {
   /// Result check category: binary_exact, domain, state, transaction, resource,
   /// differential, none, ...
   virtual std::string check_kind() const { return ""; }
+  /// True when the statement must run outside an explicit transaction block
+  /// (for example CALL dbms_transaction.commit).  The runner combines this
+  /// with the family-level autocommit policy.
+  virtual bool requires_autocommit() const { return false; }
   /// Report a "failed to generate" error.
   virtual void fail(const char *reason);
   /// Increase the retry count and throw an exception when retry_limit

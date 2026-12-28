@@ -386,7 +386,7 @@ int main(int argc, char *argv[])
       "    --legacy-self-check  re-enable fixed-expectation self-check families (disabled by default)" << endl <<
       "    --target-rotate=0|1  rotate builtin catalog targets by least-use (default 1)" << endl <<
       "    --skip-file=PATH     load skip rules (function/package_function/proc/feature, one per line)" << endl <<
-      "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (Oracle-compatible modes)" << endl <<
+      "    --builtin-sweep      run every targetable built-in function/package member once before random fuzzing (PostgreSQL and Oracle-compatible modes)" << endl <<
       "    --builtin-inventory=PATH write the live built-in catalog inventory JSON to PATH" << endl <<
       "    --max-sql-bytes=N    reject generated SQL longer than N bytes (default 32768; 0 disables budget)" << endl <<
       "    --max-relations=N    bound relations per generated statement (default 8)" << endl <<
@@ -811,9 +811,8 @@ int main(int argc, char *argv[])
           options["builtin-sweep"] != "0" &&
           options["builtin-sweep"] != "false" &&
           options["builtin-sweep"] != "off";
-      if (builtin_sweep_enabled && !oracle_mode) {
-        cerr << "--builtin-sweep currently requires an Oracle-compatible "
-                "target/generator (ivorysql_oracle or oracle)" << endl;
+      if (builtin_sweep_enabled && schema->builtin.targets.empty()) {
+        cerr << "--builtin-sweep requested but the live built-in catalog is empty" << endl;
         return 2;
       }
 
@@ -1665,6 +1664,8 @@ int main(int argc, char *argv[])
                 make_builtin_target_production(&scope, *t, true);
             bool autocommit = t->risk_class ==
                 builtin_catalog::risk::pure;
+            if (gen->requires_autocommit())
+              autocommit = true;
             if (t->package == "dbms_transaction" &&
                 (t->name == "commit" || t->name == "rollback"))
               autocommit = true;

@@ -271,6 +271,52 @@ class ReportComputationTests(unittest.TestCase):
         self.assertIn("CreateAssertionStmt", prod["missing"])
         self.assertNotIn("CreateAssertionStmt", prod["live_missing"])
 
+    def test_pg_dollar_body_constructs_are_detected(self):
+        sql = ("do $sqlsmith$ declare v integer; begin "
+               "execute 'select 1' into v; begin perform 1/0; "
+               "exception when division_by_zero then null; end; "
+               "end $sqlsmith$;")
+        tokens = cov.tokenize(sql)
+        probes = cov.compiled_construct_probes("pg")
+        found = cov.detect_constructs(sql, tokens, probes)
+        self.assertIn("plsql_block", found)
+        self.assertIn("dynamic_sql", found)
+        self.assertIn("exception_handler", found)
+
+    def test_default_scheduled_family_denominator(self):
+        manifest = manifest_fixture()
+        # Mark one PG family as scheduled, add an Ivory-only scheduled family
+        # and an Ivory matrix-unsupported family in the same manifest.
+        for f in manifest["families"]:
+            f["default_scheduled_pg"] = (f["name"] == "select_query")
+            if "ivorysql_oracle" in f["generators"]:
+                f["ivory_supported"] = f["name"] != "oracle_package_call"
+                f["ivory_legacy_self_check"] = False
+                f["default_scheduled_ivorysql_oracle"] = (
+                    f["name"] == "select_query")
+        manifest["generators"]["pg"]["default_scheduled_families"] = 1
+        manifest["generators"]["ivorysql_oracle"][
+            "default_scheduled_families"] = 1
+        records = [record("select_query", "select 1")]
+        report = cov.compute_report(
+            "pg", "pg", records, manifest, pg_snapshot_fixture())
+        fam = report["dimensions"]["grammar"]["statement_families"]
+        self.assertEqual(fam["default_scheduled_denominator"], 1)
+        self.assertEqual(fam["default_scheduled_covered"], 1)
+        self.assertEqual(fam["excluded_from_default_schedule"],
+                         {"insert_values": "manifest_disabled"})
+        summary = report["summary"]["grammar"]["statement_families"]
+        self.assertEqual(summary["default_scheduled_covered"], 1)
+        self.assertEqual(summary["default_scheduled_denominator"], 1)
+        # Ivory matrix-unsupported family is excluded for another reason.
+        iv_report = cov.compute_report(
+            "ivorysql_oracle", "ivorysql_oracle",
+            [record("select_query", "select 1")], manifest,
+            oracle_snapshot_fixture())
+        iv_fam = iv_report["dimensions"]["grammar"]["statement_families"]
+        self.assertEqual(iv_fam["excluded_from_default_schedule"].get(
+            "oracle_package_call"), "matrix_unsupported")
+
     def test_oracle_packages_types_and_constructs(self):
         records = [
             record("oracle_package_call",

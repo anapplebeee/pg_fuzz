@@ -24,8 +24,10 @@
 
 #include "expr.hh"
 #include "grammar_tree.hh"
+#include "pg_builtin.hh"
 #include "prod.hh"
 #include "random.hh"
+#include "scenario_prods.hh"
 #include "schema.hh"
 #include "target_rotation.hh"
 
@@ -136,6 +138,13 @@ bool oracle_live_catalog_active(scope *s = nullptr)
   if (kind == generator_kind::oracle && skip_ivory_unsupported_enabled())
     return true;
   return false;
+}
+
+bool oracle_generator_is_ivory(scope *s = nullptr)
+{
+  scope *act = s ? s : oracle_active_scope;
+  return act && act->schema && act->schema->generator &&
+         act->schema->generator->kind() == generator_kind::ivorysql_oracle;
 }
 
 bool oracle_pkg_member_available(scope *s, const string &pkg,
@@ -4043,9 +4052,9 @@ struct oracle_plsql_control_stmt : prod {
     long long k = oracle_chance(1, 4)
                       ? oracle_int64_range(-10LL, 10LL)
                       : oracle_int64_range(-1000000000LL, 1000000000LL);
-    int n = oracle_int(1, 20);
     int expected = k == 0 ? 0 : (k == 1 ? 1 : (k == 2 ? 2 : 9));
     long long kk = oracle_int64_range(-1000000000LL, 1000000000LL);
+    long long delta = oracle_int(1, 20);
     long long v = oracle_chance(1, 4)
                       ? oracle_int64_range(-10LL, 10LL)
                       : oracle_int64_range(-1000000000LL, 1000000000LL);
@@ -4060,16 +4069,10 @@ struct oracle_plsql_control_stmt : prod {
         gt::text(" then raise e; end if; end;"),
       }),
       gt::seq({
-        gt::text("declare cnt integer := 0; e exception; begin"),
-        gt::text(" for i in reverse 1.."), gt::text(std::to_string(n)),
-        gt::text(" loop cnt := cnt + 1; end loop; if cnt <> "),
-        gt::text(std::to_string(n)), gt::text(" then raise e; end if; end;"),
-      }),
-      gt::seq({
         gt::text("declare v integer := "), gt::text(std::to_string(kk)),
         gt::text("; e exception; begin begin v := v + "),
-        gt::text(std::to_string(n)), gt::text("; end; if v <> "),
-        gt::text(std::to_string(kk + n)),
+        gt::text(std::to_string(delta)), gt::text("; end; if v <> "),
+        gt::text(std::to_string(kk + delta)),
         gt::text(" then raise e; end if; end;"),
       }),
       gt::seq({
@@ -4087,6 +4090,30 @@ struct oracle_plsql_control_stmt : prod {
       gt::seq({
         gt::text("declare side number := "), gt::text(gt::int_literal(-9, 9)),
         gt::text("; begin null; end; "), block_choice, gt::text(" "),
+        oracle_select_one_tree(),
+      }),
+    }));
+  }
+  bool result_checked() const override { return true; }
+  virtual void out(ostream &out) { out << text; }
+};
+
+struct oracle_plsql_reverse_loop_stmt : prod {
+  string text;
+  oracle_plsql_reverse_loop_stmt(prod *p, struct scope *s) : prod(p) {
+    scope = s;
+    int n = oracle_int(1, 20);
+    gt::node_ptr block = gt::seq({
+      gt::text("declare cnt integer := 0; e exception; begin"),
+      gt::text(" for i in reverse 1.."), gt::text(std::to_string(n)),
+      gt::text(" loop cnt := cnt + 1; end loop; if cnt <> "),
+      gt::text(std::to_string(n)), gt::text(" then raise e; end if; end;"),
+    });
+    text = gt::render(gt::choice({
+      gt::seq({ block, gt::text(" "), oracle_select_one_tree() }),
+      gt::seq({
+        gt::text("declare side number := "), gt::text(gt::int_literal(-9, 9)),
+        gt::text("; begin null; end; "), block, gt::text(" "),
         oracle_select_one_tree(),
       }),
     }));
@@ -6755,7 +6782,7 @@ oracle_row_scalar oracle_random_row_scalar(int depth,
     return e;
   }
   if (op == 3) {
-    e.sql = "abs(" + a.sql + ")";
+    e.sql = "greatest(" + a.sql + ", -(" + a.sql + "))";
     for (auto &r : rows)
       if (a.eval(r) == std::numeric_limits<long long>::min())
         return oracle_row_scalar_leaf();
@@ -6770,7 +6797,7 @@ oracle_row_scalar oracle_random_row_scalar(int depth,
     long long divisor = oracle_int64_range(-1000000, 1000000);
     if (divisor == 0)
       divisor = oracle_int(2, 97) * (oracle_chance(1, 2) ? 1 : -1);
-    e.sql = "mod(" + a.sql + ", " + to_string(divisor) + ")";
+    e.sql = "mod(cast(" + a.sql + " as number), " + to_string(divisor) + ")";
     for (auto &r : rows)
       if (a.eval(r) == std::numeric_limits<long long>::min() &&
           divisor == -1)
@@ -9239,7 +9266,8 @@ string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
   check_kind = "state";
   if (t.name == "enable") {
     ostringstream body;
-    body << "dbms_output.enable(" << bufsize << "); "
+    body << "dbms_output.disable(); "
+         << "dbms_output.enable(" << bufsize << "); "
          << "dbms_output.put_line(" << qtok << "); "
          << "dbms_output.get_line(line, st); "
          << "if line is null or line <> " << qtok << " then raise exc; end if; "
@@ -9248,13 +9276,15 @@ string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
   }
   if (t.name == "disable") {
     ostringstream body;
-    body << "dbms_output.enable(" << bufsize << "); "
+    body << "dbms_output.disable(); "
+         << "dbms_output.enable(" << bufsize << "); "
          << "dbms_output.disable();";
     return oracle_bc_block("", body.str());
   }
   if (t.name == "put_line") {
     ostringstream body;
-    body << "dbms_output.enable(" << bufsize << "); "
+    body << "dbms_output.disable(); "
+         << "dbms_output.enable(" << bufsize << "); "
          << "dbms_output.put_line(" << qtok << "); "
          << "dbms_output.get_line(line, st); "
          << "if line is null or line <> " << qtok
@@ -9263,7 +9293,8 @@ string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
   }
   if (t.name == "put") {
     ostringstream body;
-    body << "dbms_output.enable(" << bufsize << "); "
+    body << "dbms_output.disable(); "
+         << "dbms_output.enable(" << bufsize << "); "
          << "dbms_output.put(" << qtok << "); "
          << "dbms_output.new_line; "
          << "dbms_output.get_line(line, st); "
@@ -9273,7 +9304,8 @@ string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
   }
   if (t.name == "new_line") {
     ostringstream body;
-    body << "dbms_output.enable(" << bufsize << "); "
+    body << "dbms_output.disable(); "
+         << "dbms_output.enable(" << bufsize << "); "
          << "dbms_output.put(" << qtok << "); "
          << "dbms_output.new_line; "
          << "dbms_output.get_line(line, st); "
@@ -9290,7 +9322,8 @@ string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
       }
     }
     ostringstream body;
-    body << "dbms_output.enable(" << bufsize << "); "
+    body << "dbms_output.disable(); "
+         << "dbms_output.enable(" << bufsize << "); "
          << "dbms_output.put_line(" << qtok << "); "
          << "dbms_output.get_line(line, st); "
          << "if line is null or line <> " << qtok
@@ -9307,7 +9340,8 @@ string oracle_bc_build_dbms_output(const builtin_catalog::target &t,
   }
   string tok2 = oracle_bc_word(1, 20);
   ostringstream body;
-  body << "dbms_output.enable(" << bufsize << "); "
+  body << "dbms_output.disable(); "
+       << "dbms_output.enable(" << bufsize << "); "
        << "dbms_output.put_line(" << qtok << "); "
        << "dbms_output.put_line(" << oracle_sql_string(tok2) << "); "
        << "dbms_output.get_lines(lines, n); "
@@ -9463,6 +9497,13 @@ string oracle_bc_build_dbms_transaction(const builtin_catalog::target &t,
                                         string &check_kind)
 {
   check_kind = "transaction";
+  if (t.name == "commit" || t.name == "rollback") {
+    // COMMIT/ROLLBACK must be the entire statement so the runner executes it
+    // in autocommit mode; wrapping it in a block or sending a second statement
+    // fails on a closed transaction.
+    check_kind = "transaction";
+    return "call " + oracle_bc_pkg_call(t, {}) + ";";
+  }
   const string boundary = "/*sqlsmith-statement-boundary*/";
   if (t.name == "savepoint") {
     string sp = oracle_sql_string(oracle_bc_lower_word(4, 20));
@@ -9678,8 +9719,11 @@ string oracle_bc_build_dbms_scheduler(const builtin_catalog::target &t,
     return oracle_bc_block("cnt integer;", b.str());
   }
   if (t.name == "run_job" || t.name == "stop_job") {
-    bool use_current = oracle_bc_typical_inputs ? true
-                                                : oracle_chance(1, 2);
+    bool use_current = oracle_generator_is_ivory()
+                           ? true
+                           : (oracle_bc_typical_inputs
+                                  ? true
+                                  : oracle_chance(1, 2));
     bool force = oracle_chance(1, 2);
     ostringstream b;
     b << create_simple_job();
@@ -10071,7 +10115,7 @@ oracle_builtin_plan oracle_bc_make_plan(scope *s,
     plan.checked = true;
   } else if (pkg == "dbms_transaction") {
     plan.text = oracle_bc_build_dbms_transaction(t, plan.check_kind);
-    plan.checked = true;
+    plan.checked = !(t.name == "commit" || t.name == "rollback");
   } else if (pkg == "dbms_scheduler") {
     plan.text = oracle_bc_build_dbms_scheduler(t, plan.check_kind);
     plan.checked = true;
@@ -10118,6 +10162,7 @@ struct oracle_builtin_target_prod : prod {
   vector<string> target_ids;
   string kind;
   bool checked = true;
+  bool force_autocommit = false;
 
   oracle_builtin_target_prod(prod *p, struct scope *s,
                              const builtin_catalog::target &t,
@@ -10131,10 +10176,13 @@ struct oracle_builtin_target_prod : prod {
     text = plan.text;
     kind = plan.check_kind;
     checked = plan.checked;
+    force_autocommit = (t.package == "dbms_transaction" &&
+                        (t.name == "commit" || t.name == "rollback"));
     if (text.empty())
       text = "select 1 from dual";
   }
   bool result_checked() const override { return checked; }
+  bool requires_autocommit() const override { return force_autocommit; }
   vector<string> coverage_target_ids() const override { return target_ids; }
   string check_kind() const override { return kind; }
   virtual void out(ostream &out) { out << text; }
@@ -10250,6 +10298,8 @@ bool oracle_available_autonomous_tx(scope *s)
 shared_ptr<prod> make_builtin_target_production(
     struct scope *s, const builtin_catalog::target &target, bool typical_inputs)
 {
+  if (target.family == "pg_builtin_function")
+    return pg_builtin::make_target_production(s, target, typical_inputs);
   oracle_set_active_scope(s);
   return make_shared<oracle_builtin_target_prod>((prod *)0, s, target,
                                                 typical_inputs);
@@ -10415,10 +10465,16 @@ vector<statement_family> oracle_statement_families()
         return make_shared<oracle_exception_block_stmt>((prod *)0, s);
       } },
     { "oracle_plsql_control", "DoStmt",
-      "Oracle PL/SQL CASE/REVERSE/nested block/ELSIF control flow",
+      "Oracle PL/SQL CASE/nested block/ELSIF control flow",
       1, true, oracle_available_always,
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_plsql_control_stmt>((prod *)0, s);
+      } },
+    { "oracle_plsql_reverse_loop", "DoStmt",
+      "Oracle PL/SQL REVERSE FOR loop count assertion",
+      1, true, oracle_available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return make_shared<oracle_plsql_reverse_loop_stmt>((prod *)0, s);
       } },
     { "oracle_outer_join", "SelectStmt",
       "Oracle (+) outer join syntax over dual and system catalogs",
@@ -10583,6 +10639,13 @@ vector<statement_family> oracle_statement_families()
       [](struct scope *s) -> shared_ptr<prod> {
         return make_shared<oracle_datatype_declarations_stmt>((prod *)0, s);
       } },
+    { "oracle_lob_raw_type_lifecycle", "DoStmt",
+      "Oracle RAW/LONG RAW/BLOB/NCLOB/TIMESTAMP WITH LOCAL TIME ZONE "
+      "PL/SQL assignment and exception-path lifecycle",
+      2, true, oracle_available_always,
+      [](struct scope *s) -> shared_ptr<prod> {
+        return scenario_prods::make_oracle_lob_raw_type_lifecycle(s);
+      } },
     { "oracle_builtin_function", "SelectStmt",
       "Target-driven built-in catalog function/aggregate/window/SRF call with "
       "generated typed arguments and executable result assertion",
@@ -10595,7 +10658,7 @@ vector<statement_family> oracle_statement_families()
             s, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3));
         if (!t)
           throw runtime_error("no built-in function target available");
-        return make_builtin_target_production(s, *t);
+        return make_builtin_target_production(s, *t, true);
       } },
     { "oracle_builtin_pkg_func", "SelectStmt",
       "Target-driven built-in package function call (dbms_random/utl_*/"

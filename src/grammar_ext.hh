@@ -46,6 +46,17 @@ const std::string &last_statement_family();
 bool last_statement_autocommit();
 bool last_statement_safe_only();
 
+/// Availability predicate for families registered only in the grammar
+/// coverage catalogue (never emitted into live runs).
+bool available_syntax_only(struct scope *s);
+/// True while SQL generation is being validated by the standalone Bison/Flex
+/// parser layer.  A few openGauss grammar actions (notably CALL) perform
+/// catalog lookups during parsing, which the standalone parser runtime stubs
+/// out; those families stay live for normal runs but are skipped while the
+/// parser-only/parser-check mode is active.
+void set_parser_syntax_check_active(bool active);
+bool parser_syntax_check_active();
+
 std::shared_ptr<prod> native_statement_factory(struct scope *s);
 /// Build a production that calls one specific built-in catalog target
 /// (function, package member or standalone procedure) with its own result

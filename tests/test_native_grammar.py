@@ -119,10 +119,23 @@ def main(argv):
                for f in families)
     family_by_name = {f["name"]: f for f in families}
     syntax_only = {f["name"] for f in families if f["syntax_only"]}
+    og_syntax_only = {
+        "og_variable_multiset", "og_create_event", "og_alter_event",
+        "og_drop_event", "og_show_event", "og_get_diag", "og_delimiter",
+        "og_drop_assertion", "og_create_node", "og_alter_node",
+        "og_drop_node", "og_create_node_group", "og_alter_node_group",
+        "og_drop_node_group", "og_alter_coordinator", "og_barrier",
+        "og_clean_conn", "og_exec_direct", "og_shutdown",
+        "og_alter_global_config", "og_drop_global_config", "og_create_key",
+        "og_create_model", "og_drop_model",
+        "og_create_weak_password_dictionary",
+        "og_drop_weak_password_dictionary", "og_snapshot",
+        "og_timecapsule", "og_purge",
+    }
     assert syntax_only == {
         "create_assertion", "create_tablespace", "import_foreign_schema",
         "sec_label",
-    }, syntax_only
+    } | og_syntax_only, syntax_only
     assert data["live_emittable_families"] == len(families) - len(syntax_only)
 
     generators = data["generators"]
@@ -140,11 +153,11 @@ def main(argv):
     assert iv["statement_production_denominator"] == 129
     assert pg["supported_statement_productions"] == 124
     assert pg["live_emittable_statement_productions"] == 120
-    assert og["registered_families"] == 129
-    assert og["live_emittable_families"] == 126
-    assert og["default_scheduled_families"] == 126
-    assert og["supported_statement_productions"] == 111
-    assert og["live_emittable_statement_productions"] == 108
+    assert og["registered_families"] == 215
+    assert og["live_emittable_families"] == 183
+    assert og["default_scheduled_families"] == 183
+    assert og["supported_statement_productions"] == 197
+    assert og["live_emittable_statement_productions"] == 165
     assert iv["supported_statement_productions"] == 129
     assert iv["live_emittable_statement_productions"] == 125
     assert pg["registered_families"] == 144
@@ -194,6 +207,11 @@ def main(argv):
     # The two Ivory-only families are exactly the ora_gram.y REPACK/WAIT extras.
     assert gen_names["ivorysql_oracle"] - gen_names["pg"] - \
         gen_names["oracle"] == {"repack", "wait"}
+    og_only = {name for name in gen_names["opengauss"] if name.startswith("og_")}
+    assert len(og_only) == 86
+    assert og_only <= gen_names["opengauss"]
+    assert not (og_only & gen_names["pg"])
+    assert gen_names["opengauss"] - gen_names["pg"] == og_only
     for name in OFFICIAL_FAMILIES:
         f = family_by_name[name]
         assert f["generators"] == ["oracle"], (name, f["generators"])
@@ -267,7 +285,17 @@ def main(argv):
     assert len(og_live) == og["live_emittable_statement_productions"]
     assert len(iv_live) == iv["live_emittable_statement_productions"]
     assert len(pg_supported) == 124
-    assert len(og_supported) == 111
+    assert len(og_supported) == 197
+    assert len(og_live) == 165
+    for rule in (
+        "CreatePackageStmt", "CreatePackageBodyStmt", "RemovePackageStmt",
+        "CreateProcedureStmt", "AlterProcedureStmt", "CompileStmt",
+        "CallFuncStmt", "AnonyBlockStmt", "AlterUserSetStmt",
+        "DropGroupStmt", "CreateAuditPolicyStmt", "CreateMaskingPolicyStmt",
+        "CreateRlsPolicyStmt", "CreateSynonymStmt", "VerifyStmt",
+        "CreateContQueryStmt", "CreateStreamStmt", "ShrinkStmt",
+    ):
+        assert rule in og_supported, rule
     assert len(iv_supported) == 129
     assert "CreateStmt" in og_supported
     assert "CreateAssertStmt" in og_supported
@@ -453,7 +481,16 @@ def main(argv):
     assert "virtual generator_kind kind() const = 0;" in meta_h
     assert "struct pg_generator : meta_generator {" in dialect_h
     assert "struct opengauss_generator : pg_generator {" in opengauss_h
+    assert "render_column_name(const std::string &name) const override;" in opengauss_h
     assert "struct opengauss_generator" not in dialect_h
+    opengauss_src = (SRC / "opengauss_grammar.cc").read_text(encoding="utf-8")
+    assert "gt::" in opengauss_src
+    for og_tree in (
+        "og_create_package_tree", "og_call_tree", "og_verify_tree",
+        "og_create_audit_policy_tree", "og_create_masking_policy_tree",
+        "og_create_rls_policy_tree", "og_alter_user_set_tree",
+    ):
+        assert "gt::node_ptr " + og_tree in opengauss_src, og_tree
     assert "struct pg16_generator : pg_generator {" in dialect_h
     assert "struct pg17_generator : pg16_generator {" in dialect_h
     assert "struct pg18_generator : pg17_generator {" in dialect_h

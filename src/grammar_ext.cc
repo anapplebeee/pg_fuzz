@@ -37,6 +37,19 @@
 
 using namespace std;
 
+// Registered in the coverage table for grammar completeness, but not emitted
+// into live runs because the server lacks the required feature or fixture.
+bool available_syntax_only(struct scope *) { return false; }
+
+static bool parser_syntax_check_mode = false;
+
+void set_parser_syntax_check_active(bool active)
+{
+  parser_syntax_check_mode = active;
+}
+
+bool parser_syntax_check_active() { return parser_syntax_check_mode; }
+
 namespace {
 
 namespace gt = grammar_tree;
@@ -2932,10 +2945,6 @@ gt::node_ptr random_subscription_options(struct scope *s, bool for_create,
 
 bool available_always(struct scope *) { return true; }
 
-// Registered in the coverage table for grammar completeness, but not emitted
-// into live runs because the server lacks the required feature or fixture.
-bool available_syntax_only(struct scope *) { return false; }
-
 bool available_pg_only(struct scope *s)
 {
   return s && s->schema && s->schema->generator &&
@@ -5081,10 +5090,12 @@ bool is_admin_family(const char *name)
 {
   if (!name)
     return false;
+  const char *base = starts_with(name, "og_") ? name + 3 : name;
   static const char *admin_names[] = {
     "create_role", "create_user", "create_group", "alter_role",
     "alter_role_set", "alter_group", "drop_role", "grant_role",
-    "revoke_role", "reassign_owned", "create_plang", "create_event_trig",
+    "revoke_role", "drop_user", "drop_group", "alter_user",
+    "alter_user_set", "reassign_owned", "create_plang", "create_event_trig",
     "alter_event_trig", "create_publication", "alter_publication",
     "create_am", "alter_object_depends", "alter_tsdictionary",
     "alter_tsconfiguration", "create_conversion", "load_library",
@@ -5097,13 +5108,31 @@ bool is_admin_family(const char *name)
     "create_subscription", "create_tablespace", "create_transform",
     "createdb", "drop_subscription", "drop_tablespace", "drop_transform",
     "dropdb", "import_foreign_schema", "sec_label", "repack", "wait",
-    "checkpoint"
+    "checkpoint",
+    // openGauss-specific administrative, security-policy and cluster objects.
+    "create_audit_policy", "alter_audit_policy", "drop_audit_policy",
+    "create_masking_policy", "alter_masking_policy", "drop_masking_policy",
+    "create_policy_label", "alter_policy_label", "drop_policy_label",
+    "create_resource_pool", "alter_resource_pool", "drop_resource_pool",
+    "create_workload_group", "alter_workload_group", "drop_workload_group",
+    "create_app_workload_group_mapping",
+    "alter_app_workload_group_mapping",
+    "drop_app_workload_group_mapping",
+    "create_data_source", "alter_data_source", "drop_data_source",
+    "create_directory", "drop_directory",
+    "alter_global_config", "drop_global_config",
+    "create_node", "alter_node", "drop_node",
+    "create_node_group", "alter_node_group", "drop_node_group",
+    "alter_coordinator", "barrier", "clean_conn", "exec_direct", "shutdown",
+    "create_key", "create_model", "drop_model",
+    "create_weak_password_dictionary", "drop_weak_password_dictionary",
+    "snapshot", "timecapsule", "purge", "alter_schema"
   };
   for (const char *n : admin_names)
-    if (strcmp(name, n) == 0)
+    if (strcmp(base, n) == 0)
       return true;
-  return starts_with(name, "grant_") || starts_with(name, "revoke_") ||
-         starts_with(name, "alter_role_");
+  return starts_with(base, "grant_") || starts_with(base, "revoke_") ||
+         starts_with(base, "alter_role_");
 }
 
 } // namespace
@@ -5112,6 +5141,29 @@ const char *family_feature(const char *name)
 {
   if (!name)
     return "misc";
+  if (starts_with(name, "og_")) {
+    const char *base = name + 3;
+    if (strcmp(base, "anonymous_block") == 0 || strcmp(base, "compile") == 0 ||
+        strcmp(base, "create_package") == 0 ||
+        strcmp(base, "create_package_body") == 0 ||
+        strcmp(base, "drop_package") == 0 ||
+        strcmp(base, "create_procedure") == 0 ||
+        strcmp(base, "alter_procedure") == 0 ||
+        strcmp(base, "call") == 0)
+      return "procedural";
+    if (strcmp(base, "alter_session") == 0 ||
+        strcmp(base, "variable_multiset") == 0 ||
+        strcmp(base, "get_diag") == 0 || strcmp(base, "delimiter") == 0)
+      return "session_control";
+    if (starts_with(base, "grant_") || starts_with(base, "revoke_") ||
+        strcmp(base, "alter_user") == 0 ||
+        strcmp(base, "alter_user_set") == 0 ||
+        strcmp(base, "drop_user") == 0 || strcmp(base, "drop_group") == 0)
+      return "dcl";
+    if (strcmp(base, "shrink") == 0 || strcmp(base, "verify") == 0)
+      return "maintenance";
+    return "ddl";
+  }
   if (starts_with(name, "oracle_"))
     return "oracle";
   if (strcmp(name, "pg_builtin_function") == 0)
@@ -5168,6 +5220,12 @@ bool family_autocommit(const char *name)
 {
   if (!name)
     return false;
+  // openGauss-specific families can emit multi-statement self-contained
+  // lifecycles (CREATE object, ALTER/DROP object); run them outside a
+  // transaction so a failing cleanup or transaction-restricted DDL cannot
+  // poison subsequent statements.
+  if (starts_with(name, "og_"))
+    return true;
   return strcmp(name, "vacuum") == 0 || strcmp(name, "alter_system") == 0 ||
          strcmp(name, "createdb") == 0 || strcmp(name, "dropdb") == 0 ||
          strcmp(name, "drop_tablespace") == 0 ||
@@ -5366,6 +5424,16 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
       consider(f);
   }
 
+  // openGauss-specific gram.y productions (packages, procedures, synonyms,
+  // resource policies, split DROP statements, etc.) are emitted by the
+  // opengauss generator only.
+  vector<statement_family> opengauss_families;
+  if (kind == generator_kind::opengauss) {
+    opengauss_families = opengauss_statement_families();
+    for (auto &f : opengauss_families)
+      consider(f);
+  }
+
   if (candidates.empty())
     throw runtime_error("no statement family available for this database");
 
@@ -5446,6 +5514,9 @@ void dump_grammar_coverage(ostream &out)
       f.grammar_rule = opengauss_rule_storage.insert(mapped).first->c_str();
     opengauss_families.push_back(f);
   }
+  for (auto &f : opengauss_statement_families())
+    opengauss_families.push_back(f);
+  dedup(opengauss_families);
   vector<statement_family> ivory_families;
   for (auto &f : base_family_table())
     if (f.oracle_ok)
@@ -5484,6 +5555,7 @@ void dump_grammar_coverage(ostream &out)
   add_union(pg_families);
   add_union(ivory_families);
   add_union(oracle_families);
+  add_union(opengauss_families);
 
   set<string> pg_productions(begin(PG_STMT_PRODUCTIONS), end(PG_STMT_PRODUCTIONS));
   set<string> ivory_productions = pg_productions;
@@ -5514,14 +5586,22 @@ void dump_grammar_coverage(ostream &out)
 
   size_t live_family_count = 0;
   for (auto &f : families) {
-    by_rule[f.grammar_rule].push_back(f.name);
-    oracle_ok_rule[f.grammar_rule] =
-      oracle_ok_rule[f.grammar_rule] || f.oracle_ok;
     if (f.available != available_syntax_only)
       ++live_family_count;
   }
-  for (auto &f : opengauss_families)
-    by_rule[f.grammar_rule].push_back(f.name);
+  auto add_by_rule = [&](const vector<statement_family> &src) {
+    for (auto &f : src) {
+      auto &v = by_rule[f.grammar_rule];
+      if (std::find(v.begin(), v.end(), f.name) == v.end())
+        v.push_back(f.name);
+      oracle_ok_rule[f.grammar_rule] =
+        oracle_ok_rule[f.grammar_rule] || f.oracle_ok;
+    }
+  };
+  add_by_rule(pg_families);
+  add_by_rule(opengauss_families);
+  add_by_rule(ivory_families);
+  add_by_rule(oracle_families);
 
   auto live_count = [](const vector<statement_family> &src) {
     size_t n = 0;

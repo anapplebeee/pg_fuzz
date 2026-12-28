@@ -10,12 +10,19 @@
 #define OPENGAUSS_HH
 
 #include <string>
+#include <vector>
 
 #include "dialect.hh"
+#include "grammar_ext.hh"
 
 /// True when a shared PostgreSQL base family is accepted by openGauss'
 /// gram.y and can be emitted without PostgreSQL-only syntax.
 bool opengauss_family_allowed(const std::string &family);
+
+/// openGauss-specific statement families derived from openGauss gram.y
+/// top-level `stmt:` productions (packages, procedures, synonyms, policies,
+/// resource objects, split DROP statements and syntax-only registrations).
+std::vector<statement_family> opengauss_statement_families();
 
 /// Map a shared family's PostgreSQL grammar rule to openGauss' equivalent
 /// top-level `stmt:` production name where it differs.
@@ -69,6 +76,7 @@ struct opengauss_generator : pg_generator {
 
   std::string type_load_query() const override;
   std::string routine_filter_sql() const override;
+  std::string render_column_name(const std::string &name) const override;
 };
 
 #endif

@@ -139,7 +139,9 @@ q = "select " + a + " from dual minus select " + b + " from dual";
   （`opengauss_generator -> pg_generator -> meta_generator`），因 openGauss 源自
   PostgreSQL 9.2 且语法/目录差异较大，只覆盖自身兼容差异（过滤 15 个不兼容家族、
   能力开关裁剪子句、无 `current_setting(text,bool)` / `regnamespace` / `format()` /
-  `attgenerated`、`pg_proc.propackage` 过滤）；`oracle_official_generator`
+  `attgenerated`、`pg_proc.propackage` 过滤、目录列名统一双引号转义），并由
+  `opengauss_grammar.cc` 注册 86 个 derived from openGauss `gram.y` 的原生 `og_*`
+  语法树家族（含 29 个 `syntax_only` 管理类家族）；`oracle_official_generator`
   直接继承 `meta_generator`，不继承 PostgreSQL 策略。
 
 `test_doing` 中的 DDL `CREATE` 家族（`create_index`、`create_policy`、
@@ -181,7 +183,9 @@ q = "select " + a + " from dual minus select " + b + " from dual";
   server_version_num`）并按解析结果调用 `make_generator(selected_kind,
   parsed_version)`；
 - 验证 DDL `CREATE` 家族使用 `make_random_ddl_table()` 生成目标对象，且不再调用
-  `pick_user_base_table()`/读取 `base_tables`。
+  `pick_user_base_table()`/读取 `base_tables`；
+- 验证 openGauss 注册 86 个 `og_*` 家族、语法清单覆盖 `197/197` 顶层产生式
+  （215 注册家族 / 183 可执行家族），并验证核心 `og_*` 家族使用 `grammar_tree` 构造。
 
 ### 5.2 真实数据库 smoke 与骨架多样性
 

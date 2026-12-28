@@ -80,6 +80,17 @@ class StaticChecks(unittest.TestCase):
         self.assertEqual(syntax_only, {
             "create_assertion", "create_tablespace", "import_foreign_schema",
             "sec_label",
+            "og_variable_multiset", "og_create_event", "og_alter_event",
+            "og_drop_event", "og_show_event", "og_get_diag", "og_delimiter",
+            "og_drop_assertion", "og_create_node", "og_alter_node",
+            "og_drop_node", "og_create_node_group", "og_alter_node_group",
+            "og_drop_node_group", "og_alter_coordinator", "og_barrier",
+            "og_clean_conn", "og_exec_direct", "og_shutdown",
+            "og_alter_global_config", "og_drop_global_config", "og_create_key",
+            "og_create_model", "og_drop_model",
+            "og_create_weak_password_dictionary",
+            "og_drop_weak_password_dictionary", "og_snapshot",
+            "og_timecapsule", "og_purge",
         })
         # Known high-risk/admin families must be excluded from safe-only.
         by_name = {f["name"]: f for f in families}

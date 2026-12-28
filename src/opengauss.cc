@@ -90,3 +90,20 @@ std::string opengauss_generator::routine_filter_sql() const
   // as ordinary standalone functions would generate invalid direct calls.
   return "and not propackage ";
 }
+
+std::string opengauss_generator::render_column_name(
+    const std::string &name) const
+{
+  // openGauss reserves additional keywords (for example COLLATION) and keeps
+  // PostgreSQL's lowercase folding.  Double-quote catalog column references so
+  // reserved or mixed-case names remain valid while preserving their case.
+  std::string quoted = "\"";
+  for (char ch : name) {
+    if (ch == '"')
+      quoted += "\"\"";
+    else
+      quoted += ch;
+  }
+  quoted += "\"";
+  return quoted;
+}

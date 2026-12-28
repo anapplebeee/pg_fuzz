@@ -840,6 +840,7 @@ int main(int argc, char *argv[])
                << endl;
           return 2;
         }
+        set_parser_syntax_check_active(true);
         cerr << "parser: mode=" << parser_mode_token << " dialect="
              << syntax_parser->name() << endl;
       }

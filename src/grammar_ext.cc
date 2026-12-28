@@ -240,8 +240,11 @@ string role_token(struct scope *s, const vector<const char *> &pg_choices,
   return gt::render(gt::choice(std::move(choices)));
 }
 
-string make_limit_clause(bool have_order)
+string make_limit_clause(bool have_order, struct scope *s = nullptr)
 {
+  bool allow_with_ties =
+      !(s && s->schema && s->schema->generator) ||
+      s->schema->generator->allow_fetch_with_ties();
   ostringstream cons;
   int choice = d6();
   if (choice == 1) {
@@ -257,7 +260,7 @@ string make_limit_clause(bool have_order)
     cons << "offset " << (d6() % 5) << " rows fetch next "
          << (1 + d6() % 10) << " rows only";
   } else {
-    if (have_order)
+    if (have_order && allow_with_ties)
       cons << "fetch first " << (1 + d6() % 10) << " rows with ties";
     else
       cons << "limit " << d100() + d100();
@@ -577,7 +580,7 @@ grouped_select::grouped_select(prod *p, struct scope *s) : prod(p), myscope(s)
     }
   }
   if (d6() > 2)
-    limit_clause = make_limit_clause(!order_by.empty());
+    limit_clause = make_limit_clause(!order_by.empty(), scope);
   vector<gt::node_ptr> parts = {
     gt::text("select "), gt::text(render_prod(*proj)),
     gt::text(" "), gt::text(render_prod(*from)),
@@ -671,7 +674,7 @@ set_query::set_query(prod *p, struct scope *s) : prod(p)
   }
   if (d6() > 2) {
     if (!tail.empty()) tail += " ";
-    tail += make_limit_clause(have_order);
+    tail += make_limit_clause(have_order, scope);
   }
   vector<gt::node_ptr> parts = {
     gt::text("("), gt::text(render_prod(*lhs)), gt::text(") "),
@@ -771,7 +774,7 @@ values_stmt::values_stmt(prod *p, struct scope *s) : prod(p)
   }
   if (d6() > 3) {
     if (!tail.empty()) tail += " ";
-    tail += make_limit_clause(have_order);
+    tail += make_limit_clause(have_order, scope);
   }
   vector<gt::node_ptr> row_nodes;
   for (size_t r = 0; r < rows.size(); ++r) {
@@ -1902,7 +1905,9 @@ struct create_matview_stmt : prod {
     scope = s;
     name = gt::identifier("sqlsmith_mv");
     query = make_shared<query_spec>(this, s);
-    with_no_data = (d6() > 3);
+    with_no_data = (d6() > 3) &&
+        (!(s && s->schema && s->schema->generator) ||
+         s->schema->generator->allow_matview_with_no_data());
   }
   virtual void out(ostream &out) {
     out << "create materialized view " << name << " as " << *query;
@@ -1938,7 +1943,8 @@ struct refresh_matview_stmt : prod {
       gt::choice({ gt::text("select 1 as x"),
                    gt::text("select 1 as x, 2 as y"),
                    gt::text("select 1 as x where false") }),
-      gt::optional(gt::text(" with no data"), 45),
+      allow_no_data ? gt::optional(gt::text(" with no data"), 45)
+                    : gt::seq({}),
       gt::text("; refresh materialized view "),
       gt::text(name),
       refresh_clause,
@@ -2009,7 +2015,9 @@ struct create_trigger_stmt : prod {
       }),
       gt::text(" on "), gt::text(tab.name),
       gt::optional(gt::text(" for each row"), 70),
-      gt::text(" execute function "), gt::text(fn), gt::text("()"),
+      gt::text(s->schema->generator->trigger_uses_execute_procedure()
+                   ? " execute procedure " : " execute function "),
+      gt::text(fn), gt::text("()"),
     }));
   }
   virtual void out(ostream &out) { out << text; }
@@ -2102,6 +2110,27 @@ struct alter_sequence_stmt : prod {
   alter_sequence_stmt(prod *p, struct scope *s) : prod(p) {
     scope = s;
     string seq = gt::identifier("sqlsmith_seq_alt");
+    bool full_options =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_full_alter_sequence_options();
+    gt::node_ptr alter_option = full_options
+      ? gt::choice({
+          gt::text(s->schema->generator->sequence_restart_clause()),
+          gt::seq({ gt::text("increment by "),
+                    gt::text(std::to_string(gt::random_int(1, 9))) }),
+          gt::seq({ gt::text("minvalue "),
+                    gt::text(std::to_string(gt::random_int(-20, 0))),
+                    gt::text(" maxvalue "),
+                    gt::text(std::to_string(gt::random_int(10, 1000))) }),
+          gt::text("cycle"),
+          gt::text(s->schema->generator->sequence_no_cycle_clause()),
+        })
+      : gt::choice({
+          gt::seq({ gt::text("maxvalue "),
+                    gt::text(std::to_string(gt::random_int(100, 1000))) }),
+          gt::seq({ gt::text("cache "),
+                    gt::text(std::to_string(gt::random_int(2, 50))) }),
+        });
     text = gt::render(gt::seq({
       gt::text("create sequence "), gt::text(seq),
       gt::optional(gt::seq({
@@ -2110,17 +2139,7 @@ struct alter_sequence_stmt : prod {
       }), 45),
       gt::text("; alter sequence "), gt::text(seq),
       gt::text(" "),
-      gt::choice({
-        gt::text(s->schema->generator->sequence_restart_clause()),
-        gt::seq({ gt::text("increment by "),
-                  gt::text(std::to_string(gt::random_int(1, 9))) }),
-        gt::seq({ gt::text("minvalue "),
-                  gt::text(std::to_string(gt::random_int(-20, 0))),
-                  gt::text(" maxvalue "),
-                  gt::text(std::to_string(gt::random_int(10, 1000))) }),
-        gt::text("cycle"),
-        gt::text(s->schema->generator->sequence_no_cycle_clause()),
-      }),
+      alter_option,
     }));
   }
   virtual void out(ostream &out) { out << text; }
@@ -2767,6 +2786,30 @@ gt::node_ptr random_table_definition(const string &table_name,
   });
 }
 
+// openGauss password policy requires at least 8 characters and at least three
+// character classes.  Use only characters accepted by its password checker.
+string strong_password_literal()
+{
+  static const char upper[] = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  static const char lower[] = "abcdefghijkmnopqrstuvwxyz";
+  static const char digits[] = "23456789";
+  static const char special[] = "!@#%^*-_=+";
+  static const char alphabet[] =
+      "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^*-_=+";
+  string value;
+  auto add_random = [&](const char *pool, size_t length) {
+    value.push_back(pool[gt::random_int(0, (int)length - 1)]);
+  };
+  add_random(upper, sizeof(upper) - 1);
+  add_random(lower, sizeof(lower) - 1);
+  add_random(digits, sizeof(digits) - 1);
+  add_random(special, sizeof(special) - 1);
+  int target_length = gt::random_int(8, 16);
+  while ((int)value.size() < target_length)
+    add_random(alphabet, sizeof(alphabet) - 1);
+  return "'" + value + "'";
+}
+
 // Build a role option list production using distinct option categories so
 // contradictory alternatives (e.g. SUPERUSER NOSUPERUSER) are never combined.
 gt::node_ptr random_role_option_tail(int min_options, int max_options,
@@ -2812,9 +2855,13 @@ gt::node_ptr random_role_option_tail(int min_options, int max_options,
       gt::text("'2035-06-15 12:00:00+00'"),
     }),
   }));
-  categories.push_back(gt::seq({
-    gt::text("password "), gt::text(gt::quoted_text(4, 12, false)),
-  }));
+  bool require_password =
+      s && s->schema && s->schema->generator &&
+      s->schema->generator->role_requires_password();
+  if (!require_password)
+    categories.push_back(gt::seq({
+      gt::text("password "), gt::text(gt::quoted_text(4, 12, false)),
+    }));
 
   // Fisher-Yates on production categories, then take a random prefix length.
   for (size_t i = categories.size(); i > 1; --i) {
@@ -2823,9 +2870,13 @@ gt::node_ptr random_role_option_tail(int min_options, int max_options,
   }
   int count = gt::random_int(min_options,
                              min(max_options, (int)categories.size()));
-  if (count == 0)
+  if (count == 0 && !require_password)
     return gt::seq({});
   vector<gt::node_ptr> selected(categories.begin(), categories.begin() + count);
+  if (require_password)
+    selected.push_back(gt::seq({
+      gt::text("password "), gt::text(strong_password_literal()),
+    }));
   return gt::seq({
     gt::text(" "),
     gt::optional(gt::text("with "), 50),
@@ -3897,7 +3948,9 @@ const vector<statement_family> &base_family_table()
           };
           if (when)
             parts.push_back(when);
-          parts.push_back(gt::text(" execute function "));
+          parts.push_back(gt::text(
+              s->schema->generator->trigger_uses_execute_procedure()
+                  ? " execute procedure " : " execute function "));
           parts.push_back(gt::text(fn));
           parts.push_back(gt::text("()"));
           return gt::seq(std::move(parts));
@@ -3950,7 +4003,9 @@ const vector<statement_family> &base_family_table()
           gt::choice({ gt::text("ddl_command_start"),
                        gt::text("ddl_command_end"),
                        gt::text("sql_drop") }),
-          gt::text(" execute function "), gt::text(fn),
+          gt::text(s->schema->generator->trigger_uses_execute_procedure()
+                       ? " execute procedure " : " execute function "),
+          gt::text(fn),
           gt::text("(); alter event trigger "), gt::text(trg),
           gt::choice(std::move(actions)),
         }));
@@ -4669,10 +4724,12 @@ const vector<statement_family> &base_family_table()
           columns.push_back(gt::text(name));
         return make_grammar_stmt(s, gt::seq({
           table,
-          gt::text("; create index "), gt::text(idx), gt::text(" on " + ds + "."),
+          gt::text("; /*sqlsmith-statement-boundary*/ create index "),
+          gt::text(idx), gt::text(" on " + ds + "."),
           gt::text(t), gt::text(" using btree"),
           gt::text(" ("), comma_join(std::move(columns)), gt::text(")"),
-          gt::text("; cluster " + ds + "."), gt::text(t), gt::text(" using "),
+          gt::text("; /*sqlsmith-statement-boundary*/ cluster " + ds + "."),
+          gt::text(t), gt::text(" using "),
           gt::text(idx),
         }));
       } },
@@ -5226,7 +5283,8 @@ bool family_autocommit(const char *name)
   // poison subsequent statements.
   if (starts_with(name, "og_"))
     return true;
-  return strcmp(name, "vacuum") == 0 || strcmp(name, "alter_system") == 0 ||
+  return strcmp(name, "vacuum") == 0 || strcmp(name, "cluster") == 0 ||
+         strcmp(name, "alter_system") == 0 ||
          strcmp(name, "createdb") == 0 || strcmp(name, "dropdb") == 0 ||
          strcmp(name, "drop_tablespace") == 0 ||
          strcmp(name, "drop_subscription") == 0 ||

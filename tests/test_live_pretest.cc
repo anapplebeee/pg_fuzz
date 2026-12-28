@@ -227,8 +227,15 @@ try {
   // --- openGauss pre-test plan -------------------------------------------
   auto og = live_pretest::build_plan(99, false, "", nullptr, true);
   bool og_proc = false, og_fn = false, og_trigger = false, og_trigger_fn = false;
+  bool og_schema = false;
   for (const auto &obj : og.objects) {
-    if (obj.kind == "procedure") {
+    if (obj.kind == "schema") {
+      og_schema = true;
+      require(contains(obj.ddl, "create schema "),
+              "openGauss schema DDL");
+      require(!contains(obj.ddl, "if not exists"),
+              "openGauss does not support CREATE SCHEMA IF NOT EXISTS");
+    } else if (obj.kind == "procedure") {
       og_proc = true;
       require(contains(obj.ddl, "create procedure "), "openGauss procedure DDL");
       require(contains(obj.ddl, "as begin null; end;"),
@@ -248,10 +255,21 @@ try {
     } else if (obj.kind == "trigger") {
       og_trigger = true;
       require(contains(obj.ddl, "create trigger "), "openGauss trigger DDL");
+      require(contains(obj.ddl, "execute procedure "),
+              "openGauss trigger must use EXECUTE PROCEDURE");
+      require(!contains(obj.ddl, "execute function "),
+              "PG EXECUTE FUNCTION leaked into openGauss trigger DDL");
     }
   }
-  require(og_fn && og_proc && og_trigger && og_trigger_fn,
-          "openGauss plan creates function/procedure/trigger scenarios");
+  require(og_schema && og_fn && og_proc && og_trigger && og_trigger_fn,
+          "openGauss plan creates schema/function/procedure/trigger scenarios");
+  for (const auto &obj : og.objects) {
+    require(!contains(obj.ddl, "date '"),
+            "openGauss A-mode date literal must avoid direct DATE cast");
+    require(!contains(obj.ddl, " as date)") ||
+                contains(obj.ddl, "as timestamp) as date)"),
+            "openGauss date literal must cast through timestamp");
+  }
 
   // --- type value domains and fixtures ------------------------------------
   require(type_value::canonical_name("character varying(20)") == "varchar",

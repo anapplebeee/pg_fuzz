@@ -386,7 +386,10 @@ from_clause::from_clause(prod *p) : prod(p) {
     if (!impedance::matched(typeid(lateral_subquery)))
       break;
     // add another FROM item (comma separated / implicit cross join)
-    if (d6() > 3 && query_depth::can_recurse()) {
+    bool allow_lateral =
+        !(scope->schema && scope->schema->generator) ||
+        scope->schema->generator->allow_lateral_subquery();
+    if (d6() > 3 && query_depth::can_recurse() && allow_lateral) {
       reflist.push_back(make_shared<lateral_subquery>(this));
     } else {
       reflist.push_back(table_ref::factory(this));
@@ -639,6 +642,8 @@ query_spec::query_spec(prod *p, struct scope *s, bool lateral,
            << (1 + d6() % 10) << " rows only";
     } else {
       bool allow_ties = !order_by.empty() && set_quantifier != "distinct";
+      if (allow_ties && scope && scope->schema && scope->schema->generator)
+        allow_ties = scope->schema->generator->allow_fetch_with_ties();
       if (allow_ties)
         cons << "fetch first " << (1 + d6() % 10) << " rows with ties";
       else

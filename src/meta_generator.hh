@@ -143,6 +143,33 @@ struct meta_generator {
   virtual bool allow_subscription_create_slot_option() const { return false; }
   /// openGauss rejects RLS policies FOR INSERT (and MERGE) in gram.y.
   virtual bool allow_insert_policy() const { return false; }
+  /// openGauss requires an explicit PASSWORD clause when creating roles,
+  /// users and groups; omitting it fails with "The password could not be NULL".
+  virtual bool role_requires_password() const { return false; }
+  /// openGauss CREATE TRIGGER uses EXECUTE PROCEDURE instead of the
+  /// PostgreSQL EXECUTE FUNCTION spelling.
+  virtual bool trigger_uses_execute_procedure() const { return false; }
+  /// openGauss has no FETCH FIRST ... WITH TIES clause.
+  virtual bool allow_fetch_with_ties() const { return true; }
+  /// openGauss 507 parser rejects FROM ... LATERAL (subquery ...).
+  virtual bool allow_lateral_subquery() const { return true; }
+  /// openGauss rejects CREATE/REFRESH MATERIALIZED VIEW ... WITH NO DATA.
+  virtual bool allow_matview_with_no_data() const { return true; }
+  /// openGauss ALTER SEQUENCE only supports MAXVALUE, CACHE and OWNER.
+  virtual bool allow_full_alter_sequence_options() const { return true; }
+  /// openGauss exposes system schemas (snapshot, dbe_*, db4ai, ...) whose
+  /// tables must not enter the random user-table pool.
+  virtual bool exclude_system_schema_table(const std::string &schema) const {
+    (void)schema;
+    return false;
+  }
+  /// Catalog types that exist on the server but cannot be used in ordinary
+  /// user SQL on this dialect (for example openGauss unsigned types in
+  /// non-B-format databases).
+  virtual bool exclude_catalog_type(const std::string &name) const {
+    (void)name;
+    return false;
+  }
   /// openGauss 9.2-based pg_attribute has attidentity but not attgenerated.
   virtual bool supports_attgenerated_column() const { return true; }
   /// openGauss stores package members in pg_proc with propackage=true.

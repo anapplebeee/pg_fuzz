@@ -599,10 +599,15 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     //       if (schema == "information_schema")
     // 	continue;
 
+    bool excluded_type = generator->exclude_catalog_type(name);
     pg_type *t = new pg_type(name,oid,typdelim[0],typrelid, typelem, typarray, typtype[0]);
     oid2type[oid] = t;
-    name2type[name] = t;
-    types.push_back(t);
+    if (excluded_type) {
+      t->pseudo = true;
+    } else {
+      name2type[name] = t;
+      types.push_back(t);
+    }
   }
 
   booltype = find_type("bool");
@@ -640,7 +645,9 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 
 	if (no_catalog && ((schema == "pg_catalog") || (schema == "information_schema")))
 		continue;
-      
+	if (generator->exclude_system_schema_table(schema))
+		continue;
+
     tables.push_back(
 #ifdef HAVE_LIBPQXX8
 			   table(row[0][0].as<string>(),
@@ -667,7 +674,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
 	     "from pg_attribute join pg_class c on( c.oid = attrelid ) "
 	     "join pg_namespace n on n.oid = relnamespace "
-	     "where not attisdropped "
+	     "where not attisdropped and attnum > 0 "
 	     "and attname not in "
 	     "('xmin', 'xmax', 'ctid', 'cmin', 'cmax', 'tableoid', 'oid') "
 	     // Composite columns (or arrays of composites) whose row type has
@@ -1550,7 +1557,7 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
     q += "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
          "from pg_attribute join pg_class c on (c.oid = attrelid) "
                "join pg_namespace n on n.oid = relnamespace "
-               "where not attisdropped "
+               "where not attisdropped and attnum > 0 "
                "and attname not in ('xmin','xmax','ctid','cmin','cmax','tableoid','oid') "
                "and not exists (select 1 from pg_type ct "
                "join pg_attribute ca on ca.attrelid = ct.typrelid and not ca.attisdropped "
@@ -1592,13 +1599,18 @@ void schema_pqxx::load_test_types(pqxx::work &w, const std::string &nsp)
     OID typelem = row[4].as<OID>();
     OID typarray = row[5].as<OID>();
     string typtype = row[6].as<string>();
+    bool excluded_type = generator->exclude_catalog_type(name);
     pg_type *t = new pg_type(name, oid,
                              typdelim.empty() ? ';' : typdelim[0],
                              typrelid, typelem, typarray,
                              typtype.empty() ? 'b' : typtype[0]);
     oid2type[oid] = t;
-    name2type[name] = t;
-    types.push_back(t);
+    if (excluded_type) {
+      t->pseudo = true;
+    } else {
+      name2type[name] = t;
+      types.push_back(t);
+    }
   }
   load_type_value_metadata(w);
 }
@@ -1904,6 +1916,7 @@ static bool libpq_autocommit_statement(const std::string &stmt,
     // forbidden inside a transaction block and are safe on the disposable
     // test DB; CREATE DATABASE is emitted as a create/drop pair.
     return stmt.compare(0, 7, "vacuum ") == 0 ||
+           stmt.compare(0, 8, "cluster ") == 0 ||
            stmt.compare(0, 13, "alter system ") == 0 ||
            stmt.compare(0, 14, "drop database ") == 0 ||
            stmt.compare(0, 16, "drop tablespace ") == 0 ||

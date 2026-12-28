@@ -99,6 +99,7 @@ class StaticChecks(unittest.TestCase):
             self.assertFalse(by_name[name]["safe_only"], name)
             self.assertEqual(by_name[name]["risk"], "high", name)
         self.assertTrue(by_name["vacuum"]["autocommit"])
+        self.assertTrue(by_name["cluster"]["autocommit"])
         self.assertTrue(by_name["select_query"]["safe_only"])
         self.assertEqual(by_name["select_query"]["risk"], "low")
 

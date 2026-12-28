@@ -64,6 +64,14 @@ struct opengauss_generator : pg_generator {
   bool allow_user_mapping_if_not_exists() const override { return false; }
   bool allow_subscription_create_slot_option() const override { return false; }
   bool allow_insert_policy() const override { return false; }
+  bool role_requires_password() const override { return true; }
+  bool trigger_uses_execute_procedure() const override { return true; }
+  bool allow_fetch_with_ties() const override { return false; }
+  bool allow_lateral_subquery() const override { return false; }
+  bool allow_matview_with_no_data() const override { return false; }
+  bool allow_full_alter_sequence_options() const override { return false; }
+  bool exclude_system_schema_table(const std::string &schema) const override;
+  bool exclude_catalog_type(const std::string &name) const override;
 
   /// openGauss 9.2-based pg_attribute has attidentity but not attgenerated.
   bool supports_attgenerated_column() const override { return false; }

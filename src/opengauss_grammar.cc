@@ -909,15 +909,15 @@ gt::node_ptr og_alter_foreign_table_tree(struct scope *s)
     }),
   });
   return gt::seq({
-    gt::text("create foreign data wrapper " + og_qual(s, fdw) +
-             "; create server " + og_qual(s, srv) +
+    gt::text("create foreign data wrapper " + fdw +
+             "; create server " + srv +
              " foreign data wrapper " + fdw +
              "; create foreign table " + qft + " (a integer) server " + srv +
              "; "),
     alter,
     gt::text(" drop foreign table if exists " + qft +
-             "; drop server if exists " + og_qual(s, srv) +
-             "; drop foreign data wrapper if exists " + og_qual(s, fdw) + ";"),
+             "; drop server if exists " + srv +
+             "; drop foreign data wrapper if exists " + fdw + ";"),
   });
 }
 

@@ -565,6 +565,39 @@ def main(argv):
     assert 'wrapped += "\\r\\n";' in b64_block
     assert "wrapped.push_back('\\n')" not in b64_block
 
+    # Regression: openGauss catalog gating and dialect policies verified on
+    # real openGauss 507 A-mode runs.
+    assert "attnum > 0" in postgres_cc
+    assert postgres_cc.count("attnum > 0") >= 2
+    assert "exclude_system_schema_table" in postgres_cc
+    assert "exclude_catalog_type" in postgres_cc
+    assert "virtual bool role_requires_password() const" in meta_h
+    assert "virtual bool exclude_system_schema_table(" in meta_h
+    assert "virtual bool exclude_catalog_type(" in meta_h
+    assert "role_requires_password() const override" in opengauss_h
+    assert "trigger_uses_execute_procedure() const override" in opengauss_h
+    assert "allow_fetch_with_ties() const override" in opengauss_h
+    assert "allow_lateral_subquery() const override" in opengauss_h
+    assert "allow_fetch_with_ties()" in (SRC / "grammar.cc").read_text(encoding="utf-8")
+    assert "allow_lateral_subquery()" in (SRC / "grammar.cc").read_text(encoding="utf-8")
+    assert "allow_matview_with_no_data() const override" in opengauss_h
+    assert "allow_full_alter_sequence_options() const override" in opengauss_h
+    opengauss_cc = (SRC / "opengauss.cc").read_text(encoding="utf-8")
+    for system_schema in ("snapshot", "dbe_", "pkg_", "db4ai", "pg_toast"):
+        assert system_schema in opengauss_cc, system_schema
+    for unsupported_type in ("uint1", "uint4", "year", "line"):
+        assert unsupported_type in opengauss_cc, unsupported_type
+    assert "role_requires_password()" in ext_src
+    assert "trigger_uses_execute_procedure()" in ext_src
+    assert '" execute procedure "' in ext_src
+    assert "allow_fetch_with_ties()" in ext_src
+    assert "allow_matview_with_no_data()" in ext_src
+    assert "allow_full_alter_sequence_options()" in ext_src
+    assert "strong_password_literal()" in ext_src
+    cluster_start = ext_src.index('{ "cluster",')
+    cluster_end = ext_src.index('{ "alter_subscription",', cluster_start)
+    assert "sqlsmith-statement-boundary" in ext_src[cluster_start:cluster_end]
+
     print("native grammar coverage OK: families=%d live=%d "
           "pg=%d/%d (live %d, families %d) "
           "opengauss=%d/%d (live %d, families %d) "

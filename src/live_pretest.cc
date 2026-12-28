@@ -111,12 +111,15 @@ std::string pg_procedure_ddl(const std::string &ident,
   return out.str();
 }
 
-void add_schema_and_table(plan &p, bool oracle, const std::string &h)
+void add_schema_and_table(plan &p, bool oracle, const std::string &h,
+                          bool open_gauss = false)
 {
   created_object schema_obj;
   schema_obj.kind = "schema";
   schema_obj.ident = p.test_schema;
-  schema_obj.ddl = "create schema if not exists " + p.test_schema;
+  schema_obj.ddl = open_gauss
+      ? "create schema " + p.test_schema
+      : "create schema if not exists " + p.test_schema;
   schema_obj.drop_sql = "drop schema if exists " + p.test_schema + " cascade";
   p.objects.push_back(schema_obj);
 
@@ -212,11 +215,19 @@ void add_table_fixture(plan &p, const std::string &table_name,
 /// orders/new_order/order_line/history) with PK/FK constraints and deterministic
 /// seed rows.  The fixture is intentionally small but relational enough for
 /// joins, aggregates, set operations and modifying statements.
-void add_tpcc_fixtures(plan &p, bool oracle, const std::string &h)
+void add_tpcc_fixtures(plan &p, bool oracle, const std::string &h,
+                       bool open_gauss = false)
 {
   fixture_type_names tn{oracle};
   const std::string s = p.test_schema + ".";
   const std::string base = "pt" + h + "_";
+  auto date_lit = [open_gauss](const char *d) {
+    // openGauss A-compatibility mode expects timestamp-style input for DATE
+    // casts; use an explicit timestamp-to-date conversion for its fixtures.
+    return open_gauss ? std::string("cast(cast('") + d +
+                            "' as timestamp) as date)"
+                      : std::string("date '") + d + "'";
+  };
 
   const std::string warehouse = s + base + "warehouse";
   add_table_fixture(p, base + "warehouse",
@@ -314,10 +325,10 @@ void add_tpcc_fixtures(plan &p, bool oracle, const std::string &h)
     " (c_w_id, c_d_id, c_id))",
     "insert into " + orders +
     " (o_id, o_d_id, o_w_id, o_c_id, o_entry_d, o_ol_cnt) values "
-    "(1, 1, 1, 1, date '2024-01-15', 2), "
-    "(2, 1, 1, 2, date '2024-01-16', 1), "
-    "(1, 2, 1, 1, date '2024-01-17', 3), "
-    "(2, 2, 2, 2, date '2024-01-18', 1)");
+    "(1, 1, 1, 1, " + date_lit("2024-01-15") + ", 2), "
+    "(2, 1, 1, 2, " + date_lit("2024-01-16") + ", 1), "
+    "(1, 2, 1, 1, " + date_lit("2024-01-17") + ", 3), "
+    "(2, 2, 2, 2, " + date_lit("2024-01-18") + ", 1)");
 
   const std::string new_order = s + base + "new_order";
   add_table_fixture(p, base + "new_order",
@@ -366,8 +377,8 @@ void add_tpcc_fixtures(plan &p, bool oracle, const std::string &h)
     "primary key (h_c_id, h_c_d_id, h_c_w_id, h_date))",
     "insert into " + history +
     " (h_c_id, h_c_d_id, h_c_w_id, h_d_id, h_w_id, h_date, h_amount, h_data) values "
-    "(1, 1, 1, 1, 1, date '2024-01-15', 12.50, 'payment'), "
-    "(2, 1, 1, 1, 1, date '2024-01-16', 8.75, 'payment')");
+    "(1, 1, 1, 1, 1, " + date_lit("2024-01-15") + ", 12.50, 'payment'), "
+    "(2, 1, 1, 1, 1, " + date_lit("2024-01-16") + ", 8.75, 'payment')");
 }
 
 bool fixture_type_allowed(const std::string &base, bool oracle)
@@ -473,7 +484,8 @@ std::string fixture_decl_for_type(const std::string &base, bool oracle,
 void add_random_table_fixtures(plan &p, bool oracle,
                                const catalog_snapshot *catalog,
                                const std::string &h,
-                               std::mt19937_64 &rng)
+                               std::mt19937_64 &rng,
+                               bool open_gauss = false)
 {
   vector<catalog_type> candidates;
   set<string> seen;
@@ -617,10 +629,15 @@ void add_random_table_fixtures(plan &p, bool oracle,
         bool needs_cast = (base == "date" || base == "timestamp" ||
                            base == "timestamptz" || base == "time" ||
                            base == "timetz" || base == "interval");
-        if (needs_cast)
-          dml << ", cast(" << lit << " as " << c.decl << ")";
-        else
+        if (needs_cast) {
+          if (open_gauss && base == "date")
+            dml << ", cast(cast(" << lit << " as timestamp) as " << c.decl
+                << ")";
+          else
+            dml << ", cast(" << lit << " as " << c.decl << ")";
+        } else {
           dml << ", " << lit;
+        }
       }
       if (!child_fk_col.empty()) {
         int limit = std::max(1, parent_rows);
@@ -687,7 +704,7 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
   members.push_back({"p_int", "integer", "", true});
   members.push_back({"p_txt", "varchar2", "", true});
 
-  add_schema_and_table(p, oracle_mode, h);
+  add_schema_and_table(p, oracle_mode, h, open_gauss_mode);
   std::string table_ident = p.objects[1].ident;
   std::string prefix = "pt" + h;
 
@@ -741,7 +758,7 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
     trg.kind = "trigger";
     trg.ident = p.test_schema + "." + prefix + "_trg";
     trg.ddl = "create trigger " + prefix + "_trg before insert on " +
-              table_ident + " for each row execute function " + trgf + "()";
+              table_ident + " for each row execute procedure " + trgf + "()";
     trg.drop_sql = "drop trigger if exists " + prefix + "_trg on " + table_ident;
     p.objects.push_back(trg);
   } else {
@@ -803,9 +820,10 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
   // Design phase pre_test: relational base fixtures (TPC-C style) and
   // catalog-driven random CREATE/INSERT tables.  These are appended after the
   // fixed contract objects above so existing scenario identifiers stay stable.
-  add_tpcc_fixtures(p, oracle_mode, h);
+  add_tpcc_fixtures(p, oracle_mode, h, open_gauss_mode);
   std::mt19937_64 fixture_rng(seed ^ 0x9e3779b97f4a7c15ULL);
-  add_random_table_fixtures(p, oracle_mode, catalog, h, fixture_rng);
+  add_random_table_fixtures(p, oracle_mode, catalog, h, fixture_rng,
+                            open_gauss_mode);
   if (!oracle_mode)
     add_large_fixture(p, h);
 
@@ -864,7 +882,9 @@ result run(std::uint64_t seed, bool oracle_mode,
   for (auto &obj : p.objects) {
     std::string stmt = obj.ddl;
     if (obj.kind == "schema")
-      stmt = "create schema if not exists " + res.test_schema;
+      stmt = (open_gauss_mode ? "create schema "
+                              : "create schema if not exists ") +
+             res.test_schema;
     try {
       execute(stmt);
       res.created.push_back(obj);

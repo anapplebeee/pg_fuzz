@@ -52,7 +52,7 @@
 | `type_value.hh/.cc` | 类型值域建模与 normal/boundary/failure 字面量生成 |
 | `postgres.hh/.cc` | 从真实系统表加载类型、cast、函数/procedure、package、运算符和对象名，`reload_test_schema` 刷新 |
 | `schema.hh/.cc`、`relmodel.hh` | 生成器侧的内存 catalog：类型、表、列、例程、对象名、cast 白名单 |
-| `meta_generator.hh/.cc`、`dialect.hh/.cc`、`ivory_oracle.*`、`oracle_official.*` | 生成器分层：`meta_generator` 提供方言无关契约与公共 cast 入口；`pg_generator` 在 `meta_generator` 上定义 PostgreSQL 策略；`ivory_oracle_generator` 继承 `pg_generator`；`oracle_official_generator` 直接继承 `meta_generator` |
+| `meta_generator.hh/.cc`、`server_version.hh/.cc`、`dialect.hh/.cc`、`ivory_oracle.*`、`oracle_official.*` | 生成器分层：`meta_generator` 提供方言无关契约、公共 cast 入口与服务器版本快照；`server_version` 解析 `select version()` 并选择 PostgreSQL 版本家族；`pg_generator` 在 `meta_generator` 上定义 PostgreSQL 策略；PostgreSQL 版本类按高版本继承低版本（`pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator`）；`ivory_oracle_generator` 继承 `pg_generator`；`oracle_official_generator` 直接继承 `meta_generator` |
 | `grammar_ext.cc`、`grammar.cc`、`expr.cc` | 语法家族随机生成、表达式随机生成、按列类型随机 INSERT |
 | `run_report.hh/.cc` | JSON/JSONL 证据、错误分类去重、复现文件、RNG 状态、清理台账 |
 
@@ -130,11 +130,11 @@ PG 模式允许额外的 PG 标量类型（`boolean`、`time`/`timetz`、`interv
 
 | 生成器 | 选择方式 | 继承层级 | 语法来源 |
 | --- | --- | --- | --- |
-| `pg` | 默认（非 Oracle 模式）或 `--generator=pg` | `pg_generator → meta_generator` | PostgreSQL gram 文件 + 语法家族 |
-| `ivorysql_oracle` | 自动识别 `ivorysql.compatible_mode=oracle` 或 `--generator=ivorysql_oracle` | `ivory_oracle_generator → pg_generator → meta_generator` | IvorySQL 共享 Oracle 语法家族 + `ora_gram.y`/`pl_gram.y` 对应家族 |
+| `pg` | 默认（非 Oracle 模式）或 `--generator=pg`；按 `select version()` 选择 `pg16`/`pg17`/`pg18`/`pg19`（高版本继承低版本） | `pg19 → pg18 → pg17 → pg16 → pg_generator → meta_generator`（高版本在左） | PostgreSQL gram 文件 + 语法家族 |
+| `ivorysql_oracle` | 自动识别 `ivorysql.compatible_mode=oracle` 或 `--generator=ivorysql_oracle`；版本标签如 `ivorysql_oracle_6.0` | `ivory_oracle_generator → pg_generator → meta_generator` | IvorySQL 共享 Oracle 语法家族 + `ora_gram.y`/`pl_gram.y` 对应家族 |
 | `oracle` | 仅显式 `--generator=oracle` | `oracle_official_generator → meta_generator` | Oracle 官方资料/语法家族；优先级最低 |
 
-`meta_generator` 只保留跨方言公共契约（schema 绑定、cast 分发、保守默认策略），不携带 PostgreSQL 特有能力；`pg_generator` 显式实现 PostgreSQL 策略，`oracle_official_generator` 不经过 `pg_generator`，避免继承 PG 专属语法策略。
+`meta_generator` 只保留跨方言公共契约（schema 绑定、cast 分发、保守默认策略、`select version()` 解析结果），不携带 PostgreSQL 特有能力；`pg_generator` 显式实现 PostgreSQL 策略，`oracle_official_generator` 不经过 `pg_generator`，避免继承 PG 专属语法策略。`schema_pqxx` 不再执行 `SHOW server_version_num`，而是从 `select version()` 同时解析 PostgreSQL 与 IvorySQL 版本；选中的 `generator_version` 记录在 `summary.json` 和 `manifest.json` 中。
 
 `oracle` 生成器当前不作为主要验证目标，后续优化时再补充真实 Oracle 的深度对比。
 

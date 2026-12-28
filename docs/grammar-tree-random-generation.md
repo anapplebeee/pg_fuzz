@@ -115,13 +115,23 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 
 ### 3.4 生成器分层与 DDL 临时对象
 
-生成器策略按三层抽象组织：
+生成器策略按多层抽象组织：
 
 - `meta_generator`（`meta_generator.hh/.cc`）：方言无关基类，定义 `kind()`、
-  目录绑定、公共 cast 判定入口和保守默认策略；
+  目录绑定、公共 cast 判定入口、服务器版本快照（`server_version()`）和保守默认策略；
+- `server_version`（`server_version.hh/.cc`）：解析 `select version()` 输出，得到
+  PostgreSQL `major/minor/patch`、`version_num` 以及 IvorySQL 版本号，并提供
+  PostgreSQL 版本家族选择策略（不依赖单独的 `SHOW server_version_num` 查询）；
 - `pg_generator`（`dialect.hh/.cc`）：继承 `meta_generator`，显式声明 PostgreSQL
   策略（`DISTINCT ON`、UNLOGGED、PL/pgSQL、MERGE 多 WHEN 等）；
-- `ivory_oracle_generator` 继承 `pg_generator`，只覆盖 IvorySQL Oracle 兼容差异；
+- PostgreSQL 版本家族按高版本继承低版本组织（高版本支持低版本语法）：
+  `pg19_generator -> pg18_generator -> pg17_generator -> pg16_generator -> pg_generator`
+  （箭头指向父类）。`schema_pqxx` 使用 `select version()` 的解析结果通过
+  `make_generator(kind, version)` 选择：16.x → `pg16`、17.x → `pg17`、18.x → `pg18`、
+  ≥19 → `pg19`，更低或未知版本回退到 `pg16`/通用基类；高版本类继承低版本策略，
+  只覆盖或扩展自身版本差异，低版本基础策略自动被所有更高版本复用；
+- `ivory_oracle_generator` 继承 `pg_generator`，只覆盖 IvorySQL Oracle 兼容差异，
+  `version_tag()` 带上解析到的 IvorySQL 版本（如 `ivorysql_oracle_6.0`）；
   `oracle_official_generator` 直接继承 `meta_generator`，不继承 PostgreSQL 策略。
 
 `test_doing` 中的 DDL `CREATE` 家族（`create_index`、`create_policy`、
@@ -153,8 +163,13 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - 验证 `grammar_tree` 的 text/seq/choice/optional/repeat/identifier/quoted_text/int_literal API；
 - 验证 Oracle 关键语句家族源码含 `gt::` 构造，防止回退为固定字符串拼接；
 - 验证 datatype 声明、结构化查询等复杂家族保留随机场景；
-- 验证生成器继承关系为 `ivory_oracle_generator -> pg_generator -> meta_generator`
-  与 `oracle_official_generator -> meta_generator`；
+- 验证生成器继承关系为 `pg19_generator -> pg18_generator -> pg17_generator
+  -> pg16_generator -> pg_generator -> meta_generator`，以及
+  `ivory_oracle_generator -> pg_generator -> meta_generator` 与
+  `oracle_official_generator -> meta_generator`；
+- 验证 `schema_pqxx` 通过 `select version()` 解析版本（不存在 `SHOW
+  server_version_num`）并按解析结果调用 `make_generator(selected_kind,
+  parsed_version)`；
 - 验证 DDL `CREATE` 家族使用 `make_random_ddl_table()` 生成目标对象，且不再调用
   `pick_user_base_table()`/读取 `base_tables`。
 

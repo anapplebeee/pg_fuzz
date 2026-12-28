@@ -8,6 +8,13 @@
 
 struct ivory_oracle_generator : pg_generator {
   generator_kind kind() const override { return generator_kind::ivorysql_oracle; }
+  std::string version_tag() const override {
+    const auto &v = server_version();
+    if (v.has_ivorysql())
+      return "ivorysql_oracle_" + std::to_string(v.ivorysql_major) + "." +
+             std::to_string(v.ivorysql_minor);
+    return "ivorysql_oracle";
+  }
   bool oracle_mode() const override { return true; }
   bool supports_oracle_family() const override { return true; }
   bool supports_ivory_family() const override { return true; }

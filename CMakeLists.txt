@@ -35,6 +35,7 @@ target_sources(sqlsmith PRIVATE
         src/sql_minimizer.cc src/sql_minimizer.hh
         src/log.cc src/dump.cc src/impedance.cc src/sqlsmith.cc src/postgres.cc
         src/dialect.cc src/dialect.hh src/meta_generator.cc src/meta_generator.hh
+        src/server_version.cc src/server_version.hh
         src/ivory_oracle.cc src/ivory_oracle.hh
         src/oracle_official.cc src/oracle_official.hh
         src/parser/base_parser.cc src/parser/base_parser.hh
@@ -165,7 +166,8 @@ if (BUILD_TESTING)
     sqlsmith_add_unit_test(test_generation_policy
         tests/test_generation_policy.cc
         src/query_budget.cc src/sql_shape.cc src/family_scheduler.cc
-        src/result_verify.cc src/target_rotation.cc src/keyword_manifest.cc)
+        src/result_verify.cc src/target_rotation.cc src/keyword_manifest.cc
+        src/server_version.cc)
     add_test(NAME generation_policy_unit COMMAND test_generation_policy)
 
     sqlsmith_add_unit_test(test_parser_layer

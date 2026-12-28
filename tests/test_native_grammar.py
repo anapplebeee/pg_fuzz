@@ -392,7 +392,8 @@ def main(argv):
         assert "gt::" in block, family_struct
 
     # Regression: generator hierarchy stays meta_generator -> pg_generator
-    # -> ivory_oracle_generator and meta_generator -> oracle_official_generator.
+    # -> versioned PG generators (higher inherits lower) and
+    # meta_generator -> oracle_official_generator.
     meta_h = (SRC / "meta_generator.hh").read_text(
         encoding="utf-8")
     dialect_h = (SRC / "dialect.hh").read_text(
@@ -404,9 +405,18 @@ def main(argv):
     assert "struct meta_generator {" in meta_h
     assert "virtual generator_kind kind() const = 0;" in meta_h
     assert "struct pg_generator : meta_generator {" in dialect_h
+    assert "struct pg16_generator : pg_generator {" in dialect_h
+    assert "struct pg17_generator : pg16_generator {" in dialect_h
+    assert "struct pg18_generator : pg17_generator {" in dialect_h
+    assert "struct pg19_generator : pg18_generator {" in dialect_h
     assert "struct ivory_oracle_generator : pg_generator {" in ivory_h
     assert "struct oracle_official_generator : meta_generator {" in oracle_h
     assert "struct oracle_official_generator : pg_generator" not in oracle_h
+    postgres_cc = (SRC / "postgres.cc").read_text(encoding="utf-8")
+    assert 'w.exec("select version()")' in postgres_cc
+    assert "parse_server_version(version, parsed_version)" in postgres_cc
+    assert "SHOW server_version_num" not in postgres_cc
+    assert "make_generator(selected_kind, parsed_version)" in postgres_cc
 
     # Regression: DDL CREATE families in test_doing generate their disposable
     # target table/columns directly instead of selecting catalog base tables.

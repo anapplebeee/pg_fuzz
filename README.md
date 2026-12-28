@@ -10,7 +10,7 @@
 | --- | --- |
 | `sqlsmith` (native C++) | Dialect-aware random SQL generator, live lifecycle (`pre_test → doing_test → post_test`), result verification, report/evidence writer and SQL minimizer. |
 | `grammar_ext.*`, `oracle_grammar.cc`, `oracle_official_grammar.cc` | Unified statement-family registry and metadata, IvorySQL-specific and shared Oracle families, and Oracle-official-only syntax families. |
-| `meta_generator.*`, `dialect.*`, `ivory_oracle.*`, `oracle_official.*` | Layered generator policy: `meta_generator` is the dialect-neutral base (`ivory_oracle_generator → pg_generator → meta_generator`, `oracle_official_generator → meta_generator`). Three explicit generator ids: `pg` (`pg_generator`), `ivorysql_oracle` (`ivory_oracle_generator`), `oracle` (`oracle_official_generator`, official-syntax families only, no base PG families). DDL CREATE statements in `test_doing` create disposable target tables/columns with randomized names instead of selecting them from catalog base tables. |
+| `meta_generator.*`, `dialect.*`, `server_version.*`, `ivory_oracle.*`, `oracle_official.*` | Layered generator policy: `meta_generator` is the dialect-neutral base. PostgreSQL version families are ordered so higher version generators inherit from lower ones (`pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator → meta_generator`; higher versions support older syntax and override only version-specific behavior), and are selected from parsed `select version()` output (`16.4` → `pg16`, `19.0` → `pg19`, older/unknown → `pg16`/generic). `ivory_oracle_generator` derives from `pg_generator` (`ivory_oracle_generator → pg_generator → meta_generator`) and reports its IvorySQL version (e.g. `ivorysql_oracle_6.0`); `oracle_official_generator` derives directly from `meta_generator`. Three explicit generator ids: `pg`, `ivorysql_oracle`, `oracle` (official-syntax families only, no base PG families). DDL CREATE statements in `test_doing` create disposable target tables/columns with randomized names instead of selecting them from catalog base tables. |
 | `parser/*` | Optional local SQL syntax-validation layer: `base_parser` abstract interface, `pg_parser` built from PostgreSQL `gram.y/scan.l`, and `ivory_oracle_parser` built from IvorySQL `oracle_parser/ora_gram.y/ora_scan.l`. Two isolated Bison/Flex shared libraries expose a narrow C ABI and run without a database backend. |
 | `live_pretest.*`, `type_value.*`, `package_meta.*`, `postgres.*` | Seeded `pre_test` fixtures in an isolated schema (contract objects, TPC-C style tables and catalog-driven random CREATE/INSERT tables), type-domain literal generation, package source (`pg_package.pkgsrc`) member parsing, and lazy reloading of new tables/routines/types/packages into the generator catalog. |
 | `live_verify.*` | Independent libpq connection checking generated-family semantics against values computed in C++. |
@@ -42,7 +42,7 @@ Core options:
 - `--statement-timeout-ms=N`: per-statement timeout (default 2000 ms); timeouts are classified separately (`57014`).
 - `--subquery-depth=N`: maximum nested subquery/subquery-sublink/derived-table/CTE depth (default 3, hard limit 64).
 - `--grammar-coverage`: print registered families, per-generator grammar coverage (`pg`, `ivorysql_oracle`, `oracle`), feature/risk/autocommit/safe-only metadata, feature matrix and keyword catalogues as JSON, then exit.
-- `--generator=pg|ivorysql_oracle|oracle`: select an explicit generator. Without it, a server reporting `ivorysql.compatible_mode=oracle` selects `ivorysql_oracle`; otherwise `pg`. `oracle` is explicit-only because Oracle grammar cannot be inferred from a PostgreSQL protocol server.
+- `--generator=pg|ivorysql_oracle|oracle`: select an explicit generator. Without it, a server reporting `ivorysql.compatible_mode=oracle` selects `ivorysql_oracle`; otherwise `pg`. `pg` resolves the versioned class from `select version()` (PostgreSQL 16.4 → `pg16`, 19.0 → `pg19`; higher version generators inherit from lower versions so newer syntax layers on older policy); `ivorysql_oracle` also records its IvorySQL version tag. `oracle` is explicit-only because Oracle grammar cannot be inferred from a PostgreSQL protocol server. The selected `generator_version` is written to `summary.json` (`database.generator_version`) and `manifest.json`.
 - `--include-ivory-unsupported`: with `--generator=ivorysql_oracle`, also emit the known-unsupported families/features listed in the IvorySQL support matrix (default: filtered out so they do not dominate unexpected-error counts).
 - `--skip-ivory-unsupported`: valid only with `--generator=oracle`; excludes Oracle families that IvorySQL 6.0 does not accept so the same generated SQL can be run on IvorySQL and real Oracle for behavior comparison.
 - `--minimize=FILE`: delta-debug a failing SQL file against `--target` (same error fingerprint/SQLSTATE predicate, max 300 evaluations) and print the smallest failing SQL.
@@ -246,6 +246,18 @@ The residual non-`ok` records are deliberately exposed with reproducible SQL and
 - `--generator=pg --builtin-sweep --max-seconds=90 --seed=103 --skip-file=docs/skip-known-coredump.list`: the sweep stage executed all 1,811/1,811 targetable built-ins in 352 ms; 29,679 records total with 26,541 `ok`, 3,092 `expected_error`, 45 `environmental_error` (local PG build without libxml: `0A000 unsupported XML feature`), 0 `unexpected_error`, 1 timeout, 2,851 result checks / 0 mismatches, 2,065 repeatability re-executions / 0 mismatches; `pre_test` 34 fixtures, `post_test` clean.
 - `--generator=pg --max-seconds=60 --seed=5555 --skip-file=docs/skip-known-coredump.list`: 20,000 records with 17,860 `ok`, 2,108 `expected_error`, 32 `environmental_error` (same no-libxml build), 0 `unexpected_error`, 0 timeouts, 728 result checks / 0 mismatches, 1,488 repeatability re-executions / 0 mismatches; `pre_test` 36 fixtures, `post_test` clean.
 - Remote full build and `ctest --output-on-failure`: 10/10 tests passed on the final code.
+
+### Versioned generator selection smoke checks (2026-12-28)
+
+`select version()` now drives both PostgreSQL version-family selection and the recorded generator label (no separate `SHOW server_version_num` query):
+
+| Target | `select version()` summary | Selected generator | 20-query check |
+| --- | --- | --- | --- |
+| PostgreSQL 16.4, port 55432 | `PostgreSQL 16.4 ...` | `pg16` | 20 generated/executed, 0 unexpected, 0 mismatches |
+| IvorySQL 6.0 PG mode, port 55433 | `PostgreSQL 19.0 (IvorySQL 6.0) ...` | `pg19` | 20 generated/executed (`--pre-test=0`), 0 unexpected, 0 mismatches |
+| IvorySQL 6.0 Oracle mode, port 55435 | `PostgreSQL 19.0 (IvorySQL 6.0) ...` | `ivorysql_oracle_6.0` | 20 generated/executed, 0 unexpected, 0 mismatches |
+
+The IvorySQL PG-mode default `pre_test` path hit a backend restart during fixture DDL (a database-side failure in an unchanged pre_test code path), so the version-selection smoke check for that port isolated generation with `--pre-test=0`. Unit coverage (`test_generation_policy`) verifies parsing `16.4`/`17.2`/`18.1`/`19.0 (IvorySQL 6.0)` and dispatch to `pg16`/`pg17`/`pg18`/`pg19`; `tests/test_native_grammar.py` verifies the inheritance chain and `select version()` source use.
 
 ## CI matrix, tests and baseline comparison
 

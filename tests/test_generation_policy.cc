@@ -13,6 +13,7 @@
 #include "family_scheduler.hh"
 #include "query_budget.hh"
 #include "result_verify.hh"
+#include "server_version.hh"
 #include "sql_shape.hh"
 #include "target_rotation.hh"
 
@@ -300,6 +301,55 @@ void test_result_verify()
   assert(detail.find("re-execution failed") != std::string::npos);
 }
 
+void test_server_version_selection()
+{
+  server_version_info pg16;
+  assert(parse_server_version(
+      "PostgreSQL 16.4 on x86_64-pc-linux-gnu, compiled by gcc 13.2.0, "
+      "64-bit", pg16));
+  assert(pg16.major == 16 && pg16.minor == 4 && pg16.patch == 0);
+  assert(pg16.version_num == 160004);
+  assert(!pg16.has_ivorysql());
+  assert(select_pg_generator_version(pg16) == pg_generator_version::pg16);
+  assert(std::string(pg_generator_version_name(
+             select_pg_generator_version(pg16))) == "pg16");
+
+  server_version_info pg17;
+  assert(parse_server_version("PostgreSQL 17.2 on x86_64-pc-linux-gnu", pg17));
+  assert(pg17.version_num == 170002);
+  assert(select_pg_generator_version(pg17) == pg_generator_version::pg17);
+
+  server_version_info pg18;
+  assert(parse_server_version("PostgreSQL 18.1 on x86_64-pc-linux-gnu", pg18));
+  assert(pg18.version_num == 180001);
+  assert(select_pg_generator_version(pg18) == pg_generator_version::pg18);
+
+  server_version_info ivory19;
+  assert(parse_server_version(
+      "PostgreSQL 19.0 (IvorySQL 6.0) on x86_64-pc-linux-gnu, compiled by "
+      "gcc 13.2.0, 64-bit", ivory19));
+  assert(ivory19.major == 19 && ivory19.minor == 0);
+  assert(ivory19.version_num == 190000);
+  assert(ivory19.has_ivorysql());
+  assert(ivory19.ivorysql_major == 6 && ivory19.ivorysql_minor == 0);
+  assert(ivory19.ivorysql_version_num == 60000);
+  assert(select_pg_generator_version(ivory19) == pg_generator_version::pg19);
+  assert(std::string(pg_generator_version_name(
+             select_pg_generator_version(ivory19))) == "pg19");
+
+  server_version_info old;
+  assert(parse_server_version("PostgreSQL 15.6 on x86_64-pc-linux-gnu", old));
+  assert(old.version_num == 150006);
+  assert(select_pg_generator_version(old) == pg_generator_version::pg16);
+
+  server_version_info invalid;
+  assert(!parse_server_version("not a version string", invalid));
+  assert(select_pg_generator_version(invalid) ==
+         pg_generator_version::generic);
+  assert(std::string(pg_generator_version_name(
+             select_pg_generator_version(invalid))) == "pg");
+}
+
 } // namespace
 
 int main()
@@ -309,6 +359,7 @@ int main()
   test_family_scheduler();
   test_target_rotation();
   test_result_verify();
+  test_server_version_selection();
   std::cout << "generation policy tests passed" << std::endl;
   return 0;
 }

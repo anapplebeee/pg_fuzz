@@ -136,6 +136,7 @@ try {
   cfg.target_sanitized = "host=h password=secret user=u";
   cfg.database_name = "pg_fuzz_test";
   cfg.server_version = "16.4";
+  cfg.generator_version = "pg16";
   cfg.evidence_root = root;
   cfg.fail_on_unexpected = true;
   cfg.initial_rng_state = "17 4242 1";
@@ -220,6 +221,8 @@ try {
   require(rep.result_mismatches() == 1, "reporter result mismatch count");
   require(rep.exit_code() == 1, "fail-on-unexpected exit code");
   require(contains(summary, "\"unexpected_errors\": 4"), "summary unexpected");
+  require(contains(summary, "\"generator_version\": \"pg16\""),
+          "summary generator version");
   require(contains(summary, "\"unique_errors\": 4"), "summary unique errors");
   require(contains(summary, "\"classification\": \"parser_error\""),
           "parser error classification");

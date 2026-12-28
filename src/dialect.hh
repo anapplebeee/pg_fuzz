@@ -3,12 +3,16 @@
 ///
 /// Statement productions stay shared.  Dialect-specific policy is expressed
 /// through the meta_generator hierarchy:
+///   meta_generator -> pg_generator -> pg16_generator -> pg17_generator
+///     -> pg18_generator -> pg19_generator
 ///   meta_generator -> pg_generator -> ivory_oracle_generator
 ///   meta_generator -> oracle_official_generator
 ///
-/// PostgreSQL generation is the base dialect implementation; IvorySQL Oracle
-/// compatibility only overrides the points where its grammar or runtime
-/// semantics differ.
+/// PostgreSQL generation is the base dialect implementation.  Higher server
+/// versions inherit from lower version generators because newer PostgreSQL
+/// releases support the older syntax; a higher version overrides only the
+/// behavior it needs to change or extend.  IvorySQL Oracle compatibility only
+/// overrides the points where its grammar or runtime semantics differ.
 
 #ifndef DIALECT_HH
 #define DIALECT_HH
@@ -29,6 +33,26 @@ struct pg_generator : meta_generator {
   bool allow_merge_delete_or_nothing() const override { return true; }
 
   std::string type_load_query() const override;
+};
+
+/// PostgreSQL version families.  Higher versions inherit from lower versions:
+/// pg19 -> pg18 -> pg17 -> pg16 -> pg_generator.  Newer PostgreSQL releases
+/// support all older syntax, so each higher family inherits the lower family
+/// policy and overrides/adds only version-specific behavior.
+struct pg16_generator : pg_generator {
+  std::string version_tag() const override { return "pg16"; }
+};
+
+struct pg17_generator : pg16_generator {
+  std::string version_tag() const override { return "pg17"; }
+};
+
+struct pg18_generator : pg17_generator {
+  std::string version_tag() const override { return "pg18"; }
+};
+
+struct pg19_generator : pg18_generator {
+  std::string version_tag() const override { return "pg19"; }
 };
 
 #endif

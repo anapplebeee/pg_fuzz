@@ -10,7 +10,7 @@
 | --- | --- |
 | `sqlsmith` 原生 C++ 主程序 | 方言感知的随机 SQL 生成、真库生命周期（`pre_test → doing_test → post_test`）、结果核验、证据/报告输出和 SQL 最小化。 |
 | `grammar_ext.*`、`oracle_grammar.cc`、`oracle_official_grammar.cc` | 统一语句家族注册与元数据、IvorySQL 专有与共享 Oracle 家族，以及 Oracle 官方语法专属家族。 |
-| `meta_generator.*`、`dialect.*`、`ivory_oracle.*`、`oracle_official.*` | 分层生成器策略：`meta_generator` 是方言无关基类（`ivory_oracle_generator → pg_generator → meta_generator`，`oracle_official_generator → meta_generator`）。三个显式生成器：`pg`（`pg_generator`）、`ivorysql_oracle`（`ivory_oracle_generator`）、`oracle`（`oracle_official_generator`，仅官方语法家族，不含 PG 基础家族）。`test_doing` 的 DDL CREATE 语句使用随机生成的临时目标表/列，不再从系统表基表中选取。 |
+| `meta_generator.*`、`dialect.*`、`server_version.*`、`ivory_oracle.*`、`oracle_official.*` | 分层生成器策略：`meta_generator` 是方言无关基类。PostgreSQL 版本家族按高版本继承低版本组织（`pg19_generator → pg18_generator → pg17_generator → pg16_generator → pg_generator → meta_generator`；高版本支持低版本语法，仅覆盖版本差异），由解析后的 `select version()` 输出自动选择（`16.4` → `pg16`、`19.0` → `pg19`，更低或未知版本回退到 `pg16`/通用基类）。`ivory_oracle_generator` 继承 `pg_generator`（`ivory_oracle_generator → pg_generator → meta_generator`），并记录 IvorySQL 版本标签（如 `ivorysql_oracle_6.0`）；`oracle_official_generator` 直接继承 `meta_generator`。三个显式生成器：`pg`、`ivorysql_oracle`、`oracle`（仅官方语法家族，不含 PG 基础家族）。`test_doing` 的 DDL CREATE 语句使用随机生成的临时目标表/列，不再从系统表基表中选取。 |
 | `parser/*` | 可选的本地 SQL 语法校验层：抽象基类 `base_parser`、基于 PostgreSQL `gram.y/scan.l` 的 `pg_parser`、基于 IvorySQL `oracle_parser/ora_gram.y/ora_scan.l` 的 `ivory_oracle_parser`。两个独立的 Bison/Flex 共享库通过窄 C ABI 暴露单一入口，不连接数据库即可运行。 |
 | `live_pretest.*`、`type_value.*`、`package_meta.*`、`postgres.*` | 基于 `--seed` 的隔离 schema 夹具（契约对象、TPC-C 风格表、目录驱动的随机 CREATE/INSERT 表）、按类型值域生成随机字面量、`pg_package.pkgsrc` 成员解析，以及将新表/类型/例程/package 重新加载进生成器目录并重建索引。 |
 | `live_verify.*` | 独立 libpq 连接，按 seed 在 C++ 计算期望值并核验生成语义。 |
@@ -40,7 +40,7 @@
 - `--statement-timeout-ms=N`：语句超时（默认 2000ms），超时归类为 `timeout`。
 - `--subquery-depth=N`：最大子查询/子链接/派生表/CTE 嵌套深度（默认 3，硬上限 64）。
 - `--grammar-coverage`：以 JSON 输出注册家族、按生成器分列的**静态注册表元数据**（`pg`、`ivorysql_oracle`、`oracle`）、feature/risk/autocommit/safe-only 元数据、feature matrix 与关键字清单；其中 `coverage_semantics.runtime_measured=false`，这些计数不代表执行覆盖率。
-- `--generator=pg|ivorysql_oracle|oracle`：显式选择生成器。不指定时，服务端报告 `ivorysql.compatible_mode=oracle` 则选择 `ivorysql_oracle`，否则选择 `pg`；`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。
+- `--generator=pg|ivorysql_oracle|oracle`：显式选择生成器。不指定时，服务端报告 `ivorysql.compatible_mode=oracle` 则选择 `ivorysql_oracle`，否则选择 `pg`。`pg` 会根据 `select version()` 解析结果选择版本化生成器（PostgreSQL 16.4 → `pg16`、19.0 → `pg19`；高版本生成器继承低版本，在低版本策略上只覆盖版本差异）；`ivorysql_oracle` 同时记录 IvorySQL 版本标签。`oracle` 必须显式指定，不能从 PostgreSQL 协议服务端自动推断。选中的 `generator_version` 写入 `summary.json`（`database.generator_version`）与 `manifest.json`。
 - `--include-ivory-unsupported`：配合 `ivorysql_oracle` 时显式生成支持矩阵中的已知不支持家族（默认过滤，避免刷屏和淹没真实缺陷）。
 - `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
@@ -241,6 +241,18 @@ python3 tools/coverage_report.py --dialect ivorysql_oracle \
 - `--generator=pg --builtin-sweep --max-seconds=90 --seed=103 --skip-file=docs/skip-known-coredump.list`：sweep 阶段在 352 ms 内执行全部 1,811/1,811 个 targetable 内置目标；共 29,679 条，其中 `ok=26,541`、`expected_error=3,092`、`environmental_error=45`（本机 PG 构建未启用 libxml 的 `0A000 unsupported XML feature`）、`unexpected_error=0`、`timeout=1`、result checks 2,851/0 不一致、repeatability 2,065/0 不一致；`pre_test` 34 个夹具，`post_test` 清理干净。
 - `--generator=pg --max-seconds=60 --seed=5555 --skip-file=docs/skip-known-coredump.list`：20,000 条，其中 `ok=17,860`、`expected_error=2,108`、`environmental_error=32`（同为无 libxml 环境）、`unexpected_error=0`、`timeout=0`、result checks 728/0 不一致、repeatability 1,488/0 不一致；`pre_test` 36 个夹具，`post_test` 清理干净。
 - 最终代码远端完整构建通过，`ctest --output-on-failure` 10/10 通过。
+
+### 版本化生成器选择冒烟验证（2026-12-28）
+
+现在由 `select version()` 同时驱动 PostgreSQL 版本家族选择和报告中的生成器标签（不再执行单独的 `SHOW server_version_num` 查询）：
+
+| 目标 | `select version()` 摘要 | 选中的生成器 | 20 条查询检查 |
+| --- | --- | --- | --- |
+| PostgreSQL 16.4，端口 55432 | `PostgreSQL 16.4 ...` | `pg16` | 生成/执行 20 条，0 unexpected，0 mismatch |
+| IvorySQL 6.0 PG 模式，端口 55433 | `PostgreSQL 19.0 (IvorySQL 6.0) ...` | `pg19` | 生成/执行 20 条（`--pre-test=0`），0 unexpected，0 mismatch |
+| IvorySQL 6.0 Oracle 模式，端口 55435 | `PostgreSQL 19.0 (IvorySQL 6.0) ...` | `ivorysql_oracle_6.0` | 生成/执行 20 条，0 unexpected，0 mismatch |
+
+IvorySQL PG 模式默认 `pre_test` 路径在构造夹具 DDL 时出现一次数据库后端重启（属于未改动的 `pre_test` 代码路径），因此该端口的版本选择冒烟验证使用 `--pre-test=0` 隔离生成器检查。单测（`test_generation_policy`）覆盖 `16.4`/`17.2`/`18.1`/`19.0 (IvorySQL 6.0)` 的解析与 `pg16`/`pg17`/`pg18`/`pg19` 分发；`tests/test_native_grammar.py` 验证继承链及 `select version()` 版本来源。
 
 ## CI 矩阵、测试与基线对比
 

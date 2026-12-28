@@ -4,7 +4,15 @@
 /// Generator ownership hierarchy:
 ///   meta_generator
 ///     ├── pg_generator ── ivory_oracle_generator
+///     │     └── pg16_generator
+///     │           └── pg17_generator
+///     │                 └── pg18_generator
+///     │                       └── pg19_generator
 ///     └── oracle_official_generator
+///
+/// Higher PostgreSQL versions inherit from lower versions because newer
+/// releases keep older syntax; they override only version-specific behavior.
+/// Selection uses the server version parsed from `select version()`.
 ///
 /// meta_generator owns only cross-dialect plumbing (catalog binding, cast
 /// policy dispatch and conservative defaults).  PostgreSQL policy lives in
@@ -15,6 +23,8 @@
 
 #include <memory>
 #include <string>
+
+#include "server_version.hh"
 
 struct sqltype;
 struct op;
@@ -34,7 +44,20 @@ struct meta_generator {
   const schema *bound_schema = nullptr;
   void bind_schema(const schema *s) { bound_schema = s; }
 
+  /// Parsed `select version()` data used for versioned generator selection
+  /// and for version-aware behavior inside the generator hierarchy.
+  void set_server_version(const server_version_info &version) {
+    server_version_ = version;
+  }
+  const server_version_info &server_version() const { return server_version_; }
+
   virtual generator_kind kind() const = 0;
+  /// Version family label reported in run metadata, e.g. "pg16" or
+  /// "ivorysql_oracle_6.0".  Generic fallback generators return the dialect
+  /// kind name.
+  virtual std::string version_tag() const {
+    return generator_kind_name(kind());
+  }
   virtual bool include_base_families() const { return true; }
   virtual bool oracle_mode() const { return false; }
   virtual bool supports_oracle_family() const { return false; }
@@ -81,11 +104,18 @@ struct meta_generator {
   virtual std::string sequence_no_cycle_clause() const {
     return "no cycle";
   }
+
+private:
+  server_version_info server_version_;
 };
 
 /// Shared cast policy used by pg_generator and the Oracle generators.
 bool dialect_cast_allowed(sqltype *from, sqltype *to, bool oracle);
 
-std::shared_ptr<meta_generator> make_generator(generator_kind kind);
+/// Factory selecting a versioned generator from `select version()` info.
+/// `pg` dispatches to pg19/pg18/pg17/pg16 (older/unknown major falls back to
+/// pg16); other kinds ignore the version for dispatch but still receive it.
+std::shared_ptr<meta_generator> make_generator(generator_kind kind,
+                                               const server_version_info &version);
 
 #endif

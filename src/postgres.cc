@@ -1,6 +1,7 @@
 #include "postgres.hh"
 #include "config.h"
 #include "package_meta.hh"
+#include "server_version.hh"
 #include "skip_filter.hh"
 #include <algorithm>
 #include <cctype>
@@ -388,28 +389,30 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   c.set_variable("application_name", "'" PACKAGE "::schema'");
 
   pqxx::work w(c);
-  generator = std::make_shared<pg_generator>();
   pqxx::result r = w.exec("select version()");
   version = r[0][0].as<string>();
-
-  r = w.exec("SHOW server_version_num");
-  version_num = r[0][0].as<int>();
+  server_version_info parsed_version;
+  if (!parse_server_version(version, parsed_version))
+    throw runtime_error("cannot parse server version from select version(): " +
+                        version);
+  version_num = parsed_version.version_num;
 
   r = w.exec("select coalesce(current_setting('ivorysql.compatible_mode', true), ''), "
              "pg_is_in_recovery()");
+  generator_kind selected_kind = generator_kind::pg;
   if (!r.empty()) {
     string mode = r[0][0].as<string>();
     string recovery = r[0][1].as<string>();
     in_recovery = (recovery == "t" || recovery == "true" || recovery == "1");
     if (mode == "oracle")
-      generator = make_generator(generator_kind::ivorysql_oracle);
+      selected_kind = generator_kind::ivorysql_oracle;
   }
   if (!generator_override.empty()) {
-    generator_kind requested = generator_kind::pg;
-    if (!parse_generator_kind(generator_override, requested))
+    if (!parse_generator_kind(generator_override, selected_kind))
       throw runtime_error("unknown generator: " + generator_override);
-    generator = make_generator(requested);
   }
+  generator = make_generator(selected_kind, parsed_version);
+  cerr << "Generator: " << generator->version_tag() << endl;
 
   // address the schema change in postgresql 11 that replaced proisagg and proiswindow with prokind
   string procedure_is_aggregate = version_num < 110000 ? "proisagg" : "prokind = 'a'";

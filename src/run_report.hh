@@ -97,6 +97,7 @@ struct run_config {
   std::string database_name;
   std::string server_version;
   std::string compatible_mode;
+  std::string generator_version; ///< selected versioned generator label
   long max_queries = -1;
   long max_seconds = -1;
   int subquery_depth = 3;

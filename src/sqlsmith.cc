@@ -234,13 +234,31 @@ void collect_database_metadata(shared_ptr<schema> schema, string &db_name,
   if (auto sp = dynamic_pointer_cast<schema_pqxx>(schema)) {
     try {
       pqxx::work w(sp->c);
-      pqxx::result r = w.exec(
-          "select current_database(), current_setting('server_version'), "
-          "coalesce(current_setting('ivorysql.compatible_mode', true), '')");
-      if (!r.empty()) {
-        db_name = r[0][0].as<string>();
-        server_version = r[0][1].as<string>();
-        compat_mode = r[0][2].as<string>();
+      if (schema->generator &&
+          schema->generator->kind() == generator_kind::opengauss) {
+        // openGauss 9.2-based catalog/server lacks current_setting(text,bool).
+        pqxx::result r = w.exec(
+            "select current_database(), current_setting('server_version')");
+        if (!r.empty()) {
+          db_name = r[0][0].as<string>();
+          server_version = r[0][1].as<string>();
+        }
+        try {
+          pqxx::result mr =
+              w.exec("select current_setting('sql_compatibility')");
+          if (!mr.empty())
+            compat_mode = mr[0][0].as<string>();
+        } catch (const std::exception &) {
+        }
+      } else {
+        pqxx::result r = w.exec(
+            "select current_database(), current_setting('server_version'), "
+            "coalesce(current_setting('ivorysql.compatible_mode', true), '')");
+        if (!r.empty()) {
+          db_name = r[0][0].as<string>();
+          server_version = r[0][1].as<string>();
+          compat_mode = r[0][2].as<string>();
+        }
       }
     } catch (const std::exception &e) {
       cerr << "warning: could not query database metadata: " << e.what()
@@ -380,7 +398,7 @@ int main(int argc, char *argv[])
       "    --allow-database=NAME comma-separated exact database names for the gate" << endl <<
       "    --statement-timeout-ms=N override DUT statement_timeout (default 2000)" << endl <<
       "    --minimize=FILE      minimize a failing SQL file against --target and exit" << endl <<
-      "    --generator=NAME     select generator: pg | ivorysql_oracle | oracle" << endl <<
+      "    --generator=NAME     select generator: pg | ivorysql_oracle | opengauss | oracle" << endl <<
       "    --skip-ivory-unsupported with --generator=oracle, skip families IvorySQL does not support" << endl <<
       "    --include-ivory-unsupported with --generator=ivorysql_oracle, also emit known-unsupported families for probing" << endl <<
       "    --legacy-self-check  re-enable fixed-expectation self-check families (disabled by default)" << endl <<
@@ -436,7 +454,7 @@ int main(int argc, char *argv[])
     generator_kind parsed_kind = generator_kind::pg;
     if (!parse_generator_kind(generator_override, parsed_kind)) {
       cerr << "invalid --generator value '" << generator_override
-           << "' (expected pg, ivorysql_oracle or oracle)" << endl;
+           << "' (expected pg, ivorysql_oracle, opengauss or oracle)" << endl;
       return 1;
     }
   }
@@ -465,6 +483,12 @@ int main(int argc, char *argv[])
   if (parser_mode != parser_run_mode::off &&
       (options.count("sqlite") || options.count("monetdb"))) {
     cerr << "--parser is only supported for PostgreSQL/IvorySQL targets" << endl;
+    return 1;
+  }
+  if (parser_mode != parser_run_mode::off &&
+      (generator_override == "opengauss" || generator_override == "oracle")) {
+    cerr << "--parser is not available for --generator=" << generator_override
+         << " (supported generators: pg, ivorysql_oracle)" << endl;
     return 1;
   }
 
@@ -770,6 +794,9 @@ int main(int argc, char *argv[])
         dialect = "monetdb";
       else if (schema->generator && schema->generator->kind() == generator_kind::oracle)
         dialect = "oracle";
+      else if (schema->generator &&
+               schema->generator->kind() == generator_kind::opengauss)
+        dialect = "opengauss";
       else if (oracle_mode)
         dialect = "ivory-oracle";
 
@@ -789,8 +816,10 @@ int main(int argc, char *argv[])
           parser_dialect = pgfuzz::parser_dialect::ivorysql_oracle;
           break;
         case generator_kind::oracle:
-          cerr << "--parser is not available for --generator=oracle "
-                  "(supported generators: pg, ivorysql_oracle)"
+        case generator_kind::opengauss:
+          cerr << "--parser is not available for --generator="
+               << generator_kind_name(schema->generator->kind())
+                  << " (supported generators: pg, ivorysql_oracle)"
                << endl;
           return 1;
         }
@@ -1072,7 +1101,9 @@ int main(int argc, char *argv[])
             snapshot_from_schema(*schema);
         pretest_result = live_pretest::run(
             static_cast<uint64_t>(seed), oracle_mode, test_schema,
-            exec_ddl, refresh, &snapshot);
+            exec_ddl, refresh, &snapshot,
+            schema->generator &&
+                schema->generator->kind() == generator_kind::opengauss);
         if (!reporter.run_dir().empty() && !pretest_result.created.empty()) {
           pre_test_fixture_sql_path =
               reporter.run_dir() + "/pre_test_fixture.sql";

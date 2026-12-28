@@ -45,6 +45,7 @@ def main(argv):
     assert semantics["runtime_measured"] is False, semantics
     assert "coverage_report.py" in semantics["explanation"], semantics
     assert data["denominators"]["postgresql16_gram_y_stmt"] == 124
+    assert data["denominators"]["opengauss_gram_y_stmt"] == 197
     assert data["denominators"]["ivorysql6_gram_y_stmt"] == 125
     assert data["denominators"]["ivorysql6_oracle_ora_gram_y_stmt"] == 129
     families = data["families"]
@@ -113,7 +114,8 @@ def main(argv):
     assert all("grammar_rule" in f and f["grammar_rule"] for f in families)
     assert all(isinstance(f["generators"], list) and f["generators"]
                for f in families)
-    assert all(set(f["generators"]) <= {"pg", "ivorysql_oracle", "oracle"}
+    assert all(set(f["generators"]) <=
+               {"pg", "opengauss", "ivorysql_oracle", "oracle"}
                for f in families)
     family_by_name = {f["name"]: f for f in families}
     syntax_only = {f["name"] for f in families if f["syntax_only"]}
@@ -124,16 +126,25 @@ def main(argv):
     assert data["live_emittable_families"] == len(families) - len(syntax_only)
 
     generators = data["generators"]
-    assert set(generators) == {"pg", "ivorysql_oracle", "oracle"}, sorted(generators)
+    assert set(generators) == {"pg", "opengauss", "ivorysql_oracle", "oracle"}, \
+        sorted(generators)
     pg = generators["pg"]
+    og = generators["opengauss"]
     iv = generators["ivorysql_oracle"]
     ora = generators["oracle"]
     assert pg["denominator_key"] == "postgresql16_gram_y_stmt"
+    assert og["denominator_key"] == "opengauss_gram_y_stmt"
     assert iv["denominator_key"] == "ivorysql6_oracle_ora_gram_y_stmt"
     assert pg["statement_production_denominator"] == 124
+    assert og["statement_production_denominator"] == 197
     assert iv["statement_production_denominator"] == 129
     assert pg["supported_statement_productions"] == 124
     assert pg["live_emittable_statement_productions"] == 120
+    assert og["registered_families"] == 129
+    assert og["live_emittable_families"] == 126
+    assert og["default_scheduled_families"] == 126
+    assert og["supported_statement_productions"] == 111
+    assert og["live_emittable_statement_productions"] == 108
     assert iv["supported_statement_productions"] == 129
     assert iv["live_emittable_statement_productions"] == 125
     assert pg["registered_families"] == 144
@@ -146,6 +157,7 @@ def main(argv):
     assert iv["legacy_self_check_disabled_families"] == 5
     assert ora["registered_families"] == 74
     assert ora["live_emittable_families"] == 74
+    assert og["runtime_coverage"] == "NOT_MEASURED"
     assert pg["runtime_coverage"] == "NOT_MEASURED"
     assert iv["runtime_coverage"] == "NOT_MEASURED"
     assert ora["statement_production_coverage"] == \
@@ -154,15 +166,25 @@ def main(argv):
 
     gen_names = {
         g: {f["name"] for f in families if g in f["generators"]}
-        for g in ("pg", "ivorysql_oracle", "oracle")
+        for g in ("pg", "opengauss", "ivorysql_oracle", "oracle")
     }
     assert len(gen_names["pg"]) == pg["registered_families"]
+    assert len(gen_names["opengauss"]) == og["registered_families"]
     assert len(gen_names["ivorysql_oracle"]) == iv["registered_families"]
     assert len(gen_names["oracle"]) == ora["registered_families"]
     assert pg["live_emittable_families"] == len(gen_names["pg"] - syntax_only)
+    assert og["live_emittable_families"] == len(gen_names["opengauss"] - syntax_only)
     assert iv["live_emittable_families"] == len(
         gen_names["ivorysql_oracle"] - syntax_only)
     assert ora["live_emittable_families"] == len(gen_names["oracle"] - syntax_only)
+    opengauss_filtered = {
+        "alter_collation", "alter_object_depends", "alter_operator",
+        "alter_statistics", "alter_tablespace", "alter_type_set",
+        "create_policy", "alter_policy", "rls_policy_lifecycle",
+        "create_statistics", "create_transform", "drop_transform",
+        "import_foreign_schema", "partitioned_table_lifecycle", "call",
+    }
+    assert gen_names["pg"] - gen_names["opengauss"] == opengauss_filtered
     # PostgreSQL-only families (partitioned tables/RLS lifecycle scenarios)
     # are intentionally absent from the Oracle-compatible registry.
     pg_only = {"partitioned_table_lifecycle", "rls_policy_lifecycle",
@@ -200,10 +222,23 @@ def main(argv):
 
     productions = data["productions"]
     assert all("generators" in p for p in productions)
+    opengauss_rule_override = {
+        "create_assertion": "CreateAssertStmt",
+        "create_dependency_lifecycle": "CreateStmt",
+    }
     for p in productions:
-        expected_gens = [g for g in ("pg", "ivorysql_oracle", "oracle")
-                         if any(g in family_by_name[name]["generators"]
-                                for name in p["families"])]
+        assert "opengauss" in p
+        expected_gens = []
+        for g in ("pg", "opengauss", "ivorysql_oracle", "oracle"):
+            for name in p["families"]:
+                f = family_by_name[name]
+                if g not in f["generators"]:
+                    continue
+                rule = (opengauss_rule_override.get(name, f["grammar_rule"])
+                        if g == "opengauss" else f["grammar_rule"])
+                if rule == p["name"]:
+                    expected_gens.append(g)
+                    break
         assert p["generators"] == expected_gens, (
             p["name"], p["generators"], expected_gens)
 
@@ -220,15 +255,25 @@ def main(argv):
         return out
 
     pg_supported = prod_names("postgresql16", "pg")
+    og_supported = prod_names("opengauss", "opengauss")
     iv_supported = prod_names("ivorysql6_oracle", "ivorysql_oracle")
     pg_live = prod_names("postgresql16", "pg", live=True)
+    og_live = prod_names("opengauss", "opengauss", live=True)
     iv_live = prod_names("ivorysql6_oracle", "ivorysql_oracle", live=True)
     assert len(pg_supported) == pg["supported_statement_productions"]
+    assert len(og_supported) == og["supported_statement_productions"]
     assert len(iv_supported) == iv["supported_statement_productions"]
     assert len(pg_live) == pg["live_emittable_statement_productions"]
+    assert len(og_live) == og["live_emittable_statement_productions"]
     assert len(iv_live) == iv["live_emittable_statement_productions"]
     assert len(pg_supported) == 124
+    assert len(og_supported) == 111
     assert len(iv_supported) == 129
+    assert "CreateStmt" in og_supported
+    assert "CreateAssertStmt" in og_supported
+    assert "CreateAsStmt" in og_supported
+    assert "CreatePolicyStmt" not in og_supported
+    assert "CreateAssertionStmt" not in og_supported
     assert not [p["name"] for p in productions
                 if p["postgresql16"] and "pg" not in p["generators"]], \
         "uncovered PostgreSQL productions by pg generator"
@@ -402,9 +447,13 @@ def main(argv):
         encoding="utf-8")
     oracle_h = (SRC / "oracle_official.hh").read_text(
         encoding="utf-8")
+    opengauss_h = (SRC / "opengauss.hh").read_text(
+        encoding="utf-8")
     assert "struct meta_generator {" in meta_h
     assert "virtual generator_kind kind() const = 0;" in meta_h
     assert "struct pg_generator : meta_generator {" in dialect_h
+    assert "struct opengauss_generator : pg_generator {" in opengauss_h
+    assert "struct opengauss_generator" not in dialect_h
     assert "struct pg16_generator : pg_generator {" in dialect_h
     assert "struct pg17_generator : pg16_generator {" in dialect_h
     assert "struct pg18_generator : pg17_generator {" in dialect_h
@@ -481,6 +530,7 @@ def main(argv):
 
     print("native grammar coverage OK: families=%d live=%d "
           "pg=%d/%d (live %d, families %d) "
+          "opengauss=%d/%d (live %d, families %d) "
           "ivorysql_oracle=%d/%d (live %d, families %d) "
           "oracle=official_families %d (additions %d, skip_ivory %d) "
           "keywords=%d/%d/%d (coverage NOT_MEASURED)" % (
@@ -490,6 +540,10 @@ def main(argv):
               pg["statement_production_denominator"],
               pg["live_emittable_statement_productions"],
               pg["registered_families"],
+              og["supported_statement_productions"],
+              og["statement_production_denominator"],
+              og["live_emittable_statement_productions"],
+              og["registered_families"],
               iv["supported_statement_productions"],
               iv["statement_production_denominator"],
               iv["live_emittable_statement_productions"],

@@ -5,6 +5,7 @@
 /// through the meta_generator hierarchy:
 ///   meta_generator -> pg_generator -> pg16_generator -> pg17_generator
 ///     -> pg18_generator -> pg19_generator -> ivory6_oracle_generator
+///   meta_generator -> pg_generator -> opengauss_generator
 ///   meta_generator -> oracle_official_generator
 ///
 /// PostgreSQL generation is the base dialect implementation.  Higher server
@@ -13,7 +14,9 @@
 /// behavior it needs to change or extend.  IvorySQL 6.0 is based on
 /// PostgreSQL 19, so ivory6_oracle_generator derives from pg19_generator and
 /// only overrides the points where its Oracle compatibility grammar or
-/// runtime semantics differ.
+/// runtime semantics differ.  openGauss forked PostgreSQL 9.2 and has a much
+/// larger divergence, so opengauss_generator derives directly from
+/// pg_generator and overrides its own grammar/catalog policy.
 
 #ifndef DIALECT_HH
 #define DIALECT_HH
@@ -32,6 +35,20 @@ struct pg_generator : meta_generator {
   bool allow_multiple_merge_when() const override { return true; }
   bool allow_merge_when_condition() const override { return true; }
   bool allow_merge_delete_or_nothing() const override { return true; }
+  bool allow_analyze_options() const override { return true; }
+  bool allow_vacuum_disable_page_skipping() const override { return true; }
+  bool allow_event_trigger_rename() const override { return true; }
+  bool allow_publication_truncate() const override { return true; }
+  bool allow_create_table_am() const override { return true; }
+  bool allow_publication_columns() const override { return true; }
+  bool allow_publication_rename() const override { return true; }
+  bool allow_alter_system_reset() const override { return true; }
+  bool allow_database_allow_connections() const override { return true; }
+  bool allow_alter_subscription_refresh() const override { return true; }
+  bool allow_subscription_connect_option() const override { return true; }
+  bool allow_role_superuser_options() const override { return true; }
+  bool allow_drop_database_force() const override { return true; }
+  bool allow_trigger_or_replace() const override { return true; }
 
   std::string type_load_query() const override;
 };

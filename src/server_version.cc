@@ -55,8 +55,50 @@ int pg_version_num(int major, int minor, int patch)
 
 int semantic_version_num(int major, int minor, int patch)
 {
-  // Application-style semantic version number for IvorySQL (6.0.0 -> 60000).
+  // Application-style semantic version number (IvorySQL 6.0.0 -> 60000,
+  // openGauss 7.0.0 -> 70000).
   return major * 10000 + minor * 100 + patch;
+}
+
+size_t find_case_insensitive(const std::string &text, const char *needle,
+                             size_t start = 0)
+{
+  const std::string n(needle);
+  if (n.empty() || start >= text.size())
+    return std::string::npos;
+  for (size_t i = start; i + n.size() <= text.size(); ++i) {
+    size_t j = 0;
+    while (j < n.size() &&
+           std::tolower(static_cast<unsigned char>(text[i + j])) ==
+               std::tolower(static_cast<unsigned char>(n[j])))
+      ++j;
+    if (j == n.size())
+      return i;
+  }
+  return std::string::npos;
+}
+
+bool parse_opengauss_fields(const std::string &text, server_version_info &out)
+{
+  size_t pos = find_case_insensitive(text, "opengauss");
+  if (pos == std::string::npos)
+    return false;
+  out.open_gauss_marker = true;
+  size_t i = pos + std::string("opengauss").size();
+  while (i < text.size() &&
+         (std::isspace(static_cast<unsigned char>(text[i])) ||
+          text[i] == '-' || text[i] == '_'))
+    ++i;
+  int parts[3] = {0, 0, 0};
+  size_t end = 0;
+  if (!parse_version_parts(text, i, parts, &end))
+    return true;
+  out.opengauss_major = parts[0];
+  out.opengauss_minor = parts[1];
+  out.opengauss_patch = parts[2];
+  out.opengauss_version_num =
+      semantic_version_num(parts[0], parts[1], parts[2]);
+  return true;
 }
 
 } // namespace
@@ -67,9 +109,11 @@ bool parse_server_version(const std::string &version_output,
   out = server_version_info();
   out.raw = version_output;
 
+  const bool has_opengauss = parse_opengauss_fields(version_output, out);
+
   size_t pos = version_output.find("PostgreSQL");
   if (pos == std::string::npos)
-    return false;
+    return has_opengauss;
   pos += std::string("PostgreSQL").size();
   while (pos < version_output.size() &&
          std::isspace(static_cast<unsigned char>(version_output[pos])))
@@ -80,12 +124,12 @@ bool parse_server_version(const std::string &version_output,
   int parts[3] = {0, 0, 0};
   size_t end = 0;
   if (!parse_version_parts(version_output, pos, parts, &end))
-    return false;
+    return has_opengauss;
   out.major = parts[0];
   out.minor = parts[1];
   out.patch = parts[2];
   if (out.major <= 0)
-    return false;
+    return has_opengauss;
   // PostgreSQL >= 10 uses major/minor only; pg_version_num matches SHOW
   // server_version_num for all supported versions.
   out.version_num = pg_version_num(out.major, out.minor, out.patch);
@@ -109,6 +153,30 @@ bool parse_server_version(const std::string &version_output,
     }
   }
   return out.valid();
+}
+
+bool parse_opengauss_version(const std::string &version_text,
+                             server_version_info &out)
+{
+  out = server_version_info();
+  out.raw = version_text;
+  if (parse_opengauss_fields(version_text, out))
+    return out.has_opengauss();
+  size_t i = 0;
+  while (i < version_text.size() &&
+         std::isspace(static_cast<unsigned char>(version_text[i])))
+    ++i;
+  int parts[3] = {0, 0, 0};
+  size_t end = 0;
+  if (!parse_version_parts(version_text, i, parts, &end))
+    return false;
+  out.open_gauss_marker = true;
+  out.opengauss_major = parts[0];
+  out.opengauss_minor = parts[1];
+  out.opengauss_patch = parts[2];
+  out.opengauss_version_num =
+      semantic_version_num(parts[0], parts[1], parts[2]);
+  return out.has_opengauss();
 }
 
 pg_generator_version select_pg_generator_version(

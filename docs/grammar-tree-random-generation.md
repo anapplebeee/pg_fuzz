@@ -120,8 +120,10 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - `meta_generator`（`meta_generator.hh/.cc`）：方言无关基类，定义 `kind()`、
   目录绑定、公共 cast 判定入口、服务器版本快照（`server_version()`）和保守默认策略；
 - `server_version`（`server_version.hh/.cc`）：解析 `select version()` 输出，得到
-  PostgreSQL `major/minor/patch`、`version_num` 以及 IvorySQL 版本号，并提供
-  PostgreSQL 版本家族选择策略（不依赖单独的 `SHOW server_version_num` 查询）；
+  PostgreSQL `major/minor/patch`、`version_num`、IvorySQL 版本号以及 openGauss
+  版本号（支持 `(openGauss 8.0.0-RC1 ...)`、`PostgreSQL 9.2.4 (openGauss-1.0.0 ...)`
+  与 `opengauss_version()` 兜底），并提供 PostgreSQL 版本家族选择策略（不依赖
+  单独的 `SHOW server_version_num` 查询）；
 - `pg_generator`（`dialect.hh/.cc`）：继承 `meta_generator`，显式声明 PostgreSQL
   策略（`DISTINCT ON`、UNLOGGED、PL/pgSQL、MERGE 多 WHEN 等）；
 - PostgreSQL 版本家族按高版本继承低版本组织（高版本支持低版本语法）：
@@ -133,7 +135,12 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - `ivory6_oracle_generator` 因 IvorySQL 6.0 基于 PostgreSQL 19 而继承
   `pg19_generator`，只覆盖 IvorySQL Oracle 兼容差异，
   `version_tag()` 带上解析到的 IvorySQL 版本（如 `ivorysql_oracle_6.0`）；
-  `oracle_official_generator` 直接继承 `meta_generator`，不继承 PostgreSQL 策略。
+  `opengauss_generator` 直接继承 `pg_generator`
+  （`opengauss_generator -> pg_generator -> meta_generator`），因 openGauss 源自
+  PostgreSQL 9.2 且语法/目录差异较大，只覆盖自身兼容差异（过滤 15 个不兼容家族、
+  能力开关裁剪子句、无 `current_setting(text,bool)` / `regnamespace` / `format()` /
+  `attgenerated`、`pg_proc.propackage` 过滤）；`oracle_official_generator`
+  直接继承 `meta_generator`，不继承 PostgreSQL 策略。
 
 `test_doing` 中的 DDL `CREATE` 家族（`create_index`、`create_policy`、
 `create_statistics`、`create_trigger`、`create_rule`、`reindex`、
@@ -167,7 +174,8 @@ q = "select " + a + " from dual minus select " + b + " from dual";
 - 验证生成器继承关系为 `pg19_generator -> pg18_generator -> pg17_generator
   -> pg16_generator -> pg_generator -> meta_generator`，以及
   `ivory6_oracle_generator -> pg19_generator -> pg18_generator -> pg17_generator
-  -> pg16_generator -> pg_generator -> meta_generator` 与
+  -> pg16_generator -> pg_generator -> meta_generator`、
+  `opengauss_generator -> pg_generator -> meta_generator` 与
   `oracle_official_generator -> meta_generator`；
 - 验证 `schema_pqxx` 通过 `select version()` 解析版本（不存在 `SHOW
   server_version_num`）并按解析结果调用 `make_generator(selected_kind,

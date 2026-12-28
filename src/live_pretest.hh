@@ -40,6 +40,7 @@ struct created_object {
 struct plan {
   std::string test_schema;
   bool oracle_mode = false;
+  bool open_gauss_mode = false;
   std::vector<created_object> objects;
 };
 
@@ -60,7 +61,8 @@ struct result {
 /// snapshot a built-in portable scalar type set is used.
 plan build_plan(std::uint64_t seed, bool oracle_mode,
                 const std::string &test_schema = "",
-                const catalog_snapshot *catalog = nullptr);
+                const catalog_snapshot *catalog = nullptr,
+                bool open_gauss_mode = false);
 
 /// Cleanup statements for a plan (drop schema cascade covers every object).
 std::vector<std::string> cleanup_sql(const plan &p);
@@ -79,7 +81,8 @@ result run(std::uint64_t seed, bool oracle_mode,
            const std::string &test_schema,
            const std::function<void(const std::string &stmt)> &execute,
            const std::function<void(const std::string &nsp)> &refresh,
-           const catalog_snapshot *catalog = nullptr);
+           const catalog_snapshot *catalog = nullptr,
+           bool open_gauss_mode = false);
 
 /// Drop every object recorded in a previous run.  Errors are swallowed.
 void cleanup(const result &r,

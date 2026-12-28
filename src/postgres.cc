@@ -392,18 +392,58 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   pqxx::result r = w.exec("select version()");
   version = r[0][0].as<string>();
   server_version_info parsed_version;
-  if (!parse_server_version(version, parsed_version))
+  if (!parse_server_version(version, parsed_version)) {
+    // openGauss allows --with-gs-version to customize version() so the
+    // vendor token can be absent; fall back to opengauss_version() when the
+    // function exists (PostgreSQL/IvorySQL reject it and stay unaffected).
+    try {
+      pqxx::result ov = w.exec("select opengauss_version()");
+      if (!ov.empty()) {
+        server_version_info og;
+        if (parse_opengauss_version(ov[0][0].as<string>(), og)) {
+          og.raw = version;
+          parsed_version = og;
+        }
+      }
+    } catch (const std::exception &) {
+    }
+  }
+  if (!parsed_version.valid())
     throw runtime_error("cannot parse server version from select version(): " +
                         version);
   version_num = parsed_version.version_num;
 
-  r = w.exec("select coalesce(current_setting('ivorysql.compatible_mode', true), ''), "
-             "pg_is_in_recovery()");
+  const bool open_gauss_server = parsed_version.has_opengauss();
   generator_kind selected_kind = generator_kind::pg;
-  if (!r.empty()) {
-    string mode = r[0][0].as<string>();
-    string recovery = r[0][1].as<string>();
-    in_recovery = (recovery == "t" || recovery == "true" || recovery == "1");
+  if (open_gauss_server)
+    selected_kind = generator_kind::opengauss;
+  string mode;
+  if (open_gauss_server) {
+    // openGauss is PostgreSQL 9.2 based and lacks current_setting(text,bool).
+    try {
+      pqxx::result mr = w.exec(
+          "select current_setting('sql_compatibility')");
+      if (!mr.empty())
+        mode = mr[0][0].as<string>();
+    } catch (const std::exception &) {
+    }
+    try {
+      pqxx::result rr = w.exec("select pg_is_in_recovery()");
+      if (!rr.empty()) {
+        string recovery = rr[0][0].as<string>();
+        in_recovery =
+            (recovery == "t" || recovery == "true" || recovery == "1");
+      }
+    } catch (const std::exception &) {
+    }
+  } else {
+    r = w.exec("select coalesce(current_setting('ivorysql.compatible_mode', true), ''), "
+               "pg_is_in_recovery()");
+    if (!r.empty()) {
+      mode = r[0][0].as<string>();
+      string recovery = r[0][1].as<string>();
+      in_recovery = (recovery == "t" || recovery == "true" || recovery == "1");
+    }
     if (mode == "oracle")
       selected_kind = generator_kind::ivorysql_oracle;
   }
@@ -503,10 +543,14 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 
   cerr << "Loading columns and constraints...";
 
+  const char *has_default_expr =
+      generator->supports_attgenerated_column()
+          ? "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false)"
+          : "coalesce(atthasdef or attidentity <> '', false)";
   for (auto t = tables.begin(); t != tables.end(); ++t) {
-    string q("select attname, "
-	     "atttypid, coalesce(attnotnull, false), "
-	     "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false), "
+    string q("select attname, atttypid, coalesce(attnotnull, false), ");
+    q += has_default_expr;
+    q += ", "
 	     "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
 	     "from pg_attribute join pg_class c on( c.oid = attrelid ) "
 	     "join pg_namespace n on n.oid = relnamespace "
@@ -519,7 +563,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "join pg_attribute ca on ca.attrelid = ct.typrelid and not ca.attisdropped "
 	     "join pg_type cat on cat.oid = ca.atttypid "
 	     "where cat.typtype = 'p' and (ct.oid = pg_attribute.atttypid "
-	     "or ct.oid = (select t2.typelem from pg_type t2 where t2.oid = pg_attribute.atttypid))) ");
+	     "or ct.oid = (select t2.typelem from pg_type t2 where t2.oid = pg_attribute.atttypid))) ";
     q += " and relname = " + w.quote(t->name);
     q += " and nspname = " + w.quote(t->schema);
     q += " order by attnum";
@@ -719,8 +763,10 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
   // IvorySQL PG mode) or the generator is not Oracle mode.
   if (generator->oracle_mode()) {
     pqxx::result pkg_check = w.exec(
-      "select to_regclass('pg_catalog.pg_package')");
-    bool has_package = !pkg_check.empty() && !pkg_check[0][0].is_null();
+      "select c.oid from pg_catalog.pg_class c "
+      "join pg_catalog.pg_namespace n on n.oid = c.relnamespace "
+      "where n.nspname = 'pg_catalog' and c.relname = 'pg_package' limit 1");
+    bool has_package = !pkg_check.empty();
     if (has_package)
       load_package_members(w, "");
   }
@@ -728,6 +774,8 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     load_standalone_procedures(w, "");
 
   cerr << "Loading aggregates...";
+  string aggregate_package_filter = generator->excludes_package_owned_routines()
+                                        ? "and not propackage " : "";
   r = w.exec("select (select nspname from pg_namespace where oid = pronamespace), oid, prorettype, proname "
 	     "from pg_proc "
 	     "where prorettype::regtype::text not in ('event_trigger', 'trigger', 'opaque', 'internal') "
@@ -737,6 +785,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "'rank', 'test_rank', 'percent_rank', 'percentile_disc', 'mode', 'test_percentile_disc') "
 	     "and proname !~ '^ri_fkey_' "
 	     "and not (proretset or " + procedure_is_window + ") "
+	     + aggregate_package_filter +
 	     "and " + procedure_is_aggregate + " order by 2");
 
   for (auto row : r) {
@@ -789,11 +838,13 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 
   cerr << "Loading window functions...";
   {
+    string package_filter = generator->excludes_package_owned_routines()
+                                ? "not p.propackage and " : "";
     string q = "select (select nspname from pg_namespace where oid = p.pronamespace), "
                "p.oid, p.prorettype, p.proname from pg_proc p "
                "where p.prorettype::regtype::text not in "
                "('event_trigger', 'trigger', 'opaque', 'internal') "
-               "and not p.proretset and " + procedure_is_window +
+               "and not p.proretset and " + package_filter + procedure_is_window +
                " order by p.oid";
     load_extra_routine_catalog(w, q, oid2type, window_functions);
     vector<routine> kept;
@@ -809,9 +860,11 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
     string kind_filter = version_num < 110000
       ? "not p.proisagg and not p.proiswindow"
       : "p.prokind = 'f'";
+    string package_filter = generator->excludes_package_owned_routines()
+                                ? "not p.propackage and " : "";
     string q = "select (select nspname from pg_namespace where oid = p.pronamespace), "
                "p.oid, p.prorettype, p.proname from pg_proc p "
-               "where p.proretset and " + kind_filter + " "
+               "where p.proretset and " + package_filter + kind_filter + " "
                "and p.proname in ('generate_series', 'json_object_keys', "
                "'jsonb_object_keys', 'string_to_table', 'regexp_split_to_table') "
                "and p.prorettype::regtype::text not in "
@@ -869,8 +922,11 @@ sqltype *schema_pqxx::resolve_type(const std::string &oracle_type)
 
 void schema_pqxx::load_package_members(pqxx::work &w, const std::string &nsp)
 {
-  pqxx::result check = w.exec("select to_regclass('pg_catalog.pg_package')");
-  if (check.empty() || check[0][0].is_null())
+  pqxx::result check = w.exec(
+      "select c.oid from pg_catalog.pg_class c "
+      "join pg_catalog.pg_namespace n on n.oid = c.relnamespace "
+      "where n.nspname = 'pg_catalog' and c.relname = 'pg_package' limit 1");
+  if (check.empty())
     return;
 
   std::string where;
@@ -1060,6 +1116,10 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
     return false;
   };
   bool pg_generator_mode = !(generator && generator->oracle_mode());
+  string builtin_package_filter =
+      (generator && generator->excludes_package_owned_routines())
+          ? "  and not p.propackage "
+          : "";
 
   auto col_text = [](const pqxx::field &f) -> std::string {
     return f.is_null() ? std::string() : f.as<std::string>();
@@ -1077,7 +1137,8 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
       "left join pg_aggregate ag on ag.aggfnoid = p.oid "
       "where n.nspname in ('pg_catalog', 'sys') "
       "  and p.prokind in ('f', 'a', 'w') "
-      "order by n.nspname, p.proname, p.oid");
+      + builtin_package_filter +
+      "  order by n.nspname, p.proname, p.oid");
   for (auto row : fr) {
     builtin_catalog::target t;
     std::string schema = lower(col_text(row[0]));
@@ -1194,8 +1255,10 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
   // package members have OUT/IN OUT parameters and side effects that need the
   // dedicated built-in target generator.
   pqxx::result pkg_check = w.exec(
-      "select to_regclass('pg_catalog.pg_package')");
-  if (!pkg_check.empty() && !pkg_check[0][0].is_null()) {
+      "select c.oid from pg_catalog.pg_class c "
+      "join pg_catalog.pg_namespace n on n.oid = c.relnamespace "
+      "where n.nspname = 'pg_catalog' and c.relname = 'pg_package' limit 1");
+  if (!pkg_check.empty()) {
     builtin.has_sys_package_table = true;
     pqxx::result r = w.exec(
         "select n.nspname, p.pkgname, p.pkgsrc "
@@ -1376,10 +1439,12 @@ void schema_pqxx::load_test_tables(pqxx::work &w, const std::string &nsp)
 
   for (size_t ti = first_new; ti < tables.size(); ++ti) {
     table &t = tables[ti];
-    string q = "select attname, atttypid, coalesce(attnotnull, false), "
-               "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false), "
-               "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
-               "from pg_attribute join pg_class c on (c.oid = attrelid) "
+    string q = "select attname, atttypid, coalesce(attnotnull, false), ";
+    q += generator->supports_attgenerated_column()
+             ? "coalesce(atthasdef or attidentity <> '' or attgenerated <> '', false), "
+             : "coalesce(atthasdef or attidentity <> '', false), ";
+    q += "coalesce(pg_catalog.format_type(atttypid, atttypmod), '') "
+         "from pg_attribute join pg_class c on (c.oid = attrelid) "
                "join pg_namespace n on n.oid = relnamespace "
                "where not attisdropped "
                "and attname not in ('xmin','xmax','ctid','cmin','cmax','tableoid','oid') "

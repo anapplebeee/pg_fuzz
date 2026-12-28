@@ -358,7 +358,7 @@ Oracle `sys` 内部类型到 SQL 表面名的映射：
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `--dialect pg\|ivorysql_oracle` | 是 | 选择目标方言与生成器（`pg` / `ivorysql_oracle`） |
+| `--dialect pg\|ivorysql_oracle` | 是 | 选择目标方言与生成器（`pg` / `ivorysql_oracle`）；`tools/coverage_report.py` 当前不支持 `opengauss` 方言（openGauss 目前只由 `sqlsmith --grammar-coverage` 输出静态清单） |
 | `--queries PATH` | 是 | `queries.jsonl` 文件或证据目录（目录下取 `queries.jsonl` 或最新 `run-*/queries.jsonl`）；可重复传入 |
 | `--manifest FILE` | 二选一 | 已保存的 `--grammar-coverage` JSON |
 | `--sqlsmith PATH` | 二选一 | 运行 `<sqlsmith> --grammar-coverage` 获取实时清单 |

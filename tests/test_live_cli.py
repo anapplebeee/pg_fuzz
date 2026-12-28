@@ -107,6 +107,10 @@ class StaticChecks(unittest.TestCase):
         self.assertEqual(run("--parser=only", "--verify").returncode, 1)
         self.assertEqual(run("--parser=only",
                              "--concurrent-sessions=1").returncode, 1)
+        self.assertEqual(run("--generator=opengauss",
+                             "--parser=only").returncode, 1)
+        self.assertEqual(run("--generator=oracle",
+                             "--parser=only").returncode, 1)
         for bad in (
             "--result-check=bogus",
             "--max-sql-bytes=-1",

@@ -63,4 +63,60 @@ static const char *ORACLE_STMT_EXTRA[] = {
   "AlterPackageStmt"
 };
 
+/* Top-level `stmt:` alternatives extracted from openGauss gram.y
+ * (src/common/backend/parser/gram.y), excluding EMPTY.  openGauss forked
+ * PostgreSQL 9.2.4 and added a large set of openGauss-specific statements. */
+static const char *OPENGAUSS_STMT_PRODUCTIONS[] = {
+  "AlterAppWorkloadGroupMappingStmt", "AlterCoordinatorStmt", "AlterDatabaseStmt", "AlterDatabaseSetStmt",
+  "AlterDataSourceStmt", "AlterDefaultPrivilegesStmt", "AlterDomainStmt", "AlterEnumStmt",
+  "AlterEventTrigStmt", "AlterExtensionStmt", "AlterExtensionContentsStmt", "AlterFdwStmt",
+  "AlterForeignServerStmt", "AlterForeignTableStmt", "AlterFunctionStmt", "AlterProcedureStmt",
+  "AlterPublicationStmt", "AlterGroupStmt", "AlterNodeGroupStmt", "AlterNodeStmt",
+  "AlterObjectSchemaStmt", "AlterOwnerStmt", "AlterRlsPolicyStmt", "AlterResourcePoolStmt",
+  "AlterGlobalConfigStmt", "AlterSeqStmt", "AlterSchemaStmt", "AlterSubscriptionStmt",
+  "AlterTableStmt", "AlterSystemStmt", "AlterTriggerStmt", "AlterCompositeTypeStmt",
+  "AlterRoleSetStmt", "AlterRoleStmt", "AlterSessionStmt", "AlterTSConfigurationStmt",
+  "AlterTSDictionaryStmt", "AlterUserMappingStmt", "AlterUserSetStmt", "AlterUserStmt",
+  "AlterWorkloadGroupStmt", "AnalyzeStmt", "AnonyBlockStmt", "BarrierStmt",
+  "CreateAppWorkloadGroupMappingStmt", "CallFuncStmt", "CheckPointStmt", "CleanConnStmt",
+  "ClosePortalStmt", "ClusterStmt", "CommentStmt", "CompileStmt",
+  "ConstraintsSetStmt", "CopyStmt", "CreateAmStmt", "CreateAsStmt",
+  "CreateAssertStmt", "CreateCastStmt", "CreateContQueryStmt", "CreateStreamStmt",
+  "CreateConversionStmt", "CreateDomainStmt", "CreateDirectoryStmt", "CreateEventTrigStmt",
+  "CreateExtensionStmt", "CreateFdwStmt", "CreateForeignServerStmt", "CreateForeignTableStmt",
+  "CreateDataSourceStmt", "CreateFunctionStmt", "CreateEventStmt", "AlterEventStmt",
+  "DropEventStmt", "ShowEventStmt", "CreatePackageStmt", "CreatePackageBodyStmt",
+  "CreateGroupStmt", "CreateMatViewStmt", "CreateMatViewLogStmt", "DropMatViewLogStmt",
+  "CreateModelStmt", "CreateNodeGroupStmt", "CreateNodeStmt", "CreateOpClassStmt",
+  "CreateOpFamilyStmt", "AlterOpFamilyStmt", "CreateRlsPolicyStmt", "CreatePLangStmt",
+  "CreateProcedureStmt", "CreatePublicationStmt", "CreateKeyStmt", "CreatePolicyLabelStmt",
+  "CreateWeakPasswordDictionaryStmt", "DropWeakPasswordDictionaryStmt", "AlterPolicyLabelStmt", "DropPolicyLabelStmt",
+  "CreateAuditPolicyStmt", "AlterAuditPolicyStmt", "DropAuditPolicyStmt", "CreateMaskingPolicyStmt",
+  "AlterMaskingPolicyStmt", "DropMaskingPolicyStmt", "CreateResourcePoolStmt", "CreateSchemaStmt",
+  "CreateSeqStmt", "CreateStmt", "CreateSubscriptionStmt", "CreateSynonymStmt",
+  "CreateTableSpaceStmt", "CreateTrigStmt", "CreateRoleStmt", "CreateUserStmt",
+  "CreateUserMappingStmt", "CreateWorkloadGroupStmt", "CreatedbStmt", "DeallocateStmt",
+  "DeclareCursorStmt", "DefineStmt", "DeleteStmt", "DiscardStmt",
+  "DoStmt", "DropAppWorkloadGroupMappingStmt", "DropAssertStmt", "DropCastStmt",
+  "DropDataSourceStmt", "DropDirectoryStmt", "DropFdwStmt", "DropForeignServerStmt",
+  "DropGroupStmt", "DropModelStmt", "DropNodeGroupStmt", "DropNodeStmt",
+  "DropOpClassStmt", "DropOpFamilyStmt", "DropOwnedStmt", "DropRlsPolicyStmt",
+  "DropPLangStmt", "DropResourcePoolStmt", "DropGlobalConfigStmt", "DropRuleStmt",
+  "DropStmt", "DropSubscriptionStmt", "DropSynonymStmt", "DropTableSpaceStmt",
+  "DropTrigStmt", "DropRoleStmt", "DropUserStmt", "DropUserMappingStmt",
+  "DropWorkloadGroupStmt", "DropdbStmt", "ExecuteStmt", "ExecDirectStmt",
+  "ExplainStmt", "FetchStmt", "GetDiagStmt", "GrantStmt",
+  "GrantRoleStmt", "GrantDbStmt", "IndexStmt", "InsertStmt",
+  "ListenStmt", "RefreshMatViewStmt", "LoadStmt", "LockStmt",
+  "MergeStmt", "NotifyStmt", "PrepareStmt", "PurgeStmt",
+  "ReassignOwnedStmt", "ReindexStmt", "RemoveAggrStmt", "RemoveFuncStmt",
+  "RemovePackageStmt", "RemoveOperStmt", "RenameStmt", "RevokeStmt",
+  "RevokeRoleStmt", "RevokeDbStmt", "RuleStmt", "SecLabelStmt",
+  "SelectStmt", "ShutdownStmt", "TimeCapsuleStmt", "SnapshotStmt",
+  "TransactionStmt", "TruncateStmt", "UnlistenStmt", "UpdateStmt",
+  "VacuumStmt", "VariableResetStmt", "VariableSetStmt", "VariableMultiSetStmt",
+  "VariableShowStmt", "VerifyStmt", "ViewStmt", "ShrinkStmt",
+  "DelimiterStmt"
+};
+
 #endif

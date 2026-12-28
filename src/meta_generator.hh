@@ -4,18 +4,21 @@
 /// Generator ownership hierarchy:
 ///   meta_generator
 ///     ├── pg_generator
-///     │     └── pg16_generator
-///     │           └── pg17_generator
-///     │                 └── pg18_generator
-///     │                       └── pg19_generator
-///     │                             └── ivory6_oracle_generator
+///     │     ├── pg16_generator
+///     │     │     └── pg17_generator
+///     │     │           └── pg18_generator
+///     │     │                 └── pg19_generator
+///     │     │                       └── ivory6_oracle_generator
+///     │     └── opengauss_generator
 ///     └── oracle_official_generator
 ///
 /// Higher PostgreSQL versions inherit from lower versions because newer
 /// releases keep older syntax; they override only version-specific behavior.
 /// IvorySQL 6.0 is based on PostgreSQL 19, so ivory6_oracle_generator derives
-/// from pg19_generator.  Selection uses the server version parsed from
-/// `select version()`.
+/// from pg19_generator.  openGauss forked PostgreSQL 9.2 and diverged more
+/// heavily, so opengauss_generator derives directly from pg_generator and
+/// overrides openGauss-specific policies and grammar support.  Selection
+/// uses the server version parsed from `select version()`.
 ///
 /// meta_generator owns only cross-dialect plumbing (catalog binding, cast
 /// policy dispatch and conservative defaults).  PostgreSQL policy lives in
@@ -33,7 +36,7 @@ struct sqltype;
 struct op;
 struct schema;
 
-enum class generator_kind { pg, ivorysql_oracle, oracle };
+enum class generator_kind { pg, ivorysql_oracle, opengauss, oracle };
 
 const char *generator_kind_name(generator_kind kind);
 bool parse_generator_kind(const std::string &name, generator_kind &out);
@@ -55,9 +58,9 @@ struct meta_generator {
   const server_version_info &server_version() const { return server_version_; }
 
   virtual generator_kind kind() const = 0;
-  /// Version family label reported in run metadata, e.g. "pg16" or
-  /// "ivorysql_oracle_6.0".  Generic fallback generators return the dialect
-  /// kind name.
+  /// Version family label reported in run metadata, e.g. "pg16",
+  /// "opengauss_8.0" or "ivorysql_oracle_6.0".  Generic fallback generators
+  /// return the dialect kind name.
   virtual std::string version_tag() const {
     return generator_kind_name(kind());
   }
@@ -67,6 +70,11 @@ struct meta_generator {
   virtual bool supports_ivory_family() const { return false; }
   virtual bool statement_allowed(bool oracle_ok) const {
     (void)oracle_ok;
+    return true;
+  }
+  /// Dialect-specific family gate applied on top of statement_allowed().
+  virtual bool statement_family_allowed(const std::string &family) const {
+    (void)family;
     return true;
   }
 
@@ -98,6 +106,24 @@ struct meta_generator {
   virtual bool allow_merge_delete_or_nothing() const { return false; }
   virtual bool merge_avoids_all_on_columns() const { return false; }
   virtual bool special_constant_needs_text_cast() const { return false; }
+  virtual bool allow_analyze_options() const { return false; }
+  virtual bool allow_vacuum_disable_page_skipping() const { return false; }
+  virtual bool allow_event_trigger_rename() const { return false; }
+  virtual bool allow_publication_truncate() const { return false; }
+  virtual bool allow_create_table_am() const { return false; }
+  virtual bool allow_publication_columns() const { return false; }
+  virtual bool allow_publication_rename() const { return false; }
+  virtual bool allow_alter_system_reset() const { return false; }
+  virtual bool allow_database_allow_connections() const { return false; }
+  virtual bool allow_alter_subscription_refresh() const { return false; }
+  virtual bool allow_subscription_connect_option() const { return false; }
+  virtual bool allow_role_superuser_options() const { return false; }
+  virtual bool allow_drop_database_force() const { return false; }
+  virtual bool allow_trigger_or_replace() const { return false; }
+  /// openGauss 9.2-based pg_attribute has attidentity but not attgenerated.
+  virtual bool supports_attgenerated_column() const { return true; }
+  /// openGauss stores package members in pg_proc with propackage=true.
+  virtual bool excludes_package_owned_routines() const { return false; }
 
   virtual std::string type_load_query() const = 0;
   virtual std::string routine_filter_sql() const { return ""; }

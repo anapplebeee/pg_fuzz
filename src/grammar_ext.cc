@@ -24,6 +24,7 @@
 #include "grammar_ext.hh"
 #include "grammar_manifest.hh"
 #include "grammar_tree.hh"
+#include "opengauss.hh"
 #include "keyword_manifest.hh"
 #include "schema.hh"
 #include "expr.hh"
@@ -1566,7 +1567,10 @@ struct analyze_stmt : prod {
       gt::text("verbose"), gt::text("skip_locked"),
     };
     vector<gt::node_ptr> parts = { gt::text("analyze ") };
-    if (d6() > 3) {
+    bool allow_options =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_analyze_options();
+    if (allow_options && d6() > 3) {
       parts.push_back(gt::text("("));
       parts.push_back(gt::choice(opt));
       parts.push_back(gt::text(") "));
@@ -1583,11 +1587,16 @@ struct vacuum_stmt : prod {
     scope = s;
     table *tab = pick_user_base_table(s);
     vector<gt::node_ptr> parts = { gt::text("vacuum ") };
+    bool allow_disable_page_skipping =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_vacuum_disable_page_skipping();
     if (d6() > 3) {
       vector<gt::node_ptr> opt = {
         gt::text("analyze"), gt::text("verbose"), gt::text("freeze"),
-        gt::text("disable_page_skipping"), gt::text("full"),
+        gt::text("full"),
       };
+      if (allow_disable_page_skipping)
+        opt.push_back(gt::text("disable_page_skipping"));
       parts.push_back(gt::text("("));
       parts.push_back(gt::choice(std::move(opt)));
       parts.push_back(gt::text(") "));
@@ -1912,9 +1921,12 @@ struct create_trigger_stmt : prod {
                                                   "sqlsmith_trg_tbl");
     string fn = gt::identifier("sqlsmith_trg_fn");
     string trg = gt::identifier("sqlsmith_trg");
+    bool allow_or_replace =
+        !(s && s->schema && s->schema->generator) ||
+        s->schema->generator->allow_trigger_or_replace();
     text = gt::render(gt::seq({
       gt::text(tab.create_sql + "; create "),
-      gt::optional(gt::text("or replace "), 45),
+      gt::optional(gt::text("or replace "), allow_or_replace ? 45 : 0),
       gt::text("function "), gt::text(fn),
       gt::text("() returns trigger language plpgsql as $$ begin return "),
       gt::choice({ gt::text("new"), gt::text("old") }),
@@ -2679,11 +2691,19 @@ gt::node_ptr random_table_definition(const string &table_name,
 // Build a role option list production using distinct option categories so
 // contradictory alternatives (e.g. SUPERUSER NOSUPERUSER) are never combined.
 gt::node_ptr random_role_option_tail(int min_options, int max_options,
-                                     bool include_login = true)
+                                     bool include_login,
+                                     struct scope *s = nullptr)
 {
+  bool allow_superuser =
+      !(s && s->schema && s->schema->generator) ||
+      s->schema->generator->allow_role_superuser_options();
   vector<gt::node_ptr> categories;
-  categories.push_back(gt::choice({
-    gt::text("superuser"), gt::text("nosuperuser") }));
+  if (allow_superuser)
+    categories.push_back(gt::choice({
+      gt::text("superuser"), gt::text("nosuperuser") }));
+  else
+    categories.push_back(gt::choice({
+      gt::text("sysadmin"), gt::text("nosysadmin") }));
   categories.push_back(gt::choice({
     gt::text("createdb"), gt::text("nocreatedb") }));
   categories.push_back(gt::choice({
@@ -2695,8 +2715,9 @@ gt::node_ptr random_role_option_tail(int min_options, int max_options,
       gt::text("login"), gt::text("nologin") }));
   categories.push_back(gt::choice({
     gt::text("replication"), gt::text("noreplication") }));
-  categories.push_back(gt::choice({
-    gt::text("bypassrls"), gt::text("nobypassrls") }));
+  if (allow_superuser)
+    categories.push_back(gt::choice({
+      gt::text("bypassrls"), gt::text("nobypassrls") }));
   categories.push_back(gt::seq({
     gt::text("connection limit "),
     gt::choice({
@@ -2803,11 +2824,19 @@ string random_conversion_pair_clause()
          "' from pg_catalog." + c.proc;
 }
 
-gt::node_ptr random_subscription_options(bool for_create)
+bool allow_subscription_connect(struct scope *s)
+{
+  return !(s && s->schema && s->schema->generator) ||
+         s->schema->generator->allow_subscription_connect_option();
+}
+
+gt::node_ptr random_subscription_options(bool for_create,
+                                         bool allow_connect = true)
 {
   vector<gt::node_ptr> opts;
   if (for_create) {
-    opts.push_back(gt::text("connect = false"));
+    if (allow_connect)
+      opts.push_back(gt::text("connect = false"));
     opts.push_back(gt::text("create_slot = false"));
     opts.push_back(gt::text("enabled = false"));
     opts.push_back(gt::text("slot_name = NONE"));
@@ -3321,7 +3350,7 @@ const vector<statement_family> &base_family_table()
         string r = gt::identifier("sqlsmith_role");
         return make_grammar_stmt(s, gt::seq({
           gt::text("create role "), gt::text(r),
-          random_role_option_tail(0, 3, true),
+          random_role_option_tail(0, 3, true, s),
         }));
       } },
     { "create_user", "CreateUserStmt",
@@ -3331,7 +3360,7 @@ const vector<statement_family> &base_family_table()
         string r = gt::identifier("sqlsmith_user");
         return make_grammar_stmt(s, gt::seq({
           gt::text("create user "), gt::text(r),
-          random_role_option_tail(0, 2, true),
+          random_role_option_tail(0, 2, true, s),
         }));
       } },
     { "create_group", "CreateGroupStmt",
@@ -3341,7 +3370,7 @@ const vector<statement_family> &base_family_table()
         string g = gt::identifier("sqlsmith_grp");
         return make_grammar_stmt(s, gt::seq({
           gt::text("create group "), gt::text(g),
-          random_role_option_tail(0, 2, false),
+          random_role_option_tail(0, 2, false, s),
         }));
       } },
     { "alter_role", "AlterRoleStmt",
@@ -3351,9 +3380,9 @@ const vector<statement_family> &base_family_table()
         string r = gt::identifier("sqlsmith_role_alt");
         return make_grammar_stmt(s, gt::seq({
           gt::text("create role "), gt::text(r),
-          random_role_option_tail(0, 2, true),
+          random_role_option_tail(0, 2, true, s),
           gt::text("; alter role "), gt::text(r),
-          random_role_option_tail(1, 3, true),
+          random_role_option_tail(1, 3, true, s),
         }));
       } },
     { "alter_role_set", "AlterRoleSetStmt",
@@ -3378,7 +3407,7 @@ const vector<statement_family> &base_family_table()
         };
         return make_grammar_stmt(s, gt::seq({
           gt::text("create role "), gt::text(r),
-          random_role_option_tail(0, 2, true),
+          random_role_option_tail(0, 2, true, s),
           gt::text("; alter role "), gt::text(r), gt::text(" "),
           gt::choice(settings),
         }));
@@ -3392,11 +3421,11 @@ const vector<statement_family> &base_family_table()
         string g = gt::identifier("sqlsmith_group");
         return make_grammar_stmt(s, gt::seq({
           gt::text("create role "), gt::text(r1),
-          random_role_option_tail(0, 2, true),
+          random_role_option_tail(0, 2, true, s),
           gt::text("; create role "), gt::text(r2),
-          random_role_option_tail(0, 1, true),
+          random_role_option_tail(0, 1, true, s),
           gt::text("; create group "), gt::text(g),
-          random_role_option_tail(0, 1, false),
+          random_role_option_tail(0, 1, false, s),
           gt::text("; alter group "), gt::text(g),
           gt::choice({
             gt::seq({ gt::text(" add user "), gt::text(r1) }),
@@ -3426,7 +3455,7 @@ const vector<statement_family> &base_family_table()
             creates.push_back(gt::text("; "));
           creates.push_back(gt::seq({
             gt::text("create role "), gt::text(r),
-            random_role_option_tail(0, 2, true),
+            random_role_option_tail(0, 2, true, s),
           }));
           drops.push_back(gt::text(r));
         }
@@ -3450,7 +3479,7 @@ const vector<statement_family> &base_family_table()
             creates.push_back(gt::text("; "));
           creates.push_back(gt::seq({
             gt::text("create role "), gt::text(roles.back()),
-            random_role_option_tail(0, 1, true),
+            random_role_option_tail(0, 1, true, s),
           }));
         }
         int grant_count = gt::random_int(1, count - 1);
@@ -3489,11 +3518,11 @@ const vector<statement_family> &base_family_table()
         });
         return make_grammar_stmt(s, gt::seq({
           gt::text("create role "), gt::text(r1),
-          random_role_option_tail(0, 1, true),
+          random_role_option_tail(0, 1, true, s),
           gt::text("; create role "), gt::text(r2),
-          random_role_option_tail(0, 1, true),
+          random_role_option_tail(0, 1, true, s),
           gt::text("; create role "), gt::text(r3),
-          random_role_option_tail(0, 1, true),
+          random_role_option_tail(0, 1, true, s),
           grant, revoke,
         }));
       } },
@@ -3507,7 +3536,7 @@ const vector<statement_family> &base_family_table()
         vector<gt::node_ptr> parts;
         parts.push_back(gt::text("create role "));
         parts.push_back(gt::text(r));
-        parts.push_back(random_role_option_tail(0, 2, true));
+        parts.push_back(random_role_option_tail(0, 2, true, s));
         for (int i = 0; i < tables; ++i) {
           string t = gt::identifier("sqlsmith_owned_tbl" + to_string(i));
           parts.push_back(gt::text("; "));
@@ -3811,6 +3840,18 @@ const vector<statement_family> &base_family_table()
         string fn = gt::identifier("sqlsmith_evfn_alt");
         string trg = gt::identifier("sqlsmith_evtrg_alt");
         string trg2 = gt::identifier("sqlsmith_evtrg_ren");
+        bool allow_rename =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_event_trigger_rename();
+        vector<gt::node_ptr> actions = {
+          gt::text(" disable"),
+          gt::text(" enable"),
+          gt::text(" enable always"),
+          gt::text(" enable replica"),
+        };
+        if (allow_rename)
+          actions.push_back(
+              gt::seq({ gt::text(" rename to "), gt::text(trg2) }));
         return make_grammar_stmt(s, gt::seq({
           gt::text("create function "), gt::text(fn),
           gt::text("() returns event_trigger language plpgsql as $$ begin return; end $$; "
@@ -3821,13 +3862,7 @@ const vector<statement_family> &base_family_table()
                        gt::text("sql_drop") }),
           gt::text(" execute function "), gt::text(fn),
           gt::text("(); alter event trigger "), gt::text(trg),
-          gt::choice({
-            gt::text(" disable"),
-            gt::text(" enable"),
-            gt::text(" enable always"),
-            gt::text(" enable replica"),
-            gt::seq({ gt::text(" rename to "), gt::text(trg2) }),
-          }),
+          gt::choice(std::move(actions)),
         }));
       } },
     { "create_publication", "CreatePublicationStmt",
@@ -3835,17 +3870,23 @@ const vector<statement_family> &base_family_table()
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
         string p = gt::identifier("sqlsmith_pub");
-        auto publish_opt = []() -> gt::node_ptr {
+        auto publish_opt = [s]() -> gt::node_ptr {
           if (gt::probability(35))
             return gt::text("");
+          bool allow_truncate =
+              !(s && s->schema && s->schema->generator) ||
+              s->schema->generator->allow_publication_truncate();
           vector<gt::node_ptr> subsets = {
             gt::text("'insert'"), gt::text("'update'"),
-            gt::text("'delete'"), gt::text("'truncate'"),
+            gt::text("'delete'"),
             gt::text("'insert, update'"),
             gt::text("'insert, delete'"),
             gt::text("'insert, update, delete'"),
-            gt::text("'insert, update, delete, truncate'"),
           };
+          if (allow_truncate) {
+            subsets.push_back(gt::text("'truncate'"));
+            subsets.push_back(gt::text("'insert, update, delete, truncate'"));
+          }
           return gt::seq({
             gt::text(" with (publish = "), gt::choice(subsets), gt::text(")"),
           });
@@ -3854,13 +3895,16 @@ const vector<statement_family> &base_family_table()
         string ds = ddl_target_schema(s);
         vector<string> cols;
         gt::node_ptr table_def = random_table_definition(ds + "." + t, 1, 3, &cols);
+        bool allow_pub_columns =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_publication_columns();
         gt::node_ptr with_table = gt::seq({
           table_def,
           gt::text("; create publication "), gt::text(p),
           gt::text(" for table " + ds + "."), gt::text(t),
           gt::optional(gt::seq({
             gt::text(" ("), gt::text(cols.front()), gt::text(")"),
-          }), 50),
+          }), allow_pub_columns ? 50 : 0),
           publish_opt(),
         });
         return make_grammar_stmt(s, gt::choice({
@@ -3890,13 +3934,19 @@ const vector<statement_family> &base_family_table()
             gt::text(")"),
           }), 45),
         });
+        bool allow_truncate =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_publication_truncate();
+        vector<gt::node_ptr> publish_values = {
+          gt::text("'insert'"), gt::text("'update'"),
+          gt::text("'delete'"), gt::text("'insert, update'"),
+        };
+        if (allow_truncate)
+          publish_values.push_back(gt::text("'truncate'"));
         gt::node_ptr set_publish = gt::seq({
           gt::text("; alter publication "), gt::text(p),
           gt::text(" set (publish = "),
-          gt::choice({ gt::text("'insert'"), gt::text("'update'"),
-                                gt::text("'delete'"),
-                                gt::text("'insert, update'"),
-                                gt::text("'truncate'") }),
+          gt::choice(publish_values),
           gt::text(")"),
         });
         gt::node_ptr rename_pub = gt::seq({
@@ -3916,28 +3966,39 @@ const vector<statement_family> &base_family_table()
           gt::text("; alter publication "), gt::text(p),
           gt::text(" drop table " + ds + "."), gt::text(t2),
         });
-        return make_grammar_stmt(s, gt::choice({
+        bool allow_pub_rename =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_publication_rename();
+        vector<gt::node_ptr> publication_actions = {
           gt::seq({ create_p, set_publish }),
-          gt::seq({ create_p, rename_pub }),
           add_table,
           drop_table,
-        }));
+        };
+        if (allow_pub_rename)
+          publication_actions.insert(publication_actions.begin() + 1,
+                                     gt::seq({ create_p, rename_pub }));
+        return make_grammar_stmt(s, gt::choice(std::move(publication_actions)));
       } },
     { "create_am", "CreateAmStmt",
       "CREATE ACCESS METHOD TYPE INDEX/TABLE with matching built-in handler",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
         string am = gt::identifier("sqlsmith_am");
-        return make_grammar_stmt(s, gt::choice({
+        vector<gt::node_ptr> choices = {
           gt::seq({
             gt::text("create access method "), gt::text(am),
             gt::text(" type index handler bthandler"),
           }),
-          gt::seq({
+        };
+        bool allow_table =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_create_table_am();
+        if (allow_table)
+          choices.push_back(gt::seq({
             gt::text("create access method "), gt::text(am),
             gt::text(" type table handler heap_tableam_handler"),
-          }),
-        }));
+          }));
+        return make_grammar_stmt(s, gt::choice(choices));
       } },
     { "alter_object_depends", "AlterObjectDependsStmt",
       "CREATE FUNCTION + ALTER FUNCTION [NO] DEPENDS ON EXTENSION plpgsql",
@@ -4367,7 +4428,7 @@ const vector<statement_family> &base_family_table()
         vector<gt::node_ptr> parts;
         parts.push_back(gt::text("create role "));
         parts.push_back(gt::text(r));
-        parts.push_back(random_role_option_tail(0, 2, true));
+        parts.push_back(random_role_option_tail(0, 2, true, s));
         for (int i = 0; i < tables; ++i) {
           string t = gt::identifier("sqlsmith_drop_owned_tbl" + to_string(i));
           parts.push_back(gt::text("; "));
@@ -4388,15 +4449,20 @@ const vector<statement_family> &base_family_table()
       "ALTER DATABASE template0/template1 with random connection limit clauses",
       1, true, available_always,
       [](struct scope *s) -> shared_ptr<prod> {
-        return make_grammar_stmt(s, gt::seq({
+        bool allow_connections =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_database_allow_connections();
+        vector<gt::node_ptr> parts = {
           gt::text("alter database "),
           gt::choice({ gt::text("template1"), gt::text("template0") }),
           gt::optional(gt::text(" with"), 50),
           gt::text(" connection limit "),
           gt::choice({ gt::text("0"), gt::text("1"), gt::text("5"),
-                                gt::text("10"), gt::text("25") }),
-          gt::optional(gt::text(" allow_connections true"), 45),
-        }));
+                       gt::text("10"), gt::text("25") }),
+        };
+        if (allow_connections)
+          parts.push_back(gt::optional(gt::text(" allow_connections true"), 45));
+        return make_grammar_stmt(s, gt::seq(std::move(parts)));
       } },
     { "alter_database_set", "AlterDatabaseSetStmt",
       "ALTER DATABASE SET/RESET random configuration parameter/value",
@@ -4523,23 +4589,29 @@ const vector<statement_family> &base_family_table()
         string pub3 = gt::identifier("sqlsmith_pub_alt3");
         string port = to_string(gt::random_int(1, 65000));
         auto alter_action = [&]() -> gt::node_ptr {
-          return gt::choice({
+          vector<gt::node_ptr> actions = {
             gt::text(" set (synchronous_commit = off)"),
             gt::text(" set (slot_name = none)"),
             gt::seq({ gt::text(" connection 'host=127.0.0.1 port="),
                       gt::text(to_string(gt::random_int(1, 65000))),
                       gt::text(" dbname=postgres'") }),
-            gt::seq({ gt::text(" set publication "), gt::text(pub3),
-                      gt::text(" with (refresh = false)") }),
             gt::text(" disable"),
-          });
+          };
+          bool allow_refresh =
+              !(s && s->schema && s->schema->generator) ||
+              s->schema->generator->allow_alter_subscription_refresh();
+          if (allow_refresh)
+            actions.push_back(gt::seq({
+              gt::text(" set publication "), gt::text(pub3),
+              gt::text(" with (refresh = false)") }));
+          return gt::choice(std::move(actions));
         };
         return make_grammar_stmt(s, gt::seq({
           gt::text("create subscription "), gt::text(sub),
           gt::text(" connection 'host=127.0.0.1 port="), gt::text(port),
           gt::text(" dbname=postgres' publication "), gt::text(pub1),
           gt::optional(gt::seq({ gt::text(", "), gt::text(pub2) }), 55),
-          gt::text(" with ("), random_subscription_options(true), gt::text(")"),
+          gt::text(" with ("), random_subscription_options(true, allow_subscription_connect(s)), gt::text(")"),
           gt::text("; alter subscription "), gt::text(sub),
           alter_action(),
         }));
@@ -4552,20 +4624,23 @@ const vector<statement_family> &base_family_table()
           gt::seq({ gt::text("set work_mem "),
                     gt::choice({ gt::text("= "), gt::text("to ") }),
                     gt::choice({ gt::text("'1MB'"),
-                                          gt::text("'8MB'"),
-                                          gt::text("'32MB'") }) }),
+                                 gt::text("'8MB'"),
+                                 gt::text("'32MB'") }) }),
           gt::seq({ gt::text("set statement_timeout "),
                     gt::choice({ gt::text("= "), gt::text("to ") }),
-                    gt::choice({ gt::text("0"),
-                                          gt::text("1000") }) }),
+                    gt::choice({ gt::text("0"), gt::text("1000") }) }),
           gt::seq({ gt::text("set lock_timeout "),
                     gt::choice({ gt::text("= "), gt::text("to ") }),
-                    gt::choice({ gt::text("0"),
-                                          gt::text("2500") }) }),
-          gt::text("reset work_mem"),
-          gt::text("reset statement_timeout"),
-          gt::text("reset lock_timeout"),
+                    gt::choice({ gt::text("0"), gt::text("2500") }) }),
         };
+        bool allow_reset =
+            !(s && s->schema && s->schema->generator) ||
+            s->schema->generator->allow_alter_system_reset();
+        if (allow_reset) {
+          actions.push_back(gt::text("reset work_mem"));
+          actions.push_back(gt::text("reset statement_timeout"));
+          actions.push_back(gt::text("reset lock_timeout"));
+        }
         return make_grammar_stmt(s, gt::seq({
           gt::text("alter system "), gt::choice(actions),
         }));
@@ -4621,7 +4696,7 @@ const vector<statement_family> &base_family_table()
           gt::text(" connection 'host=127.0.0.1 port="), gt::text(port),
           gt::text(" dbname=postgres' publication "),
           comma_join(std::move(pubs)),
-          gt::text(" with ("), random_subscription_options(true), gt::text(")"),
+          gt::text(" with ("), random_subscription_options(true, allow_subscription_connect(s)), gt::text(")"),
         }));
       } },
     { "create_tablespace", "CreateTableSpaceStmt",
@@ -4670,7 +4745,10 @@ const vector<statement_family> &base_family_table()
                                             gt::text("20") }) }),
           }),
           gt::text("; drop database "), gt::text(db),
-          gt::optional(gt::text(" with (force)"), 55),
+          gt::optional(gt::text(" with (force)"),
+                         (!(s && s->schema && s->schema->generator) ||
+                          s->schema->generator->allow_drop_database_force())
+                             ? 55 : 0),
         }));
       } },
     { "drop_subscription", "DropSubscriptionStmt",
@@ -4683,7 +4761,7 @@ const vector<statement_family> &base_family_table()
           gt::text("create subscription "), gt::text(sub),
           gt::text(" connection 'host=/nonexistent' publication "),
           gt::text(pub), gt::text(" with ("),
-          random_subscription_options(true),
+          random_subscription_options(true, allow_subscription_connect(s)),
           gt::text("); /*sqlsmith-statement-boundary*/ drop subscription "),
           gt::optional(gt::text("if exists "), 40),
           gt::text(sub),
@@ -4730,7 +4808,10 @@ const vector<statement_family> &base_family_table()
             gt::text(" template template0"),
           }),
           gt::text("; drop database "), gt::text(db),
-          gt::optional(gt::text(" with (force)"), 65),
+          gt::optional(gt::text(" with (force)"),
+                         (!(s && s->schema && s->schema->generator) ||
+                          s->schema->generator->allow_drop_database_force())
+                             ? 65 : 0),
         }));
       } },
     { "import_foreign_schema", "ImportForeignSchemaStmt",
@@ -5146,6 +5227,8 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
   auto consider = [&](const statement_family &f) {
     if (generator && !generator->statement_allowed(f.oracle_ok))
       return;
+    if (generator && !generator->statement_family_allowed(f.name))
+      return;
     if (safe_only_mode && !family_safe_only(f.name))
       return;
     if (!legacy_self_check_mode && oracle_family_legacy_selfcheck(f.name))
@@ -5265,6 +5348,16 @@ void dump_grammar_coverage(ostream &out)
   };
 
   vector<statement_family> pg_families = base_family_table();
+  std::set<std::string> opengauss_rule_storage;
+  vector<statement_family> opengauss_families;
+  for (auto f : pg_families) {
+    if (!opengauss_family_allowed(f.name))
+      continue;
+    std::string mapped = opengauss_grammar_rule(f.name, f.grammar_rule);
+    if (mapped != f.grammar_rule)
+      f.grammar_rule = opengauss_rule_storage.insert(mapped).first->c_str();
+    opengauss_families.push_back(f);
+  }
   vector<statement_family> ivory_families;
   for (auto &f : base_family_table())
     if (f.oracle_ok)
@@ -5288,6 +5381,7 @@ void dump_grammar_coverage(ostream &out)
     return names;
   };
   set<string> pg_names = names_of(pg_families);
+  set<string> opengauss_names = names_of(opengauss_families);
   set<string> ivory_names = names_of(ivory_families);
   set<string> oracle_names = names_of(oracle_families);
   set<string> oracle_skip_names = names_of(oracle_skip_families);
@@ -5311,6 +5405,8 @@ void dump_grammar_coverage(ostream &out)
   set<string> oracle_productions = ivory_productions;
   for (auto n : ORACLE_STMT_EXTRA)
     oracle_productions.insert(n);
+  set<string> opengauss_productions(begin(OPENGAUSS_STMT_PRODUCTIONS),
+                                    end(OPENGAUSS_STMT_PRODUCTIONS));
 
   map<string, vector<string> > by_rule;
   map<string, bool> oracle_ok_rule;
@@ -5324,6 +5420,7 @@ void dump_grammar_coverage(ostream &out)
       rule_generators[r].push_back(gen);
   };
   add_rule_generators(pg_families, "pg");
+  add_rule_generators(opengauss_families, "opengauss");
   add_rule_generators(ivory_families, "ivorysql_oracle");
   add_rule_generators(oracle_families, "oracle");
 
@@ -5335,6 +5432,8 @@ void dump_grammar_coverage(ostream &out)
     if (f.available != available_syntax_only)
       ++live_family_count;
   }
+  for (auto &f : opengauss_families)
+    by_rule[f.grammar_rule].push_back(f.name);
 
   auto live_count = [](const vector<statement_family> &src) {
     size_t n = 0;
@@ -5412,11 +5511,13 @@ void dump_grammar_coverage(ostream &out)
   out << "    \"explanation\": \"statement production and family counts only describe registered generator metadata mapped to in-tree grammar rules; they are not measured from generated or executed SQL. Use coverage_report.py with an evidence run directory and a live catalog snapshot to measure execution-backed grammar/function/feature/package/type coverage.\"\n";
   out << "  },\n";
   out << "  \"scope\": \"per-generator coverage: pg uses PostgreSQL 16 gram.y; "
+         "opengauss uses openGauss gram.y (src/common/backend/parser/gram.y); "
          "ivorysql_oracle uses IvorySQL 6.0 ora_gram.y/pl_gram.y; oracle uses "
          "Oracle Database 21c official SQL/PLSQL syntax families (no in-tree "
          "Oracle yacc grammar)\",\n";
   out << "  \"denominators\": {\n";
   out << "    \"postgresql16_gram_y_stmt\": " << pg_productions.size() << ",\n";
+  out << "    \"opengauss_gram_y_stmt\": " << opengauss_productions.size() << ",\n";
   out << "    \"ivorysql6_gram_y_stmt\": " << ivory_productions.size() << ",\n";
   out << "    \"ivorysql6_oracle_ora_gram_y_stmt\": " << oracle_productions.size() << "\n";
   out << "  },\n";
@@ -5424,6 +5525,12 @@ void dump_grammar_coverage(ostream &out)
   emit_grammar_generator("pg", "PostgreSQL 16 gram.y",
                          "postgresql16_gram_y_stmt", pg_productions.size(),
                          pg_families, pg_productions);
+  out << ",\n";
+  emit_grammar_generator("opengauss",
+                         "openGauss gram.y (src/common/backend/parser/gram.y)",
+                         "opengauss_gram_y_stmt",
+                         opengauss_productions.size(), opengauss_families,
+                         opengauss_productions);
   out << ",\n";
   emit_grammar_generator("ivorysql_oracle",
                          "IvorySQL 6.0 ora_gram.y + pl_gram.y + ivorysql_ora",
@@ -5532,6 +5639,11 @@ void dump_grammar_coverage(ostream &out)
       out << "\"pg\"";
       first_gen = false;
     }
+    if (opengauss_names.count(f.name)) {
+      if (!first_gen) out << ", ";
+      out << "\"opengauss\"";
+      first_gen = false;
+    }
     if (ivory_names.count(f.name)) {
       if (!first_gen) out << ", ";
       out << "\"ivorysql_oracle\"";
@@ -5545,6 +5657,9 @@ void dump_grammar_coverage(ostream &out)
     out << "]";
     if (pg_names.count(f.name))
       out << ", \"default_scheduled_pg\": "
+          << (f.available != available_syntax_only ? "true" : "false");
+    if (opengauss_names.count(f.name))
+      out << ", \"default_scheduled_opengauss\": "
           << (f.available != available_syntax_only ? "true" : "false");
     if (ivory_names.count(f.name)) {
       bool sup = oracle_family_ivorysql_supported(f.name);
@@ -5606,6 +5721,7 @@ void dump_grammar_coverage(ostream &out)
   vector<string> all_rules;
   set<string> merged = oracle_productions;
   merged.insert(pg_productions.begin(), pg_productions.end());
+  merged.insert(opengauss_productions.begin(), opengauss_productions.end());
   for (auto &kv : rule_generators)
     merged.insert(kv.first);
   all_rules.assign(merged.begin(), merged.end());
@@ -5614,6 +5730,8 @@ void dump_grammar_coverage(ostream &out)
     auto &fl = by_rule[rule];
     out << "    {\"name\": \"" << rule << "\", \"postgresql16\": "
         << (pg_productions.count(rule) ? "true" : "false")
+        << ", \"opengauss\": "
+        << (opengauss_productions.count(rule) ? "true" : "false")
         << ", \"ivorysql6\": "
         << (ivory_productions.count(rule) ? "true" : "false")
         << ", \"ivorysql6_oracle\": "

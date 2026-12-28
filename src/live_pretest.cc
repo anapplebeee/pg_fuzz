@@ -658,10 +658,12 @@ void add_large_fixture(plan &p, const std::string &h)
 
 plan build_plan(std::uint64_t seed, bool oracle_mode,
                 const std::string &test_schema,
-                const catalog_snapshot *catalog)
+                const catalog_snapshot *catalog,
+                bool open_gauss_mode)
 {
   plan p;
   p.oracle_mode = oracle_mode;
+  p.open_gauss_mode = open_gauss_mode;
   const std::string h = hex_seed(seed);
   p.test_schema = test_schema.empty() ? "sqlsmith_pt_" + h : test_schema;
 
@@ -705,6 +707,43 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
                "(x integer) as begin null; end;";
     proc.drop_sql = "drop procedure if exists " + proc.ident;
     p.objects.push_back(proc);
+  } else if (open_gauss_mode) {
+    std::string fn_ident = p.test_schema + "." + prefix + "_sf";
+    created_object fn;
+    fn.kind = "function";
+    fn.ident = fn_ident;
+    fn.ddl = "create function " + fn_ident +
+             "(integer) returns integer language plpgsql as "
+             "$$ begin return $1; end $$";
+    fn.drop_sql = "drop function if exists " + fn_ident + "(integer)";
+    p.objects.push_back(fn);
+
+    std::string proc_ident = p.test_schema + "." + prefix + "_sp";
+    created_object proc;
+    proc.kind = "procedure";
+    proc.ident = proc_ident;
+    proc.ddl = "create procedure " + proc_ident +
+               "(x integer) as begin null; end;";
+    proc.drop_sql = "drop procedure if exists " + proc_ident + "(integer)";
+    p.objects.push_back(proc);
+
+    std::string trgf = p.test_schema + "." + prefix + "_trgf";
+    created_object tf;
+    tf.kind = "trigger_function";
+    tf.ident = trgf;
+    tf.ddl = "create function " + trgf +
+             "() returns trigger language plpgsql as $$ "
+             "begin new.v := new.v + 1; return new; end $$";
+    tf.drop_sql = "drop function if exists " + trgf + "()";
+    p.objects.push_back(tf);
+
+    created_object trg;
+    trg.kind = "trigger";
+    trg.ident = p.test_schema + "." + prefix + "_trg";
+    trg.ddl = "create trigger " + prefix + "_trg before insert on " +
+              table_ident + " for each row execute function " + trgf + "()";
+    trg.drop_sql = "drop trigger if exists " + prefix + "_trg on " + table_ident;
+    p.objects.push_back(trg);
   } else {
     std::string fn_ident = p.test_schema + "." + prefix + "_sf";
     created_object fn;
@@ -741,7 +780,7 @@ plan build_plan(std::uint64_t seed, bool oracle_mode,
               " as member function f return integer is begin return v; end; end;";
     typ.drop_sql = "drop type if exists " + typ.ident;
     p.objects.push_back(typ);
-  } else {
+  } else if (!open_gauss_mode) {
     std::string trgf = p.test_schema + "." + prefix + "_trgf";
     created_object tf;
     tf.kind = "trigger_function";
@@ -807,11 +846,13 @@ result run(std::uint64_t seed, bool oracle_mode,
            const std::string &test_schema,
            const std::function<void(const std::string &stmt)> &execute,
            const std::function<void(const std::string &nsp)> &refresh,
-           const catalog_snapshot *catalog)
+           const catalog_snapshot *catalog,
+           bool open_gauss_mode)
 {
   result res;
   res.seed = seed;
-  plan p = build_plan(seed, oracle_mode, test_schema, catalog);
+  plan p = build_plan(seed, oracle_mode, test_schema, catalog,
+                      open_gauss_mode);
   res.test_schema = p.test_schema;
 
   try {

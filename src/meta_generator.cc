@@ -86,6 +86,8 @@ const char *generator_kind_name(generator_kind kind)
     return "pg";
   case generator_kind::ivorysql_oracle:
     return "ivorysql_oracle";
+  case generator_kind::opengauss:
+    return "opengauss";
   case generator_kind::oracle:
     return "oracle";
   }
@@ -100,6 +102,10 @@ bool parse_generator_kind(const std::string &name, generator_kind &out)
   }
   if (name == "ivorysql_oracle") {
     out = generator_kind::ivorysql_oracle;
+    return true;
+  }
+  if (name == "opengauss") {
+    out = generator_kind::opengauss;
     return true;
   }
   if (name == "oracle") {

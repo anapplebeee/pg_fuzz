@@ -342,6 +342,38 @@ void test_server_version_selection()
   assert(old.version_num == 150006);
   assert(select_pg_generator_version(old) == pg_generator_version::pg16);
 
+  server_version_info og_old;
+  assert(parse_server_version(
+      "PostgreSQL 9.2.4 (openGauss-1.0.0 build 1) on x86_64-pc-linux-gnu, "
+      "compiled by gcc", og_old));
+  assert(og_old.major == 9 && og_old.minor == 2 && og_old.patch == 4);
+  assert(og_old.version_num == 90204);
+  assert(og_old.has_opengauss());
+  assert(og_old.opengauss_major == 1 && og_old.opengauss_minor == 0 &&
+         og_old.opengauss_patch == 0);
+  assert(og_old.opengauss_version_num == 10000);
+  assert(og_old.valid());
+
+  server_version_info og_new;
+  assert(parse_server_version(
+      "(openGauss 8.0.0-RC1 build 2) compiled at 2025-01-01 on "
+      "x86_64-pc-linux-gnu, 64-bit", og_new));
+  assert(og_new.has_opengauss());
+  assert(og_new.opengauss_major == 8 && og_new.opengauss_minor == 0 &&
+         og_new.opengauss_patch == 0);
+  assert(og_new.opengauss_version_num == 80000);
+  assert(og_new.valid());
+
+  server_version_info og_fallback;
+  assert(parse_opengauss_version("7.0.0", og_fallback));
+  assert(og_fallback.has_opengauss() && og_fallback.opengauss_major == 7 &&
+         og_fallback.opengauss_minor == 0);
+  server_version_info og_fallback_named;
+  assert(parse_opengauss_version("openGauss 7.0.1", og_fallback_named));
+  assert(og_fallback_named.opengauss_major == 7 &&
+         og_fallback_named.opengauss_minor == 0 &&
+         og_fallback_named.opengauss_patch == 1);
+
   server_version_info invalid;
   assert(!parse_server_version("not a version string", invalid));
   assert(select_pg_generator_version(invalid) ==

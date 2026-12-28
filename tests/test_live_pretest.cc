@@ -224,6 +224,35 @@ try {
   require(fn && proc && trigger && trigger_fn,
           "PG plan creates function/procedure/trigger scenarios");
 
+  // --- openGauss pre-test plan -------------------------------------------
+  auto og = live_pretest::build_plan(99, false, "", nullptr, true);
+  bool og_proc = false, og_fn = false, og_trigger = false, og_trigger_fn = false;
+  for (const auto &obj : og.objects) {
+    if (obj.kind == "procedure") {
+      og_proc = true;
+      require(contains(obj.ddl, "create procedure "), "openGauss procedure DDL");
+      require(contains(obj.ddl, "as begin null; end;"),
+              "openGauss procedure must use subprogram body syntax");
+      require(!contains(obj.ddl, "language plpgsql"),
+              "PG procedure LANGUAGE clause leaked into openGauss DDL");
+      require(contains(obj.drop_sql, "(integer)"),
+              "openGauss procedure drop must carry argument types");
+    } else if (obj.kind == "function") {
+      og_fn = true;
+      require(contains(obj.drop_sql, "(integer)"),
+              "openGauss function drop must carry argument types");
+    } else if (obj.kind == "trigger_function") {
+      og_trigger_fn = true;
+      require(contains(obj.drop_sql, "()"),
+              "openGauss trigger function drop must carry empty argument list");
+    } else if (obj.kind == "trigger") {
+      og_trigger = true;
+      require(contains(obj.ddl, "create trigger "), "openGauss trigger DDL");
+    }
+  }
+  require(og_fn && og_proc && og_trigger && og_trigger_fn,
+          "openGauss plan creates function/procedure/trigger scenarios");
+
   // --- type value domains and fixtures ------------------------------------
   require(type_value::canonical_name("character varying(20)") == "varchar",
           "varchar typmod canonicalization");

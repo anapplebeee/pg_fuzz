@@ -37,6 +37,7 @@ target_sources(sqlsmith PRIVATE
         src/dialect.cc src/dialect.hh src/meta_generator.cc src/meta_generator.hh
         src/server_version.cc src/server_version.hh
         src/ivory_oracle.cc src/ivory_oracle.hh
+        src/opengauss.cc src/opengauss.hh
         src/oracle_official.cc src/oracle_official.hh
         src/parser/base_parser.cc src/parser/base_parser.hh
         src/parser/pg_parser.cc src/parser/pg_parser.hh

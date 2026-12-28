@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Validate a four-mode live matrix receipt; no database connection here."""
-import json
+import re
 import sys
 from pathlib import Path
-from collections import Counter
-from compare_baseline import load_summary
+from check_run_receipt import audit, same_json, strict_json
 
 
 def check(report, mode, phase, required):
@@ -50,27 +49,6 @@ def check(report, mode, phase, required):
     for key in ("metadata_refresh_failures", "fixture_reset_failures", "concurrent_errors"):
         if adaptive[key] != 0:
             raise ValueError(f"nonzero {key}")
-    # The report has an evidence directory. A declared file must exist, even
-    # when zero errors make JSONL legitimately empty.
-    for name in ("manifest", "queries", "errors", "summary"):
-        if not report["evidence"][name] or not Path(report["evidence"][name]).is_file():
-            raise ValueError(f"missing {name} evidence")
-    queries = Path(report["evidence"]["queries"])
-    rows = [json.loads(line) for line in queries.read_text(encoding="utf-8").splitlines()]
-    if len(rows) != required or sum(r.get("executed") is True for r in rows) != required:
-        raise ValueError("query evidence does not reconcile to generated/executed counts")
-    statuses = Counter(r.get("status") for r in rows)
-    if set(statuses) - {"ok", "expected_error"} or statuses["ok"] != c["ok"] or \
-            statuses["expected_error"] != c["expected_errors"]:
-        raise ValueError("query evidence status counts disagree with summary")
-    if json.loads(Path(report["evidence"]["summary"]).read_text(encoding="utf-8")) != report:
-        raise ValueError("run summary and reported summary disagree")
-    manifest = json.loads(Path(report["evidence"]["manifest"]).read_text(encoding="utf-8"))
-    for key, expected in (("version", report["version"]), ("seed", report["seed"]),
-                          ("dialect", actual), ("server_banner", db["server_banner"]),
-                          ("generator_version", db["generator_version"])):
-        if manifest.get(key) != expected:
-            raise ValueError(f"manifest {key} disagrees with summary")
 
 
 def main():
@@ -78,8 +56,22 @@ def main():
         path, mode, phase, count = sys.argv[1:]
         if phase not in ("preflight", "live"):
             raise ValueError("invalid phase")
-        report = (load_summary(path)[0] if phase == "live" else
-                  json.loads(Path(path).read_text(encoding="utf-8")))
+        path = Path(path)
+        report = strict_json(path.read_text(encoding="utf-8"))
+        if phase == "live":
+            run_id = report["run_id"]
+            if not isinstance(run_id, str) or not re.fullmatch(r"run-[A-Za-z0-9_-]+", run_id):
+                raise ValueError("invalid run_id")
+            if mode not in ("postgres", "ivory-pg", "ivory-oracle", "opengauss"):
+                raise ValueError("invalid mode")
+            # run_live_matrix writes mode/run-id below the external report;
+            # trust the supplied directory, never absolute paths inside JSON.
+            mode_dir = path.parent / mode
+            bundle = mode_dir / run_id
+            if mode_dir.is_symlink() or bundle.is_symlink():
+                raise ValueError("not a local run bundle")
+            if not same_json(audit(bundle), report):
+                raise ValueError("run summary and reported summary disagree")
         check(report, mode, phase, int(count))
     except (OSError, KeyError, ValueError, TypeError, AttributeError) as e:
         print(f"INCOMPLETE/FAIL: {e}", file=sys.stderr)

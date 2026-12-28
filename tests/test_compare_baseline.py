@@ -2,6 +2,7 @@
 """Exercise the real C++ report producer and strict baseline CLI without a DB."""
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,87 @@ class BaselineEvidenceTests(unittest.TestCase):
         p.write_text(json.dumps(doc))
         (p.parent / "errors.jsonl").write_text("{broken legacy format\n")
         self.compare(p, base, 0)
+
+    def audit(self, directory, code, phrase):
+        script = COMPARE.with_name("check_run_receipt.py")
+        proc = subprocess.run([sys.executable, "-B", str(script), str(directory)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        self.assertIn(phrase, proc.stdout + proc.stderr)
+
+    def test_portable_bundle_with_nonzero_mismatch_and_timeout(self):
+        original = self.emit("outcomes").parent
+        moved = self.root / "download"
+        original.rename(moved)
+        self.audit(moved, 0, "result_mismatches=1, unexpected_errors=2, timeouts=1")
+        # Reuse the same path as a *different* bundle. A missing local sidecar
+        # must not silently be filled from the original host's absolute path.
+        shutil.copytree(moved, original)
+        (moved / "errors.jsonl").unlink()
+        self.audit(moved, 2, "errors.jsonl")
+
+    def test_reject_inconsistent_verification_family_and_counts(self):
+        p = self.emit("outcomes")
+        pristine = p.read_text()
+        for section, field in (("verification", "passed"), ("counts", "result_checked"),
+                               ("counts", "result_mismatches"), ("family", "timeouts")):
+            with self.subTest(section=section, field=field):
+                doc = json.loads(pristine)
+                obj = doc["families"]["fixture"] if section == "family" else doc[section]
+                obj[field] += 1
+                p.write_text(json.dumps(doc))
+                self.audit(p.parent, 2, field)
+
+    def test_row_gaps_duplicate_json_keys_and_boolean_index_fail(self):
+        p = self.emit("clean").parent / "queries.jsonl"
+        pristine = p.read_text()
+        for row in [dict(json.loads(pristine), index=True), dict(json.loads(pristine), index=2)]:
+            p.write_text(json.dumps(row) + "\n")
+            self.audit(p.parent, 2, "index")
+        p.write_text(pristine.replace('{"index":', '{"index":99,"index":', 1))
+        self.audit(p.parent, 2, "line 1")
+
+    def test_swapped_timeout_and_expected_classification_rejected(self):
+        p = self.emit("outcomes")
+        doc = json.loads(p.read_text())
+        for group in doc["errors"]:
+            if "timeout" in group["classifications"]:
+                groups = group["classifications"]
+                groups["expected"] = groups.pop("timeout")
+                if group["classification"] == "timeout":
+                    group["classification"] = "expected"
+        p.write_text(json.dumps(doc))
+        (p.parent / "errors.jsonl").write_text(
+            "".join(json.dumps(g) + "\n" for g in doc["errors"]))
+        self.audit(p.parent, 2, "classifications")
+
+    def test_external_sidecar_is_not_followed(self):
+        src = self.emit("clean").parent
+        dst = self.root / "download"
+        shutil.copytree(src, dst)
+        p = dst / "queries.jsonl"
+        p.unlink()
+        try:
+            p.symlink_to(src / p.name)
+        except OSError as exc:
+            self.skipTest("symlink creation unavailable: " + str(exc))
+        self.audit(dst, 2, "queries.jsonl")
+
+    def test_query_repeatability_is_not_an_independent_result_check(self):
+        p = self.emit("clean")
+        q = p.parent / "queries.jsonl"
+        row = json.loads(q.read_text())
+        row["repeatability_outcome"] = "matched"
+        q.write_text(json.dumps(row) + "\n")
+        doc = json.loads(p.read_text())
+        doc["result_verification"] = dict(repeatability_attempted=1, repeatability_checked=1,
+                                          repeatability_matched=1, repeatability_inconclusive=0,
+                                          result_mismatches=0)
+        p.write_text(json.dumps(doc))
+        self.audit(p.parent, 0, "result_checked=0")
+        doc["result_verification"]["repeatability_checked"] = 0
+        p.write_text(json.dumps(doc))
+        self.audit(p.parent, 2, "repeatability_checked")
 
     def test_unwritable_evidence_path_is_failure(self):
         p = self.root / "not-a-directory"

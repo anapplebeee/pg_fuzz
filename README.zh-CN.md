@@ -151,6 +151,12 @@ Redis 后端是独立的、无第三方依赖的 RESP2 实现，面向 standalon
 
 报告与证据写入前会脱敏 libpq 连接串中的 `password=...`（包括带引号值）。
 
+### 离线核对带回的运行收据
+
+复制整个 run 目录，运行 `python3 -B ci/check_run_receipt.py /path/to/copied/run-directory`。无需连库、不执行 SQL、不依赖原机器的绝对路径。请保留同一目录下的 `summary.json`、`manifest.json`、`queries.jsonl`、`errors.jsonl`。校验器逐行读取查询日志，核对运行身份、查询序号连续性、各语句家族与全局计数、错误分组、夹具逐项结果和重复性统计。四模式矩阵也使用相同的收据校验。
+
+退出 **0 / EVIDENCE_CONSISTENT** 只说明证据内部一致，不代表每条 SQL 通过，更不证明数据库有 bug。`result_mismatch` 已计入 `unexpected_errors`，`timeout` 单列；未核对结果和重复执行一致都不等于独立语义验证。退出 **2 / INCOMPLETE/INVALID** 表示证据不足或不一致；只交汇总或截图不能审计。该工具不是签名、来源证明，也不衡量数据库内部代码覆盖率。
+
 ### Oracle 模式与方言行为
 
 IvorySQL Oracle 模式需连接由数据目录 `ivorysql.conf` 中 `ivorysql.port` 配置的独立端口（例如 55435）。生成器自动识别 `ivorysql.compatible_mode`，不发送 `SET ivorysql.compatible_mode`。

@@ -20,7 +20,25 @@ int main(int argc, char **argv) try {
   record.status = "ok";
   rep.query(record);
   const std::string variant = argv[2];
-  if (variant != "clean") {
+  if (variant == "outcomes") {
+    // Exercise the actual producer with synthetic, non-network results.
+    record.index = 2;
+    record.status = "result_mismatch";
+    record.result_checked = true;
+    rep.query(record);
+    record.index = 3;
+    record.status = "timeout";
+    record.result_checked = false;
+    rep.query(record);
+    record.index = 4;
+    record.status = "parser_error";
+    record.executed = false;
+    rep.query(record);
+    record.index = 5;
+    record.status = "parser_ok";
+    rep.query(record);
+    rep.verify_case("unit case", true, "synthetic evidence only");
+  } else if (variant != "clean") {
     record.index = 2;
     record.status = "expected_error";
     record.sqlstate = "22000";

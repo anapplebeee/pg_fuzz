@@ -30,31 +30,37 @@ mapping = {
 dialect,banner,compat,generator = mapping[engine]
 n = 0 if phase == "preflight" else int(args["max-queries"])
 if phase == "live" and variant == "short": n -= 1
-doc = dict(format="sqlsmith-run-report-v1", version="fake", seed=17,
-    dialect=dialect, database=dict(server_banner=banner, compatible_mode=compat,
+doc = dict(format="sqlsmith-run-report-v1", run_id="run-fixture", version="fake", seed=17, tool="SQLsmith", started_at="start", target="[redacted]",
+    dialect=dialect, database=dict(name="test",server_version="1",server_banner=banner, compatible_mode=compat,
     generator_version=generator),
     counts=dict(generated=n,executed=n,ok=n,expected_errors=0,
         unexpected_errors=0,environmental_errors=0,timeouts=0,
-        broken_connections=0,result_mismatches=0,skipped=0,unique_errors=0),
+        broken_connections=0,result_mismatches=0,result_checked=0,skipped=0,unique_errors=0),
+    families={"case":dict(generated=n,ok=n,expected_errors=0,environmental_errors=0,
+        unexpected_errors=0,timeouts=0,skipped=0,result_checked=0,result_mismatches=0)},
     pre_test=dict(enabled=phase=="live",ok=True,created=1,failures=[]),
     post_test=dict(cleanup_ok=True,schema_exists=False,residual_objects=0),
     verification=dict(total=1 if phase=="live" else 0,
-                      passed=1 if phase=="live" else 0,failed=0),
+                      passed=1 if phase=="live" else 0,failed=0,cases=[{"passed": True}] if phase=="live" else []),
     adaptive_runtime=dict(metadata_refresh_failures=0,fixture_reset_failures=0,
                           concurrent_errors=0),errors=[],evidence={})
 if phase == "live":
     if variant == "missing": sys.exit(0)
-    root = Path(args["evidence-dir"])
+    root = Path(args["evidence-dir"])/doc["run_id"]
     root.mkdir(parents=True,exist_ok=True)
     ev = {key:str(root/filename) for key,filename in
           (("queries","queries.jsonl"),("errors","errors.jsonl"),
            ("manifest","manifest.json"),("summary","summary.json"))}
+    ev["run_dir"]=str(root)
     ev["errors_format"]="jsonl-v2"
     doc["evidence"]=ev
-    Path(ev["queries"]).write_text("".join(json.dumps({"executed":True,"status":"ok"})+"\n" for _ in range(n)))
+    Path(ev["queries"]).write_text("".join(json.dumps({"index":1 if variant=="duplicate" else i+1,
+        "executed":True,"status":"ok","family":"case","result_checked":False,"repeatability_outcome":"not_checked"})+"\n" for i in range(n)))
     Path(ev["errors"]).write_text("")
-    Path(ev["manifest"]).write_text(json.dumps(dict(version="fake",seed=17,
-        dialect=dialect,server_banner=banner,generator_version=generator)))
+    Path(ev["manifest"]).write_text(json.dumps(dict(format="sqlsmith-run-manifest-v1",
+        run_id="run-other" if variant=="mixed" else doc["run_id"],version="fake",seed=17,
+        started_at="start",tool="SQLsmith",database="test",server_version="1",compatible_mode=compat,
+        target_sanitized="[redacted]",dialect=dialect,server_banner=banner,generator_version=generator)))
     Path(ev["summary"]).write_text(json.dumps(doc))
 Path(args["report"]).write_text(json.dumps(doc))
 """
@@ -99,6 +105,12 @@ class MatrixTests(unittest.TestCase):
         for variant in ("og_short","og_missing"):
             r = self.run_matrix(OPENGAUSS_TARGET=variant)
             self.assertNotEqual(r.returncode, 0, r.stdout+r.stderr)
+
+    def test_same_counts_do_not_certify_duplicate_queries_or_mixed_runs(self):
+        for variant in ("duplicate", "mixed"):
+            with self.subTest(variant=variant):
+                r = self.run_matrix(OPENGAUSS_TARGET="og_" + variant)
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_all_four_pass_and_evidence_is_not_overwritten(self):
         for _ in range(2):

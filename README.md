@@ -156,6 +156,12 @@ Statements from value-checked families set `result_checked=true`; the runner val
 
 Passwords in libpq connection strings (`password=...`, including quoted values) are redacted before being written to reports/evidence.
 
+### Offline audit of a returned run
+
+Copy the entire run directory, then run `python3 -B ci/check_run_receipt.py /path/to/copied/run-directory`. No connection, SQL execution, or original-host paths are needed. Keep `summary.json`, `manifest.json`, `queries.jsonl` and `errors.jsonl` together. Query JSONL is read one record at a time. The checker verifies the run identity, contiguous indexes, per-family and total status counts, error groups, fixture results and repeatability counts from their individual records. The live matrix uses the same evidence checks before accepting a workload.
+
+Exit **0 / EVIDENCE_CONSISTENT** means the records agree, not that every query passed or that a database bug was proven. A result mismatch is counted inside unexpected errors; a timeout has its own bucket. Unchecked output and repeatability are not independent semantic verification. Exit **2 / INCOMPLETE/INVALID** means the audit could not be completed; a summary or screenshot alone is insufficient. This is not a signature, origin attestation, or measurement of database code coverage.
+
 ### Oracle mode and dialect behavior
 
 Connect IvorySQL Oracle mode through the independent Oracle port configured by `ivorysql.port` in the data directory's `ivorysql.conf` (for example port 55435). The generator detects `ivorysql.compatible_mode`; no `SET ivorysql.compatible_mode` is issued.

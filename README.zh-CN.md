@@ -46,7 +46,7 @@
 - `--include-ivory-unsupported`：配合 `ivorysql_oracle` 时显式生成支持矩阵中的已知不支持家族（默认过滤，避免刷屏和淹没真实缺陷）。
 - `--skip-ivory-unsupported`：只能与 `--generator=oracle` 配合使用；过滤掉 IvorySQL 6.0 不接受的 Oracle 家族，使同一批 SQL 可同时在 IvorySQL 与真实 Oracle 上执行对比。
 - `--minimize=FILE`：针对 `--target` 对失败 SQL 文件做 delta-debug（按相同错误指纹/SQLSTATE 判定，最多 300 次评估）。
-- `--legacy-self-check`：重新启用 6 个旧版固定期望值自校验家族（默认关闭，避免固定 SQL 骨架限制随机形状；目录目标结果校验与通用重复执行校验仍默认开启）。
+- `--legacy-self-check`：重新启用 6 个旧版固定期望值自校验家族（默认关闭，避免固定 SQL 骨架限制随机形状，且 2026-12-29 复核仍有 90 条 mismatch / 18 条 unexpected，主要来自过期固定期望与已知兼容性差异；目录目标结果校验与通用重复执行校验仍默认开启）。
 - `--result-check=off|repeatability`（默认 `repeatability`）：在同一 DUT 回滚重放符合条件的单条 `SELECT`/DML，并比较精确行多重集或已知受影响行数；捕获不足标 inconclusive，摘要和首行仅用于诊断。
 - `--max-sql-bytes=N`（默认 32768，0 关闭）、`--max-relations=N`（8）、`--max-from-items=N`（4）、`--max-select-items=N`（8）、`--max-srf-rows=N`（200）：单条语句复杂度预算。
 - `--max-family-shape=N`（默认 8，0 关闭）、`--weight-cap=N`（默认 4）：SQL 归一化形状限频与加权公平调度上限（含 timeout 冷却）。
@@ -255,43 +255,47 @@ python3 tools/coverage_report.py --dialect ivorysql_oracle \
 
 ## 最新真库验证
 
-2026-12-28（代码 commit `187315a`）使用 `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261228 --skip-file=docs/skip-known-issues.list --metadata-refresh-every=1000 --fixture-reset-every=2000 --concurrent-sessions=2 --concurrent-every=25` 在 IvorySQL 6.0 Oracle 兼容模式（PostgreSQL 19.0 协议版本，端口 55435）上按默认 `pre_test → test_doing → post_test` 生命周期完成 10 分钟随机测试：
+2026-12-29（代码 commit `cb8aa31`）使用 `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261232 --skip-file=docs/skip-known-issues.list --builtin-sweep --branch-balance --family-weight=oracle_*=3` 在 IvorySQL 6.0 Oracle 兼容模式（PostgreSQL 19.0 协议版本，端口 55435）上按默认 `pre_test → test_doing → post_test` 生命周期完成 10 分钟随机测试：
 
 | 指标 | 结果 |
 | --- | --- |
 | 实际耗时 | 600.3 秒（`--max-seconds=600`） |
-| 生成 / 执行 / 去重 SQL | 71,275 / 71,275 / 69,247 |
-| `ok` | 63,758 |
-| `expected_error` / `timeout` / `environmental_error` | 7,508 / 5 / 0 |
-| `unexpected_error` / `result_mismatch` | 3 / 1 |
-| 返回值自校验 | 19,663 条检查、1 条 `oracle_structured_query` 自校验不一致；3,146 条 repeatability 重放、0 条不一致 |
-| Target rotation | 注册 2,709 个目标、使用 1,537 个、4,371 次 picks |
-| 唯一错误指纹 | 2,739 |
+| 生成 / 执行 / 去重 SQL | 81,185 / 81,185 / 78,613 |
+| `ok` | 73,304 |
+| `expected_error` / `timeout` / `environmental_error` | 7,879 / 2 / 0 |
+| `unexpected_error` / `result_mismatch` | 0 / 0 |
+| 内置目标 sweep | 2,814 / 2,814 个 targetable 内置目标在 706 ms 内执行完成，全部 `ok` |
+| 返回值自校验 | 28,158 条 result checks、0 条不一致；1,577 条 repeatability 重放、1,577 条一致、0 条不一致 |
+| Target rotation | 注册 2,814 个目标、使用 1,628 个、4,643 次 picks |
+| 家族调度 | 168 / 168 个家族被调度；`oracle_*` 占比 26,837 / 81,185（33.1%）；接受 78,371 个形状、拒绝 57,630 个重复形状 |
+| 元数据刷新 | 78 次刷新、0 次失败 |
+| 唯一错误指纹 | 2,760 |
 | `pre_test` | 32 个夹具创建成功，0 失败 |
 | `post_test` | `cleanup_ok=true`、`schema_exists=false`、`residual_objects=0` |
 | 进程 / 服务端 | 退出码 0；0 次连接断开、0 次生成失败、0 个环境错误 |
 
-非 `ok` 记录被有意保留为分类证据，并在证据目录记录可复现 SQL 与生成前 RNG 状态。候选问题（package 函数 `XX000 cache lookup failed for function N`、`ROWNUM`/`EXISTS` 相关子查询自校验不一致、混合 interval typmod 类型解析）、已分类输入域噪声与 5 条语句超时均记录在 [`docs/candidate-bug-report-20261228.md`](docs/candidate-bug-report-20261228.md)。`docs/skip-known-issues.list` 用于干净基线运行，显式过滤 4 条已记录 coredump 规则以及 `oracle_predefined_exceptions`、`oracle_plsql_reverse_loop`；不传 `--skip-file` 时默认只加载 `docs/skip-known-coredump.list` 防护。
+2 条 `timeout`（`select_recursive_cte`、`update`）为普通语句超时（`57014`），不是 unexpected 错误。目标参数值域策略与 `xmlvalidate` stub 过滤消除了此前 10 分钟测试的残余噪声；在 `docs/skip-known-issues.list`（4 条已记录 coredump 规则以及 `oracle_predefined_exceptions`、`oracle_plsql_reverse_loop`）下本轮基线干净。同日与 Oracle 21c 的差分验证（`tools/oracle_diff.py --read-only`）覆盖 98 条内置边界/证据用例（65 条完全一致、17 条双方报错、15 条仅 Oracle 报错）及 300 条随机只读用例（189 条完全一致、0 条值不一致、58 条仅 Oracle 报错、53 条双方报错）；唯一的内置用例值不一致为已提交的 `LENGTH(RAW)` Issue #4689（`length(utl_raw.cast_to_raw('中文测试'))` Oracle 返回 `24`，IvorySQL 返回 `12`）。65 秒 `--legacy-self-check` 复核共 483 条旧版家族记录（375 `ok`、90 `result_mismatch`、18 `unexpected_error`），主要来自过期固定期望值和已提交的兼容性差异，6 个旧版自校验家族继续默认关闭、仅保留 opt-in。
 
-### 执行覆盖率快照（2026-12-28，commit `187315a`）
+### 执行覆盖率快照（2026-12-29，commit `cb8aa31`）
 
-`tools/coverage_report.py` 主口径（`status=ok`）统计：IvorySQL Oracle 来自最终 10 分钟证据，PostgreSQL 来自 20,000 条 live 证据。
+`tools/coverage_report.py` 主口径（`status=ok`）统计：IvorySQL Oracle 来自最终 10 分钟证据（81,185 条），PostgreSQL 16.4 来自 60 秒 live 证据（18,904 条）。inventory contract 行使用 `--builtin-sweep --builtin-inventory` 口径；tokenizer 行为函数名校验回退口径：
 
 | 维度 | `ivorysql_oracle` | `pg` |
 | --- | --- | --- |
-| 语法语句家族 | live 166/198（注册 202；默认调度 166/172） | live 140/140（注册 144） |
+| 语法语句家族 | live 168/200（注册 204；默认调度 168/174） | live 142/142（注册 146） |
 | 语句产生式 | live 124/125（总计 129） | live 120/120（总计 124） |
 | 语法构造 | 40/45 | 39/39 |
 | 功能 features | 11/11 | 10/10 |
-| 经校验内置函数 | 1,457 / 2,629 | 412 / 1,811 |
+| 内置目录目标 | 2,814/4,561 targetable（过滤 1,747）；2,814/2,814 sweep 完成且全部 `ok` | 1,904/3,286 targetable（过滤 1,382）；1,904/1,904 sweep 完成（1,828 `ok`、66 expected、10 environmental） |
+| 经校验内置函数（inventory contract） | 2,734/2,734（100.00%） | 1,833/1,904（96.27%） |
+| 随机 SQL 函数名出现率（tokenizer） | 852/1,417（60.13%） | 654/1,177（55.56%） |
 | package / 成员 | 12/12 package；78/80 成员通过校验（80/80 已执行） | 不适用 |
-| 类型 | 77/80 | 64/65 |
+| 类型 | 79/80 | 64/65 |
 
-### PostgreSQL 16.4 验证（commit `187315a`）
+### PostgreSQL 16.4 验证（commit `cb8aa31`）
 
-- `--generator=pg --builtin-sweep --max-seconds=90 --seed=103 --skip-file=docs/skip-known-coredump.list`：sweep 阶段在 352 ms 内执行全部 1,811/1,811 个 targetable 内置目标；共 29,679 条，其中 `ok=26,541`、`expected_error=3,092`、`environmental_error=45`（本机 PG 构建未启用 libxml 的 `0A000 unsupported XML feature`）、`unexpected_error=0`、`timeout=1`、result checks 2,851/0 不一致、repeatability 2,065/0 不一致；`pre_test` 34 个夹具，`post_test` 清理干净。
-- `--generator=pg --max-seconds=60 --seed=5555 --skip-file=docs/skip-known-coredump.list`：20,000 条，其中 `ok=17,860`、`expected_error=2,108`、`environmental_error=32`（同为无 libxml 环境）、`unexpected_error=0`、`timeout=0`、result checks 728/0 不一致、repeatability 1,488/0 不一致；`pre_test` 36 个夹具，`post_test` 清理干净。
-- 最终代码远端完整构建通过，`ctest --output-on-failure` 10/10 通过。
+- `--generator=pg --builtin-sweep --max-seconds=60 --seed=20261232 --skip-file=docs/skip-known-coredump.list --branch-balance`：sweep 阶段在 384 ms 内执行全部 1,904/1,904 个 targetable 内置目标；共 18,904 条，其中 `ok=17,451`、`expected_error=1,420`、`environmental_error=32`（本机 PG 构建未启用 libxml 的 `0A000 unsupported XML feature`）、`unexpected_error=0`、`timeout=1`、result checks 2,793/0 不一致、repeatability 725/725 一致；`pre_test` 34 个夹具，`post_test` 清理干净（`residual_objects=0`）。
+- 最终代码远端完整构建通过，`ctest --output-on-failure` 18/18 通过。
 
 ### 版本化生成器选择冒烟验证（2026-12-28）
 

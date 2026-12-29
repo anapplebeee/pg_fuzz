@@ -48,7 +48,7 @@ Core options:
 - `--include-ivory-unsupported`: with `--generator=ivorysql_oracle`, also emit the known-unsupported families/features listed in the IvorySQL support matrix (default: filtered out so they do not dominate unexpected-error counts).
 - `--skip-ivory-unsupported`: valid only with `--generator=oracle`; excludes Oracle families that IvorySQL 6.0 does not accept so the same generated SQL can be run on IvorySQL and real Oracle for behavior comparison.
 - `--minimize=FILE`: delta-debug a failing SQL file against `--target` (same error fingerprint/SQLSTATE predicate, max 300 evaluations) and print the smallest failing SQL.
-- `--legacy-self-check`: re-enable the six legacy fixed-expectation self-check families (`oracle_builtin_function_matrix`, `oracle_dual_select`, `oracle_expr_selfcheck`, `oracle_func_sys_extra`, `oracle_pkg_raw_func`, `oracle_sys_function_matrix`), disabled by default because they constrained shape diversity and duplicated catalog-driven validation.
+- `--legacy-self-check`: re-enable the six legacy fixed-expectation self-check families (`oracle_builtin_function_matrix`, `oracle_dual_select`, `oracle_expr_selfcheck`, `oracle_func_sys_extra`, `oracle_pkg_raw_func`, `oracle_sys_function_matrix`), disabled by default because they constrained shape diversity and duplicated catalog-driven validation; a 2026-12-29 recheck still observed 90 mismatches / 18 unexpected across 483 legacy records, mainly stale fixed expectations and already-filed compatibility gaps.
 - `--result-check=off|repeatability` (default `repeatability`): re-execute eligible rollback `SELECT`/DML statements and compare exact typed row multisets (or known affected-row counts); missing/oversized capture is inconclusive. Ordered digest/first row are diagnostics, not equality.
 - `--max-sql-bytes=N` (default 32768, `0` disables), `--max-relations=N` (8), `--max-from-items=N` (4), `--max-select-items=N` (8), `--max-srf-rows=N` (200): per-statement complexity budgets enforced during generation.
 - `--max-family-shape=N` (default 8, `0` disables), `--weight-cap=N` (default 4): normalize each generated SQL into a shape key, cap repeated shapes per family, and bound weighted fair scheduling so low-weight families are not starved and timeout families cool down.
@@ -260,43 +260,47 @@ Nested subqueries are controlled by `query_depth`: scalar subqueries, EXISTS/IN/
 
 ## Latest live verification
 
-On 2026-12-28 (code commit `187315a`), `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261228 --skip-file=docs/skip-known-issues.list --metadata-refresh-every=1000 --fixture-reset-every=2000 --concurrent-sessions=2 --concurrent-every=25` ran against IvorySQL 6.0 Oracle-compatible mode (PostgreSQL 19.0 protocol, port 55435) with the default `pre_test → test_doing → post_test` lifecycle:
+On 2026-12-29 (code commit `cb8aa31`), `sqlsmith --generator=ivorysql_oracle --max-seconds=600 --seed=20261232 --skip-file=docs/skip-known-issues.list --builtin-sweep --branch-balance --family-weight=oracle_*=3` ran against IvorySQL 6.0 Oracle-compatible mode (PostgreSQL 19.0 protocol, port 55435) with the default `pre_test → test_doing → post_test` lifecycle:
 
 | Metric | Result |
 | --- | --- |
 | Wall-clock duration | 600.3 s (`--max-seconds=600`) |
-| Generated / executed / unique SQL | 71,275 / 71,275 / 69,247 |
-| `ok` | 63,758 |
-| `expected_error` / `timeout` / `environmental_error` | 7,508 / 5 / 0 |
-| `unexpected_error` / `result_mismatch` | 3 / 1 |
-| Result self-checks | 19,663 checked, 1 `oracle_structured_query` self-check mismatch; 3,146 repeatability re-executions, 0 mismatches |
-| Target rotation | 2,709 targets registered, 1,537 used, 4,371 picks |
-| Unique error fingerprints | 2,739 |
+| Generated / executed / unique SQL | 81,185 / 81,185 / 78,613 |
+| `ok` | 73,304 |
+| `expected_error` / `timeout` / `environmental_error` | 7,879 / 2 / 0 |
+| `unexpected_error` / `result_mismatch` | 0 / 0 |
+| Built-in sweep | 2,814 / 2,814 targetable built-ins executed in 706 ms, all `ok` |
+| Result self-checks | 28,158 result checks / 0 mismatches; 1,577 repeatability re-executions / 1,577 matched, 0 mismatches |
+| Target rotation | 2,814 targets registered, 1,628 used, 4,643 picks |
+| Family scheduling | 168 / 168 families picked; `oracle_*` share 26,837 / 81,185 (33.1%); 78,371 accepted shapes, 57,630 duplicate shapes rejected |
+| Metadata refresh | 78 refreshes / 0 failures |
+| Unique error fingerprints | 2,760 |
 | `pre_test` | 32 fixtures created, 0 failures |
 | `post_test` | `cleanup_ok=true`, `schema_exists=false`, `residual_objects=0` |
 | Process / server | exit code 0; 0 broken connections, 0 generation failures, 0 environmental errors |
 
-The residual non-`ok` records are deliberately exposed with reproducible SQL and pre-execution RNG state in the evidence directory. Candidate issues (package function `XX000 cache lookup failed for function N`, correlated `ROWNUM`/`EXISTS` self-check mismatch, mixed interval typmod resolution) as well as classified noise and the 5 statement timeouts are documented in [`docs/candidate-bug-report-20261228.md`](docs/candidate-bug-report-20261228.md). `docs/skip-known-issues.list` explicitly filters the 4 already-recorded coredump rules plus `oracle_predefined_exceptions` and `oracle_plsql_reverse_loop` for a clean baseline; without `--skip-file`, only the default `docs/skip-known-coredump.list` guard is active.
+The two `timeout` records (`select_recursive_cte`, `update`) are ordinary statement timeouts (`57014`), not unexpected errors. Target-only argument policies and the `xmlvalidate` stub filter removed the residual noise from earlier 10-minute runs; the 10-minute baseline is clean under `docs/skip-known-issues.list` (4 coredump rules plus `oracle_predefined_exceptions` and `oracle_plsql_reverse_loop`). Differential checks on the same day against Oracle 21c (`tools/oracle_diff.py --read-only`) covered 98 curated/evidence cases (`65` exact matches, `17` both-error, `15` Oracle-only errors) and 300 generated read-only cases (`189` exact matches, `0` value mismatches, `58` Oracle-only errors, `53` both-error); the single curated-case value mismatch is the already-filed `LENGTH(RAW)` issue #4689 (`24` in Oracle vs `12` in IvorySQL for `length(utl_raw.cast_to_raw('中文测试'))`). A 65 s opt-in `--legacy-self-check` revalidation produced 483 legacy records with 90 `result_mismatch` and 18 `unexpected_error` (375 `ok`), dominated by stale fixed expectations and known filed compatibility gaps; the six legacy families remain opt-in and disabled by default.
 
-### Measured execution coverage snapshot (2026-12-28, commit `187315a`)
+### Measured execution coverage snapshot (2026-12-29, commit `cb8aa31`)
 
-`tools/coverage_report.py` primary (`status=ok`) counts from the final IvorySQL Oracle 10-minute evidence and the 20,000-query PostgreSQL live evidence:
+`tools/coverage_report.py` primary (`status=ok`) counts from the final IvorySQL Oracle 10-minute evidence (81,185 records) and the 60 s PostgreSQL 16.4 live evidence (18,904 records). Inventory-contract rows use `--builtin-sweep --builtin-inventory`; tokenizer rows are the function-name fallback measurement:
 
 | Dimension | `ivorysql_oracle` | `pg` |
 | --- | --- | --- |
-| Grammar statement families | 166/198 live (202 registered; 166/172 default-scheduled) | 140/140 live (144 registered) |
+| Grammar statement families | 168/200 live (204 registered; 168/174 default-scheduled) | 142/142 live (146 registered) |
 | Statement productions | 124/125 live (129 total) | 120/120 live (124 total) |
 | Syntax constructs | 40/45 | 39/39 |
 | Features | 11/11 | 10/10 |
-| Built-in functions verified | 1,457 / 2,629 | 412 / 1,811 |
-| Packages / members | 12/12 packages; 78/80 members verified (80/80 executed) | n/a |
-| Types | 77/80 | 64/65 |
+| Built-in catalog targets | 2,814/4,561 targetable (1,747 filtered); 2,814/2,814 swept, all `ok` | 1,904/3,286 targetable (1,382 filtered); 1,904/1,904 swept (1,828 `ok`, 66 expected, 10 environmental) |
+| Built-in functions (inventory contract) | 2,734/2,734 (100.00%) | 1,833/1,904 (96.27%) |
+| Function names observed (tokenizer) | 852/1,417 (60.13%) | 654/1,177 (55.56%) |
+| Packages / members | 12/12 packages; 78/80 members contract-matched (80/80 executed) | n/a |
+| Types | 79/80 | 64/65 |
 
-### PostgreSQL 16.4 verification (commit `187315a`)
+### PostgreSQL 16.4 verification (commit `cb8aa31`)
 
-- `--generator=pg --builtin-sweep --max-seconds=90 --seed=103 --skip-file=docs/skip-known-coredump.list`: the sweep stage executed all 1,811/1,811 targetable built-ins in 352 ms; 29,679 records total with 26,541 `ok`, 3,092 `expected_error`, 45 `environmental_error` (local PG build without libxml: `0A000 unsupported XML feature`), 0 `unexpected_error`, 1 timeout, 2,851 result checks / 0 mismatches, 2,065 repeatability re-executions / 0 mismatches; `pre_test` 34 fixtures, `post_test` clean.
-- `--generator=pg --max-seconds=60 --seed=5555 --skip-file=docs/skip-known-coredump.list`: 20,000 records with 17,860 `ok`, 2,108 `expected_error`, 32 `environmental_error` (same no-libxml build), 0 `unexpected_error`, 0 timeouts, 728 result checks / 0 mismatches, 1,488 repeatability re-executions / 0 mismatches; `pre_test` 36 fixtures, `post_test` clean.
-- Remote full build and `ctest --output-on-failure`: 10/10 tests passed on the final code.
+- `--generator=pg --builtin-sweep --max-seconds=60 --seed=20261232 --skip-file=docs/skip-known-coredump.list --branch-balance`: the sweep stage executed all 1,904/1,904 targetable built-ins in 384 ms; 18,904 records total with 17,451 `ok`, 1,420 `expected_error`, 32 `environmental_error` (local PG build without libxml: `0A000 unsupported XML feature`), 0 `unexpected_error`, 1 timeout, 2,793 result checks / 0 mismatches, 725 repeatability re-executions / 725 matched; `pre_test` 34 fixtures, `post_test` clean (`residual_objects=0`).
+- Remote full build and `ctest --output-on-failure`: 18/18 tests passed on the final code.
 
 ### Versioned generator selection smoke checks (2026-12-28)
 

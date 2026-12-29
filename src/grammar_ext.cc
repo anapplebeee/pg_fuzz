@@ -5142,6 +5142,11 @@ bool safe_only_mode = false;
 bool skip_ivory_unsupported_mode = false;
 bool include_ivory_unsupported_mode = false;
 bool legacy_self_check_mode = false;
+struct family_weight_override {
+  std::string pattern;
+  int weight;
+};
+std::vector<family_weight_override> family_weight_overrides;
 std::string last_family_name;
 bool last_family_autocommit = false;
 bool last_family_safe = true;
@@ -5433,6 +5438,40 @@ void set_last_statement_meta(const std::string &family, bool autocommit,
   last_family_safe = safe_only;
 }
 
+void set_family_weight_override(const std::string &pattern, int weight)
+{
+  if (pattern.empty() || weight < 1)
+    return;
+  for (auto &entry : family_weight_overrides) {
+    if (entry.pattern == pattern) {
+      entry.weight = weight;
+      return;
+    }
+  }
+  family_weight_overrides.push_back({pattern, weight});
+}
+
+namespace {
+
+int family_effective_weight(const statement_family &family)
+{
+  int weight = family.weight;
+  if (!family.name)
+    return weight;
+  for (const auto &entry : family_weight_overrides) {
+    bool matched = entry.pattern == family.name;
+    if (!matched && entry.pattern.size() > 1 && entry.pattern.back() == '*') {
+      const std::string prefix = entry.pattern.substr(0, entry.pattern.size() - 1);
+      matched = starts_with(family.name, prefix.c_str());
+    }
+    if (matched)
+      weight = entry.weight;
+  }
+  return weight;
+}
+
+} // namespace
+
 shared_ptr<prod> native_statement_factory(struct scope *s)
 {
   vector<const statement_family *> candidates;
@@ -5511,7 +5550,7 @@ shared_ptr<prod> native_statement_factory(struct scope *s)
   sched_candidates.reserve(candidates.size());
   for (auto *f : candidates) {
     by_name[f->name] = f;
-    sched_candidates.push_back({ f->name, f->weight });
+    sched_candidates.push_back({ f->name, family_effective_weight(*f) });
   }
 
   family_scheduler::scheduler &sched = family_scheduler::scheduler::global();

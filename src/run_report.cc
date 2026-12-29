@@ -236,6 +236,12 @@ error_class classify_error(const std::string &sqlstate,
         return error_class::unexpected;
       return error_class::expected;                     // data exception
     }
+    if (state == "55P03") {
+      // lock_not_available is the documented result of NOWAIT lock attempts
+      // colliding with another concurrent session; treat it as an expected
+      // operational outcome rather than an engine defect.
+      return error_class::expected;
+    }
     if (cls == "23") return error_class::expected;      // integrity constraint
     if (cls == "54") return error_class::expected;      // program/resource limit
     if (cls == "42" && state == "42501") return error_class::environmental;

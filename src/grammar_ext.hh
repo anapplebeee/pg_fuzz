@@ -98,6 +98,10 @@ bool skip_ivory_unsupported_enabled();
 /// ivorysql_oracle generator (for explicitly probing known gaps).
 void set_include_ivory_unsupported(bool enabled);
 bool include_ivory_unsupported_enabled();
+/// Override the scheduling weight of matching statement families for this
+/// process.  `pattern` is either an exact family name or a prefix ending in
+/// `*` (for example `oracle_*`).  Later matching rules win.
+void set_family_weight_override(const std::string &pattern, int weight);
 /// IvorySQL-specific gram.y extras (REPACK and WAIT, present in ora_gram.y).
 std::vector<statement_family> ivory_statement_families();
 std::shared_ptr<table_ref> make_table_func_ref(struct prod *p);

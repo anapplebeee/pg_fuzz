@@ -26,6 +26,7 @@ target_sources(sqlsmith PRIVATE
         src/target_rotation.cc src/target_rotation.hh
         src/package_meta.cc src/package_meta.hh
         src/builtin_catalog.cc src/builtin_catalog.hh
+        src/builtin_arg_policy.cc src/builtin_arg_policy.hh
         src/pg_builtin.cc src/pg_builtin.hh
         src/scenario_prods.cc src/scenario_prods.hh
         src/type_value.cc src/type_value.hh
@@ -174,6 +175,10 @@ if (BUILD_TESTING)
     sqlsmith_add_unit_test(test_grammar_trace
         tests/test_grammar_trace.cc src/grammar_tree.cc src/random.cc)
     add_test(NAME grammar_trace_unit COMMAND test_grammar_trace)
+
+    sqlsmith_add_unit_test(test_builtin_arg_policy
+        tests/test_builtin_arg_policy.cc src/builtin_arg_policy.cc)
+    add_test(NAME builtin_arg_policy_unit COMMAND test_builtin_arg_policy)
 
     sqlsmith_add_unit_test(test_generation_policy
         tests/test_generation_policy.cc

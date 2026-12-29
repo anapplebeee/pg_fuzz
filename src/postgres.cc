@@ -1,6 +1,7 @@
 #include "postgres.hh"
 #include "config.h"
 #include "package_meta.hh"
+#include "builtin_arg_policy.hh"
 #include "server_version.hh"
 #include "skip_filter.hh"
 #include "result_verify.hh"
@@ -717,6 +718,7 @@ schema_pqxx::schema_pqxx(std::string &conninfo, bool no_catalog,
 	     "and proname <> 'pg_event_trigger_table_rewrite_oid' "
 	     "and proname <> 'lastval' "
 	     "and proname <> 'pg_has_role' "
+	     "and proname <> 'xmlvalidate' "
 	     "and proname <> 'uuid' "
 	     "and proname <> 'amvalidate' "
 	     "and proname <> 'row_security_active' "
@@ -1310,8 +1312,18 @@ void schema_pqxx::load_builtin_catalog(pqxx::work &w)
     if (t.targetable) {
       auto it = loaded_kinds.find(routine_key(schema, name, args));
       if (it == loaded_kinds.end()) {
-        t.targetable = false;
-        t.filter_reason = "generator_filter";
+        if (!builtin_arg_policy::target_only_routine(schema, name, args)) {
+          t.targetable = false;
+          t.filter_reason = "generator_filter";
+        } else if (t.target_kind == builtin_catalog::kind::scalar ||
+                   t.target_kind == builtin_catalog::kind::set_returning) {
+          // The routine is intentionally absent from the generic funcall
+          // loader, but has a targeted argument-domain policy for the
+          // builtin sweep.  Keep its catalog-derived kind and id.
+        } else {
+          t.targetable = false;
+          t.filter_reason = "generator_filter";
+        }
       } else {
         t.target_kind = it->second;
         t.id = builtin_catalog::make_target_id(t.target_kind, schema, "",

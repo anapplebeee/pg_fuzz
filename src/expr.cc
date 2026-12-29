@@ -7,6 +7,7 @@
 #include <string>
 
 #include "random.hh"
+#include "builtin_arg_policy.hh"
 #include "relmodel.hh"
 #include "grammar.hh"
 #include "schema.hh"
@@ -35,6 +36,17 @@ sqltype *pick_scalar_type(prod *p, sqltype *constraint = 0)
   if (types.empty())
     throw runtime_error("no scalar type available");
   return random_pick(types);
+}
+
+string catalog_type_name_literal(prod *p)
+{
+  auto types = p->scope->schema->common_types();
+  if (types.empty())
+    return "'int4'";
+  string name = schema::base_type_name(random_pick(types)->name);
+  if (name.empty())
+    return "'int4'";
+  return "'" + name + "'";
 }
 
 void find_table_column(prod *p, sqltype *type, table *&tab, column *&col)
@@ -564,7 +576,14 @@ funcall::funcall(prod *p, sqltype *type_constraint, bool agg)
     sqltype *argtype = proc->argtypes[i];
     assert(argtype);
     shared_ptr<value_expr> expr;
-    if (proc->name == "setweight" && i == 1 &&
+    const auto rule = builtin_arg_policy::argument_rule(
+        proc->name, i, schema::base_type_name(argtype->name));
+    if (rule == builtin_arg_policy::special_argument::catalog_type_name)
+      expr = make_shared<literal_expr>(this, argtype,
+                                       catalog_type_name_literal(this));
+    else if (rule == builtin_arg_policy::special_argument::invalid_oid)
+      expr = make_shared<literal_expr>(this, argtype, "'0'");
+    else if (proc->name == "setweight" && i == 1 &&
         schema::base_type_name(argtype->name) == "char")
       expr = make_shared<literal_expr>(this, argtype, "'A'");
     else if (takes_schema_name_first(proc, i))

@@ -356,7 +356,7 @@ int main(int argc, char *argv[])
   cerr << PACKAGE_NAME " " GITREV << endl;
 
   map<string,string> options;
-  regex optregex("--(help|no-connect|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|branch-balance|redis-key-prefix)(?:=((?:.|\n)*))?");
+  regex optregex("--(help|no-connect|log-to|verbose|target|sqlite|monetdb|version|dump-all-graphs|dump-all-queries|seed|dry-run|max-queries|max-seconds|rng-state|exclude-catalog|grammar-coverage|subquery-depth|pre-test|pre-test-schema|evidence-dir|report|verify|fail-on-unexpected|safe-only|require-test-db|allow-database|statement-timeout-ms|minimize|generator|skip-ivory-unsupported|include-ivory-unsupported|legacy-self-check|skip-file|builtin-sweep|builtin-inventory|max-sql-bytes|max-relations|max-from-items|max-select-items|max-srf-rows|max-family-shape|weight-cap|family-weight|result-check|metadata-refresh-every|fixture-reset-every|target-rotate|concurrent-sessions|concurrent-every|parser|branch-balance|redis-key-prefix)(?:=((?:.|\n)*))?");
   
   bool option_parse_error = false;
   for(char **opt = argv+1 ;opt < argv+argc; opt++) {
@@ -441,6 +441,7 @@ int main(int argc, char *argv[])
       "    --max-srf-rows=N     bound generate_series rows per SRF call (default 200)" << endl <<
       "    --max-family-shape=N cap identical normalized shapes per family (default 8; 0 disables)" << endl <<
       "    --weight-cap=N       cap effective family weight in fair scheduling (default 4)" << endl <<
+      "    --family-weight=NAME=N[,NAME=N...] override family scheduling weight (NAME may end with *; repeatable via comma list)" << endl <<
       "    --result-check=MODE  off | repeatability (default; rollback SELECT/DML exact row-bag or affected-count check)" << endl <<
       "    --metadata-refresh-every=N reload test schema metadata every N scheduled statements (default 1000; 0 disables)" << endl <<
       "    --fixture-reset-every=N replay fixture inserts every N scheduled statements (experimental; default 0)" << endl <<
@@ -581,6 +582,48 @@ int main(int argc, char *argv[])
   if (!parse_budget("max-family-shape", 0, 100000, max_family_shape) ||
       !parse_budget("weight-cap", 1, 1000, weight_cap))
     return 1;
+  if (options.count("family-weight")) {
+    auto trim = [](std::string v) {
+      size_t b = v.find_first_not_of(" \t");
+      size_t e = v.find_last_not_of(" \t");
+      if (b == std::string::npos)
+        return std::string();
+      return v.substr(b, e - b + 1);
+    };
+    std::string spec = options["family-weight"];
+    if (trim(spec).empty()) {
+      cerr << "invalid --family-weight: expected NAME=N" << endl;
+      return 1;
+    }
+    std::stringstream stream(spec);
+    std::string item;
+    while (std::getline(stream, item, ',')) {
+      item = trim(item);
+      size_t eq = item.rfind('=');
+      if (eq == std::string::npos) {
+        cerr << "invalid --family-weight entry: " << item << endl;
+        return 1;
+      }
+      std::string name = trim(item.substr(0, eq));
+      std::string raw_weight = trim(item.substr(eq + 1));
+      int weight = 0;
+      bool numeric = !name.empty() && !raw_weight.empty();
+      size_t used = 0;
+      if (numeric) {
+        try {
+          weight = std::stoi(raw_weight, &used);
+        } catch (const std::exception &) {
+          numeric = false;
+        }
+      }
+      if (!numeric || used != raw_weight.size() || weight < 1 || weight > 1000) {
+        cerr << "invalid --family-weight entry: " << item
+             << " (expected NAME=WEIGHT with 1 <= WEIGHT <= 1000)" << endl;
+        return 1;
+      }
+      set_family_weight_override(name, weight);
+    }
+  }
   family_scheduler::scheduler::global().configure(max_family_shape, weight_cap);
   family_scheduler::scheduler::global().reset();
 

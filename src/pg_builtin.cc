@@ -14,6 +14,7 @@
 
 #include "prod.hh"
 #include "random.hh"
+#include "builtin_arg_policy.hh"
 #include "relmodel.hh"
 #include "schema.hh"
 #include "target_rotation.hh"
@@ -323,11 +324,133 @@ string range_bound_literal(const string &type, bool upper)
   return string();
 }
 
-string build_call(const builtin_catalog::target &t, bool typical_inputs)
+string catalog_type_literal(scope *s)
+{
+  if (s && s->schema) {
+    auto types = s->schema->common_types();
+    if (!types.empty()) {
+      sqltype *picked = types[rnd_int(0, static_cast<int>(types.size()) - 1)];
+      string name = schema::base_type_name(picked->name);
+      if (!name.empty())
+        return quote_literal(name);
+    }
+  }
+  return "'int4'";
+}
+
+bool is_temporal_or_interval_type(const string &type)
+{
+  return type == "date" || type == "time" || type == "timetz" ||
+         type == "timestamp" || type == "timestamptz" ||
+         type == "interval" || type == "oradate" ||
+         type == "oratimestamp" || type == "oratimestamptz" ||
+         type == "oratimestampltz" || type == "dsinterval" ||
+         type == "yminterval";
+}
+
+string special_literal(const builtin_arg_policy::special_argument rule,
+                       const builtin_catalog::target &t, size_t index,
+                       const vector<string> &arg_types)
+{
+  using builtin_arg_policy::special_argument;
+  switch (rule) {
+  case special_argument::catalog_type_name:
+    return catalog_type_literal(nullptr);
+  case special_argument::invalid_oid:
+    return quote_literal("0");
+  case special_argument::date_part_field: {
+    string field = "day";
+    if (index + 1 < arg_types.size() &&
+        (arg_types[index + 1] == "time" || arg_types[index + 1] == "timetz" ||
+         arg_types[index + 1] == "oratime" ||
+         arg_types[index + 1] == "oratimetz"))
+      field = "hour";
+    return quote_literal(field);
+  }
+  case special_argument::date_trunc_field:
+    return quote_literal("day");
+  case special_argument::timezone_name:
+    return quote_literal("UTC");
+  case special_argument::timezone_interval:
+    return quote_literal("01:02:03");
+  case special_argument::encoding_name:
+    return quote_literal("UTF8");
+  case special_argument::encode_format:
+    return quote_literal("hex");
+  case special_argument::hex_text:
+    return quote_literal("616263");
+  case special_argument::regex_pattern:
+    return quote_literal("[a-z]+");
+  case special_argument::regex_replacement:
+    return quote_literal("x");
+  case special_argument::regex_flags:
+    return quote_literal("i");
+  case special_argument::regex_position:
+    return "1";
+  case special_argument::regex_occurrence:
+    return "1";
+  case special_argument::angle_value:
+    return to_string(rnd_int(-99, 99) / 100.0);
+  case special_argument::acosh_value:
+    return to_string((100 + rnd_int(1, 500)) / 100.0);
+  case special_argument::positive_value:
+    return to_string(rnd_int(1, 500) / 100.0);
+  case special_argument::exp_value:
+    return to_string(rnd_int(-300, 300) / 100.0);
+  case special_argument::log_base:
+    return to_string(rnd_int(2, 10)) + ".0";
+  case special_argument::power_base:
+    return to_string(rnd_int(50, 500) / 100.0);
+  case special_argument::power_exponent:
+    return to_string(rnd_int(-200, 300) / 100.0);
+  case special_argument::factorial_integer:
+    return to_string(rnd_int(1, 10));
+  case special_argument::positive_fraction:
+    return to_string(rnd_int(50, 500) / 100.0);
+  case special_argument::zero_index:
+    return "0";
+  case special_argument::byte_value:
+    return to_string(rnd_int(0, 255));
+  case special_argument::bit_value:
+    return rnd_int(0, 1) ? "1" : "0";
+  case special_argument::date_input_text:
+    return quote_literal("2024-01-02");
+  case special_argument::date_format_text:
+    return quote_literal("YYYY-MM-DD");
+  case special_argument::timestamp_input_text:
+    return quote_literal("2024-01-02 03:04:05");
+  case special_argument::timestamp_format_text:
+    return quote_literal("YYYY-MM-DD HH24:MI:SS");
+  case special_argument::to_char_format: {
+    string first = arg_types.empty() ? "" : arg_types[0];
+    if (first == "interval" || first == "dsinterval" ||
+        first == "yminterval")
+      return quote_literal("HH24:MI:SS");
+    if (is_temporal_or_interval_type(first))
+      return quote_literal("YYYY-MM-DD HH24:MI:SS");
+    return quote_literal("999999");
+  }
+  case special_argument::number_input_text:
+    return quote_literal("123");
+  case special_argument::number_format_text:
+    return quote_literal("999");
+  case special_argument::json_array_literal:
+    return quote_literal("[1,2,3]");
+  case special_argument::none:
+    break;
+  }
+  return quote_literal("1");
+}
+
+string build_call(scope *s, const builtin_catalog::target &t,
+                  bool typical_inputs)
 {
   (void)typical_inputs;
   string call = qualified_call(t);
   string args;
+  vector<string> arg_types;
+  for (const auto &p : t.params)
+    arg_types.push_back(lower_copy(trim_copy(p.type_name)));
   int state_len = fixed_state_array_len(t.name);
   bool range = is_range_constructor(t.name) &&
                (t.params.size() == 2 || t.params.size() == 3);
@@ -335,32 +458,35 @@ string build_call(const builtin_catalog::target &t, bool typical_inputs)
     if (i)
       args += ", ";
     string expr;
-    if (i == 0 && (t.name == "query_to_xml" ||
+    string ptype = sql_type_name(t.params[i].type_name);
+    const auto rule = builtin_arg_policy::argument_rule(
+        t.name, i, ptype, &arg_types);
+    if (rule != builtin_arg_policy::special_argument::none) {
+      string lit = rule == builtin_arg_policy::special_argument::catalog_type_name
+                       ? catalog_type_literal(s)
+                       : special_literal(rule, t, i, arg_types);
+      expr = cast_to(ptype, lit);
+    } else if (i == 0 && (t.name == "query_to_xml" ||
                    t.name == "query_to_xmlschema" ||
                    t.name == "query_to_xml_and_xmlschema")) {
       expr = "cast('select 1' as text)";
     } else if (i == 0 && t.name.rfind("schema_to_xml", 0) == 0) {
-      expr = cast_to(sql_type_name(t.params[i].type_name),
-                     quote_literal("public"));
+      expr = cast_to(ptype, quote_literal("public"));
     } else if (range && i == 2) {
       static const char *flags[] = { "[]", "[)", "(]", "()" };
-      string ptype = sql_type_name(t.params[i].type_name);
       expr = ptype.size() >= 2 && ptype.compare(ptype.size() - 2, 2, "[]") == 0
                  ? cast_to(ptype, quote_literal("{}"))
                  : cast_to(ptype, quote_literal(flags[rnd_int(0, 3)]));
     } else if (range && (i == 0 || i == 1)) {
-      string ptype = sql_type_name(t.params[i].type_name);
       string lit = range_bound_literal(ptype, i == 1);
       expr = lit.empty() ? typed_argument(t.params[i].type_name)
                          : cast_to(ptype, lit);
     } else if (state_len > 0) {
-      string ptype = sql_type_name(t.params[i].type_name);
       expr = ptype.size() >= 2 && ptype.compare(ptype.size() - 2, 2, "[]") == 0
                  ? typed_argument(t.params[i].type_name, state_len)
                  : typed_argument(t.params[i].type_name);
     } else if (t.name == "xpath" || t.name == "xpath_exists" ||
                t.name == "xmlexists") {
-      string ptype = sql_type_name(t.params[i].type_name);
       if (i == 0 && (ptype == "text" || ptype == "varchar" ||
                      ptype == "bpchar" || ptype == "name"))
         expr = cast_to(ptype, quote_literal("/a"));
@@ -444,7 +570,7 @@ struct pg_builtin_target_prod : prod {
                          bool typical_inputs) : prod(p) {
     scope = s;
     target_ids.push_back(t.id);
-    string call = build_call(t, typical_inputs);
+    string call = build_call(s, t, typical_inputs);
     switch (t.target_kind) {
     case builtin_catalog::kind::set_returning: {
       string rows = "(select count(*) from (select * from " + call +

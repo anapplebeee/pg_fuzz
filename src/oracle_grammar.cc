@@ -22,6 +22,7 @@
 #include <tuple>
 #include <vector>
 
+#include "builtin_arg_policy.hh"
 #include "expr.hh"
 #include "grammar_tree.hh"
 #include "pg_builtin.hh"
@@ -9010,12 +9011,134 @@ bool oracle_bc_typical_arg(const builtin_catalog::target &t, size_t idx,
   return false;
 }
 
+string oracle_bc_catalog_type_name(scope *s)
+{
+  if (s && s->schema) {
+    auto types = s->schema->common_types();
+    if (!types.empty()) {
+      sqltype *picked =
+          types[oracle_int(0, static_cast<int>(types.size()) - 1)];
+      string name = schema::base_type_name(picked->name);
+      if (!name.empty())
+        return name;
+    }
+  }
+  return "int4";
+}
+
+bool oracle_bc_is_temporal_type(const string &type)
+{
+  return type == "date" || type == "time" || type == "timetz" ||
+         type == "timestamp" || type == "timestamptz" ||
+         type == "oradate" || type == "oratimestamp" ||
+         type == "oratimestamptz" || type == "oratimestampltz" ||
+         type == "interval" || type == "dsinterval" ||
+         type == "yminterval";
+}
+
+string oracle_bc_special_argument_literal(
+    scope *s, const builtin_arg_policy::special_argument rule,
+    const builtin_catalog::target &t, size_t index,
+    const vector<string> &arg_types)
+{
+  using builtin_arg_policy::special_argument;
+  (void)t;
+  switch (rule) {
+  case special_argument::catalog_type_name:
+    return oracle_sql_string(oracle_bc_catalog_type_name(s));
+  case special_argument::invalid_oid:
+    return "0";
+  case special_argument::date_part_field: {
+    string field = "day";
+    if (index + 1 < arg_types.size() &&
+        (arg_types[index + 1] == "time" ||
+         arg_types[index + 1] == "timetz"))
+      field = "hour";
+    return oracle_sql_string(field);
+  }
+  case special_argument::date_trunc_field:
+    return oracle_sql_string("day");
+  case special_argument::timezone_name:
+    return oracle_sql_string("UTC");
+  case special_argument::timezone_interval:
+    return oracle_sql_string("01:02:03");
+  case special_argument::encoding_name:
+    return oracle_sql_string("UTF8");
+  case special_argument::encode_format:
+    return oracle_sql_string("hex");
+  case special_argument::hex_text:
+    return oracle_sql_string("616263");
+  case special_argument::regex_pattern:
+    return oracle_sql_string("[a-z]+");
+  case special_argument::regex_replacement:
+    return oracle_sql_string("x");
+  case special_argument::regex_flags:
+    return oracle_sql_string("i");
+  case special_argument::regex_position:
+    return "1";
+  case special_argument::regex_occurrence:
+    return "1";
+  case special_argument::angle_value:
+    return to_string(oracle_int(-99, 99) / 100.0);
+  case special_argument::acosh_value:
+    return to_string((100 + oracle_int(1, 500)) / 100.0);
+  case special_argument::positive_value:
+    return to_string(oracle_int(1, 500) / 100.0);
+  case special_argument::exp_value:
+    return to_string(oracle_int(-300, 300) / 100.0);
+  case special_argument::log_base:
+    return to_string(oracle_int(2, 10)) + ".0";
+  case special_argument::power_base:
+    return to_string(oracle_int(50, 500) / 100.0);
+  case special_argument::power_exponent:
+    return to_string(oracle_int(-200, 300) / 100.0);
+  case special_argument::factorial_integer:
+    return to_string(oracle_int(1, 10));
+  case special_argument::positive_fraction:
+    return to_string(oracle_int(50, 500) / 100.0);
+  case special_argument::zero_index:
+    return "0";
+  case special_argument::byte_value:
+    return to_string(oracle_int(0, 255));
+  case special_argument::bit_value:
+    return oracle_chance(1, 2) ? "1" : "0";
+  case special_argument::date_input_text:
+    return oracle_sql_string("2024-01-02");
+  case special_argument::date_format_text:
+    return oracle_sql_string("YYYY-MM-DD");
+  case special_argument::timestamp_input_text:
+    return oracle_sql_string("2024-01-02 03:04:05");
+  case special_argument::timestamp_format_text:
+    return oracle_sql_string("YYYY-MM-DD HH24:MI:SS");
+  case special_argument::to_char_format: {
+    string first = arg_types.empty() ? "" : arg_types[0];
+    if (first == "interval" || first == "dsinterval" ||
+        first == "yminterval")
+      return oracle_sql_string("HH24:MI:SS");
+    if (oracle_bc_is_temporal_type(first))
+      return oracle_sql_string("YYYY-MM-DD HH24:MI:SS");
+    return oracle_sql_string("999999");
+  }
+  case special_argument::number_input_text:
+    return oracle_sql_string("123");
+  case special_argument::number_format_text:
+    return oracle_sql_string("999");
+  case special_argument::json_array_literal:
+    return oracle_sql_string("[1,2,3]");
+  case special_argument::none:
+    break;
+  }
+  return "1";
+}
+
 string oracle_bc_build_function(scope *s, const builtin_catalog::target &t,
                                 string &check_kind)
 {
-  (void)s;
   string callee = t.schema + "." + t.name;
   vector<string> args;
+  vector<string> arg_types;
+  for (const auto &p : t.params)
+    arg_types.push_back(oracle_bc_lower(schema::base_type_name(p.type_name)));
   if (t.name == "generate_series" &&
       t.params.size() >= 2) {
     string ty0 = oracle_bc_lower(t.params[0].type_name);
@@ -9071,7 +9194,11 @@ string oracle_bc_build_function(scope *s, const builtin_catalog::target &t,
     for (size_t i = 0; i < t.params.size(); ++i) {
       const auto &p = t.params[i];
       string expr;
-      if (!oracle_bc_typical_arg(t, i, expr))
+      const auto rule = builtin_arg_policy::argument_rule(
+          t.name, i, arg_types[i], &arg_types);
+      if (rule != builtin_arg_policy::special_argument::none)
+        expr = oracle_bc_special_argument_literal(s, rule, t, i, arg_types);
+      else if (!oracle_bc_typical_arg(t, i, expr))
         expr = oracle_bc_literal(p.type_name);
       args.push_back(oracle_bc_cast_arg(p.type_name, expr));
     }

@@ -62,6 +62,13 @@ try {
           "strict 23 stays expected");
   require(classify_error("23505", "duplicate key value violates unique constraint") == error_class::expected,
           "23 class expected");
+  require(classify_error("55P03",
+      "could not obtain lock on relation \"fixture\".\"t\"", true) ==
+              error_class::expected,
+          "NOWAIT lock conflict is expected under concurrent sessions");
+  require(classify_error("55P03", "could not obtain lock on relation") ==
+              error_class::expected,
+          "55P03 lock not available expected");
   require(classify_error("57014", "canceling statement due to statement timeout") == error_class::timeout,
           "timeout SQLSTATE");
   require(classify_error("", "ERROR: canceling statement due to statement timeout") == error_class::timeout,

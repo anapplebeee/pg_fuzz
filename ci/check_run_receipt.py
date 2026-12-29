@@ -124,7 +124,8 @@ def audit(directory):
     sql_seen = {}
     synthetic = report.get("synthetic_fixture")
     root_forms = set()
-    if "synthetic_fixture" in report and not isinstance(synthetic, dict):
+    if ("synthetic_fixture" in report or report.get("version") in {
+            "native-ast-fixture", "native-ast-fixture-v2"}) and not isinstance(synthetic, dict):
         raise ValueError("invalid synthetic fixture provenance")
     grouped, logged = Counter(), Counter()
     for group in groups:
@@ -181,8 +182,17 @@ def audit(directory):
                   "unique_executed_sql": executed_unique, "unique_sql": executed_unique}
         reconcile(counts, unique, unique, "unique SQL counts")
     if synthetic is not None:
-        if synthetic.get("catalog_origin") != "CPU_ONLY_SYNTHETIC" or report["version"] != "native-ast-fixture":
+        if synthetic.get("catalog_origin") != "CPU_ONLY_SYNTHETIC" or report["version"] not in {
+                "native-ast-fixture", "native-ast-fixture-v2"}:
             raise ValueError("invalid synthetic fixture identity")
+        if report["version"] == "native-ast-fixture-v2":
+            if (synthetic.get("catalog_profile") != "pg16-basic-synthetic-v2" or
+                    synthetic.get("catalog_validation") != "SYNTHETIC_REFERENCE_ONLY" or
+                    synthetic.get("count_signature") != {"argument": "int4", "result": "int8"} or
+                    integer(synthetic, "catalog_version_num") != 160004):
+                raise ValueError("synthetic reference catalog contract disagrees")
+        elif {"catalog_profile", "catalog_validation", "count_signature"} & synthetic.keys():
+            raise ValueError("legacy synthetic receipt cannot claim the v2 profile")
         attempts = integer(synthetic, "attempts")
         if (attempts > integer(synthetic, "attempt_limit") or
                 attempts != totals["generated"] + integer(counts, "generation_failures")):

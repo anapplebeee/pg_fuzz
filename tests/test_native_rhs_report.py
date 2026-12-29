@@ -65,7 +65,7 @@ class NativeRhsEvidenceTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 _, _, summary, rows = self.runs[mode]
                 self.assertTrue(rows)
-                self.assertEqual(summary["version"], "native-ast-fixture")
+                self.assertEqual(summary["version"], "native-ast-fixture-v2")
                 self.assertEqual(summary["counts"]["executed"], 0)
                 forms = {f for row in rows for f in rhs.validate_query(row)}
                 self.assertEqual(forms, set(rhs.reviewed_shapes(source_id)))
@@ -109,6 +109,10 @@ class NativeRhsEvidenceTest(unittest.TestCase):
                     self.assertEqual(fixture["mode"], mode)
                     self.assertEqual(fixture["catalog_origin"], "CPU_ONLY_SYNTHETIC")
                     self.assertEqual(fixture["catalog_version_num"], 160004)
+                    self.assertEqual(fixture["catalog_profile"], "pg16-basic-synthetic-v2")
+                    self.assertEqual(fixture["catalog_validation"], "SYNTHETIC_REFERENCE_ONLY")
+                    self.assertEqual(fixture["count_signature"], {"argument": "int4",
+                                                                   "result": "int8"})
                     self.assertLessEqual(fixture["attempts"], fixture["attempt_limit"])
                     c = receipt["counts"]
                     self.assertEqual(fixture["attempts"], c["generated"] + c["generation_failures"])
@@ -144,6 +148,36 @@ class NativeRhsEvidenceTest(unittest.TestCase):
         doc["synthetic_fixture"]["accepted_root_forms"] += 1
         p.write_text(json.dumps(doc))
         check(2, "root form counts disagree")
+
+    def test_cpu_fixture_receipt_rejects_narrowed_and_unverified_catalog(self):
+        p, _, doc, _ = make_fixture(BINARY, Path(self.temp.name), "pg")
+        audit = ROOT / "ci" / "check_run_receipt.py"
+
+        def check(expected, data):
+            p.write_text(json.dumps(data))
+            proc = subprocess.run([sys.executable, "-B", str(audit), str(p.parent)],
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+            if expected:
+                self.assertRegex(proc.stdout + proc.stderr,
+                                 r"synthetic (reference catalog contract|fixture provenance)")
+
+        check(0, doc)
+        for key, bad_value in (
+                ("count_signature", {"argument": "int4", "result": "int4"}),
+                ("catalog_validation", "SERVER_VERIFIED"),
+                ("catalog_profile", "real-postgresql16"),
+                ("catalog_version_num", 190000)):
+            with self.subTest(key=key):
+                bad = copy.deepcopy(doc)
+                bad["synthetic_fixture"][key] = bad_value
+                check(2, bad)
+        bad = copy.deepcopy(doc)
+        del bad["synthetic_fixture"]["count_signature"]
+        check(2, bad)
+        bad = copy.deepcopy(doc)
+        del bad["synthetic_fixture"]
+        check(2, bad)
 
     def test_missing_inconsistent_and_forced_wrong_mapping(self):
         _, _, summary, rows = self.runs["pg"]

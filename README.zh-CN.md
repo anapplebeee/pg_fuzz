@@ -156,7 +156,9 @@ Redis 后端是独立的、无第三方依赖的 RESP2 实现，面向 standalon
 
 正式生成器依赖真实目录，`--dry-run` 与 `--parser=only` 都不是零连接模式。`./build/sqlsmith --no-connect --grammar-coverage` 可安全查看静态注册表，但不会生成 SQL；保护模式拒绝任何后端或日志连接选项，不会偷偷替换为虚构目录。
 
-启用 `BUILD_TESTING=ON` 后可运行既有的 CPU-only SELECT AST 合同测试 `./build/native_rhs_fixture PATH pg`（也支持 `ivory-pg`、`ivory-oracle`、`og`）。这是独立测试程序而非第二套正式生成器：使用小型合成目录、固定种子及名为 `alternate` 的第二个固定回归案例，最多构造 400 次。收据记录实际 seed、深度、branch balance、适配器标签、实际构造尝试与失败次数、合成目录来源。它不连接数据库、不执行生成 SQL，只测保留的 SELECT 根节点形态；其它家族和真实目录语义仍标为未测。
+启用 `BUILD_TESTING=ON` 后可运行既有的 CPU-only SELECT AST 合同测试 `./build/native_rhs_fixture PATH pg`（也支持 `ivory-pg`、`ivory-oracle`、`og`）。这是独立测试程序而非第二套正式生成器：使用小型合成目录、固定种子及名为 `alternate` 的第二个固定回归案例，最多构造 400 次。收据记录实际 seed、深度、branch balance、适配器标签、实际构造尝试与失败次数、合成目录来源。它不连接数据库、不执行生成 SQL，只测保留的 SELECT 根节点形态及合成模型内的投影/类型一致性；其它家族和真实类型绑定、语义仍标为未测。
+
+v2 夹具在四个适配器中共同采用明确标记的 `pg16-basic-synthetic-v2` 参考目录（不是四个已核验的服务器目录）。五种实体列类型新增 `int8`，合成 `count(int4)` 的返回类型为 `int8`（PostgreSQL 16 返回 bigint 的 COUNT 的具体子集）。收据明确记录目录资料版本、签名和 `SYNTHETIC_REFERENCE_ONLY`；审计拒绝缺失、矛盾或虚假声称真实服务器核验的 v2 元数据。CPU 测试另有固定非退化的类型投影正例和故意把 bigint 窄化的反例，这些不计入随机 SQL、实际执行或新增语法覆盖。参见 [PostgreSQL 16 聚合函数官方资料](https://www.postgresql.org/docs/16/functions-aggregate.html)。
 
 ### 离线核对带回的运行收据
 
